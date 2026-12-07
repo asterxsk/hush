@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+    <title>Hush @VERSION@</title>
+    <organization>com.hush.dictation</organization>
+    <domains enable_localSystem="true" enable_currentUserHome="true"/>
+    <options customize="never" require-scripts="false" rootVolumeOnly="true" hostArchitectures="@HOST_ARCH@"/>
+
+    <welcome file="welcome.html" mime-type="text/html"/>
+    <license file="LICENSE.txt" mime-type="text/plain"/>
+    <conclusion file="conclusion.html" mime-type="text/html"/>
+
+    <choices-outline>
+        <line choice="com.hush.dictation.choice"/>
+    </choices-outline>
+
+    <choice id="com.hush.dictation.choice" visible="false" title="Hush">
+        <pkg-ref id="com.hush.dictation.pkg"/>
+    </choice>
+
+    <pkg-ref id="com.hush.dictation.pkg" version="@VERSION@" onConclusion="none">Hush-Component.pkg</pkg-ref>
+</installer-gui-script>

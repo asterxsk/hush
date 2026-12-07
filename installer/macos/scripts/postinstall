@@ -1,0 +1,28 @@
+#!/bin/bash
+set -euo pipefail
+
+DEST_ROOT="${2:-/Applications}"
+APP_BUNDLE="${DEST_ROOT%/}/Hush.app"
+if [ ! -d "$APP_BUNDLE" ] && [ -d "/Applications/Hush.app" ]; then
+    APP_BUNDLE="/Applications/Hush.app"
+fi
+
+if [ -d "$APP_BUNDLE" ]; then
+    # Clear quarantine flags if present and ensure binaries/scripts are executable
+    xattr -dr com.apple.quarantine "$APP_BUNDLE" >/dev/null 2>&1 || true
+    chmod +x "$APP_BUNDLE/Contents/MacOS/hush" >/dev/null 2>&1 || true
+    if [ -f "$APP_BUNDLE/Contents/Resources/uninstall.sh" ]; then
+        chmod +x "$APP_BUNDLE/Contents/Resources/uninstall.sh" >/dev/null 2>&1 || true
+    fi
+
+    # Launch Hush as the currently logged-in desktop user (never as root)
+    CONSOLE_USER="$(stat -f '%Su' /dev/console 2>/dev/null || true)"
+    if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ] && [ "$CONSOLE_USER" != "loginwindow" ]; then
+        CONSOLE_UID="$(id -u "$CONSOLE_USER" 2>/dev/null || true)"
+        if [ -n "$CONSOLE_UID" ]; then
+            launchctl asuser "$CONSOLE_UID" sudo -u "$CONSOLE_USER" open -a "$APP_BUNDLE" --args --show >/dev/null 2>&1 || true
+        fi
+    fi
+fi
+
+exit 0

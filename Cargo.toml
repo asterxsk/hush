@@ -1,0 +1,66 @@
+[package]
+name = "hush"
+version = "0.1.2"
+edition = "2024"
+description = "Private local speech-to-text dictation app powered by ggml and transcribe.cpp"
+license = "MIT"
+
+[[bin]]
+name = "hush"
+path = "src/main.rs"
+
+[features]
+default = []
+dynamic-backends = ["transcribe_engine/dynamic-backends"]
+metal = ["transcribe_engine/metal"]
+vulkan = ["transcribe_engine/vulkan"]
+
+[dependencies]
+arboard = "3.7"
+chrono = { version = "0.4", features = ["serde"] }
+cpal = "0.18"
+directories = "6.0"
+hound = "3.5"
+num_cpus = "1.17"
+rfd = "0.15"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tao = "0.38.0"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+transcribe_engine = { package = "transcribe-cpp", version = "0.5.2", default-features = false }
+tray-icon = "0.28"
+ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
+wry = "0.58.2"
+
+[target.'cfg(target_os = "windows")'.dependencies.windows]
+version = "0.62"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

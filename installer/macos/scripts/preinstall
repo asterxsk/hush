@@ -1,0 +1,18 @@
+#!/bin/bash
+set -euo pipefail
+
+# Gracefully close any running Hush instance before installing/upgrading
+if pgrep -x "hush" >/dev/null 2>&1; then
+    pkill -TERM -x "hush" >/dev/null 2>&1 || true
+    for _ in $(seq 1 20); do
+        if ! pgrep -x "hush" >/dev/null 2>&1; then
+            break
+        fi
+        sleep 0.15
+    done
+    if pgrep -x "hush" >/dev/null 2>&1; then
+        pkill -KILL -x "hush" >/dev/null 2>&1 || true
+    fi
+fi
+
+exit 0

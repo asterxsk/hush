@@ -1,0 +1,156 @@
+name: Build & Release Hush
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Windows (x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Rust (x86_64-pc-windows-gnu)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable-x86_64-pc-windows-gnu
+
+      - name: Install MinGW-w64 UCRT & Inno Setup 6
+        shell: pwsh
+        run: |
+          if (-not (Get-Command iscc.exe -ErrorAction SilentlyContinue)) {
+            choco install innosetup -y --no-progress
+          }
+          if (-not (Get-Command gendef.exe -ErrorAction SilentlyContinue)) {
+            winget install --id BrechtSanders.WinLibs.POSIX.UCRT --exact --accept-source-agreements --accept-package-agreements --silent
+          }
+
+      - name: Fetch Cargo dependencies
+        run: cargo fetch
+
+      - name: Build Windows Portable & Inno Setup Installer
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File .\build.ps1
+
+      - name: Zip Windows Portable
+        shell: pwsh
+        run: |
+          $toml = Get-Content Cargo.toml -Raw
+          $ver = if ($toml -match '(?m)^version\s*=\s*"([^"]+)"') { $Matches[1] } else { '0.1.2' }
+          Compress-Archive -Path dist\Hush-Portable\* -DestinationPath "dist\Hush-Portable-$ver-windows-x86_64.zip" -Force
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: hush-windows-x86_64
+          path: |
+            dist/Hush-Setup-*.exe
+            dist/Hush-Portable-*.zip
+
+  build-macos:
+    name: macOS (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+            runner: macos-14
+          - arch: x86_64
+            target: x86_64-apple-darwin
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install build tools (cmake, create-dmg)
+        run: |
+          brew install cmake create-dmg || true
+
+      - name: Build macOS .app, .pkg installer & .dmg
+        run: |
+          chmod +x build-macos.sh installer/macos/scripts/preinstall installer/macos/scripts/postinstall installer/macos/uninstall.sh
+          ./build-macos.sh --arch ${{ matrix.arch }}
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: hush-macos-${{ matrix.arch }}
+          path: |
+            dist/Hush-Installer-*.pkg
+            dist/Hush-*.dmg
+
+  build-linux:
+    name: Linux (x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux desktop dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config \
+            libgtk-3-dev libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            libasound2-dev libx11-dev curl tar
+
+      - name: Build Linux .tar.gz & .deb
+        run: |
+          chmod +x build-linux.sh
+          ./build-linux.sh
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: hush-linux-x86_64
+          path: |
+            dist/hush-*.tar.gz
+            dist/hush_*.deb
+
+  publish-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-macos, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*

@@ -1,0 +1,182 @@
+export type Platform = "windows" | "macos" | "linux";
+export type ShortcutActivation = "toggle" | "push_to_talk" | "auto";
+export type PasteMethod =
+  | "ctrl_shift_v"
+  | "ctrl_v"
+  | "cmd_v"
+  | "shift_insert"
+  | "direct"
+  | "clipboard_only";
+export type ClipboardHandling = "dont_modify" | "copy";
+export type AutoSubmitKey = "enter" | "ctrl_enter" | "shift_enter";
+export type OverlayPosition = "bottom" | "top" | "none";
+export type OverlayStyle = "waveform" | "compact" | "minimal";
+export type ModelUnloadTimeout =
+  | "immediately"
+  | "min_2"
+  | "min_5"
+  | "min_10"
+  | "min_30"
+  | "never";
+export type SoundTheme = "marimba" | "pop" | "soft" | "tick";
+export type RecordingRetention =
+  | "preserve_limit"
+  | "forever"
+  | "days_1"
+  | "days_7"
+  | "days_30"
+  | "never";
+export type ThemeMode = "dark" | "light" | "system";
+export type LogLevel = "error" | "warn" | "info" | "debug";
+
+export interface HushSettings {
+  transcribe_shortcut: string;
+  cancel_shortcut: string;
+  shortcut_activation: ShortcutActivation;
+  models_dir: string;
+  selected_model: string | null;
+  compute_device: string;
+  selected_language: string;
+  spoken_languages: string[];
+  translate_to_english: boolean;
+  selected_microphone: string | null;
+  selected_channel: number | null;
+  mute_while_recording: boolean;
+  audio_feedback: boolean;
+  audio_feedback_volume: number;
+  sound_theme: SoundTheme;
+  selected_output_device: string | null;
+  always_on_microphone: boolean;
+  onboarding_completed: boolean;
+  start_hidden: boolean;
+  autostart_enabled: boolean;
+  show_tray_icon: boolean;
+  overlay_position: OverlayPosition;
+  overlay_style: OverlayStyle;
+  model_unload_timeout: ModelUnloadTimeout;
+  paste_method: PasteMethod;
+  clipboard_handling: ClipboardHandling;
+  auto_submit: boolean;
+  auto_submit_key: AutoSubmitKey;
+  append_trailing_space: boolean;
+  vad_enabled: boolean;
+  long_form_chunking: boolean;
+  filler_word_removal_enabled: boolean;
+  custom_words: string[];
+  word_correction_threshold: number;
+  threads: number;
+  history_limit: number;
+  recording_retention_period: RecordingRetention;
+  hold_threshold_ms: number;
+  extra_recording_buffer_ms: number;
+  paste_delay_ms: number;
+  paste_delay_after_ms: number;
+  theme: ThemeMode;
+  log_level: LogLevel;
+}
+
+export interface DiscoveredModel {
+  filename: string;
+  path: string;
+  display_name: string;
+  arch: string;
+  variant: string;
+  format: string;
+  size_bytes: number;
+}
+
+export interface ComputeDeviceInfo {
+  id: string;
+  label: string;
+  badge: string;
+  is_gpu: boolean;
+}
+
+export interface InputDeviceInfo {
+  name: string;
+  channels: number;
+  is_default: boolean;
+}
+
+export interface OutputDeviceInfo {
+  name: string;
+  is_default: boolean;
+}
+
+export interface HistoryEntry {
+  id: string;
+  created_at: string;
+  duration_ms: number;
+  model_name: string;
+  language: string | null;
+  text: string;
+  audio_file: string | null;
+  audio_exists: boolean;
+  starred: boolean;
+}
+
+export interface DownloadState {
+  active: boolean;
+  model_name: string;
+  received_bytes: number;
+  total_bytes: number;
+  bytes_per_sec: number;
+  stage: string;
+  error: string | null;
+}
+
+export type DictationStage =
+  | "idle"
+  | "recording"
+  | "transcribing"
+  | "pasting";
+
+export interface ModelLoadState {
+  status: "unset" | "loading" | "ready" | "unloaded" | "error";
+  filename: string | null;
+  arch: string | null;
+  device_label: string | null;
+  is_gpu: boolean;
+  supports_translate: boolean;
+  supported_languages: string[];
+  error: string | null;
+}
+
+export interface HushSnapshot {
+  version: string;
+  engine_version: string;
+  platform?: Platform;
+  settings: HushSettings;
+  models: DiscoveredModel[];
+  model_state: ModelLoadState;
+  compute_devices: ComputeDeviceInfo[];
+  input_devices: InputDeviceInfo[];
+  output_devices: OutputDeviceInfo[];
+  dictation_stage: DictationStage;
+  vad_backend: "silero" | "rms";
+  max_threads: number;
+  history: HistoryEntry[];
+  playing_history_id: string | null;
+  retranscribing_id: string | null;
+  download: DownloadState;
+  recommended_model_present: boolean;
+  handy_model_path: string | null;
+  notice: { kind: "info" | "warning" | "error" | "success"; message: string } | null;
+  paths: {
+    app_data_dir: string;
+    models_dir: string;
+    logs_dir: string;
+    recordings_dir: string;
+  };
+}
+
+export interface ShortcutCapturedEvent {
+  type: "shortcutCaptured";
+  target: "transcribe" | "cancel";
+  shortcut: string | null;
+  cancelled: boolean;
+}
+
+export type HushMessage =
+  | { type: "snapshot"; payload: HushSnapshot }
+  | ShortcutCapturedEvent;
