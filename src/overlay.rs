@@ -38,6 +38,208 @@ impl Default for WaveState {
     }
 }
 
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[derive(Clone, Copy)]
+struct AnimSample {
+    scale: f32,
+    alpha: f32,
+    lift: f32,
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+const ENTER_DURATION_SECS: f32 = 0.36;
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+const EXIT_DURATION_SECS: f32 = 0.32;
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn sample_enter(raw_t: f32, from_scale: f32) -> AnimSample {
+    let t = raw_t.clamp(0.0, 1.0);
+    if t >= 1.0 {
+        return AnimSample {
+            scale: 1.0,
+            alpha: 1.0,
+            lift: 0.0,
+        };
+    }
+    let spring = 1.0 - (-6.2 * t).exp() * (10.2 * t).cos();
+    let end_val = 1.0 - (-6.2_f32).exp() * 10.2_f32.cos();
+    let progress = spring / end_val;
+    let scale = (from_scale + (1.0 - from_scale) * progress).max(0.0);
+    let alpha = (t / 0.25).clamp(0.0, 1.0);
+    let lift = 1.0 - progress;
+    AnimSample { scale, alpha, lift }
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn sample_exit(raw_t: f32, from_scale: f32) -> AnimSample {
+    let t = raw_t.clamp(0.0, 1.0);
+    if t >= 1.0 {
+        return AnimSample {
+            scale: 0.0,
+            alpha: 0.0,
+            lift: 0.0,
+        };
+    }
+    const SPLIT: f32 = 0.38;
+    const PEAK: f32 = 1.18;
+    let peak = from_scale.max(PEAK);
+    if t <= SPLIT {
+        let u = t / SPLIT;
+        let ease_out = 1.0 - (1.0 - u) * (1.0 - u);
+        AnimSample {
+            scale: from_scale + (peak - from_scale) * ease_out,
+            alpha: 1.0,
+            lift: 0.0,
+        }
+    } else {
+        let u = (t - SPLIT) / (1.0 - SPLIT);
+        let ease_in = u * u * u;
+        AnimSample {
+            scale: (peak * (1.0 - ease_in)).max(0.0),
+            alpha: (1.0 - u * u).clamp(0.0, 1.0),
+            lift: 0.0,
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[derive(Clone, Copy)]
+enum AnimPhase {
+    Hidden,
+    Entering {
+        started: std::time::Instant,
+        from_scale: f32,
+    },
+    Visible,
+    Exiting {
+        started: std::time::Instant,
+        from_scale: f32,
+        last_st: OverlayState,
+    },
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+struct OverlayAnim {
+    phase: AnimPhase,
+    last_visible: Option<OverlayState>,
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+impl Default for OverlayAnim {
+    fn default() -> Self {
+        Self {
+            phase: AnimPhase::Hidden,
+            last_visible: None,
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+impl OverlayAnim {
+    fn step(&mut self, target_st: OverlayState) -> Option<(OverlayState, AnimSample)> {
+        let want_visible =
+            target_st.mode != OverlayMode::Hidden && target_st.position != OverlayPosition::None;
+        let now = std::time::Instant::now();
+
+        if want_visible {
+            self.last_visible = Some(target_st);
+            match self.phase {
+                AnimPhase::Hidden => {
+                    self.phase = AnimPhase::Entering {
+                        started: now,
+                        from_scale: 0.0,
+                    };
+                    Some((target_st, sample_enter(0.0, 0.0)))
+                }
+                AnimPhase::Exiting {
+                    started,
+                    from_scale,
+                    ..
+                } => {
+                    let t = started.elapsed().as_secs_f32() / EXIT_DURATION_SECS;
+                    let cur = sample_exit(t, from_scale).scale;
+                    self.phase = AnimPhase::Entering {
+                        started: now,
+                        from_scale: cur,
+                    };
+                    Some((target_st, sample_enter(0.0, cur)))
+                }
+                AnimPhase::Entering {
+                    started,
+                    from_scale,
+                } => {
+                    let t = started.elapsed().as_secs_f32() / ENTER_DURATION_SECS;
+                    if t >= 1.0 {
+                        self.phase = AnimPhase::Visible;
+                        Some((
+                            target_st,
+                            AnimSample {
+                                scale: 1.0,
+                                alpha: 1.0,
+                                lift: 0.0,
+                            },
+                        ))
+                    } else {
+                        Some((target_st, sample_enter(t, from_scale)))
+                    }
+                }
+                AnimPhase::Visible => Some((
+                    target_st,
+                    AnimSample {
+                        scale: 1.0,
+                        alpha: 1.0,
+                        lift: 0.0,
+                    },
+                )),
+            }
+        } else {
+            if target_st.position == OverlayPosition::None {
+                self.phase = AnimPhase::Hidden;
+                return None;
+            }
+            match self.phase {
+                AnimPhase::Hidden => None,
+                AnimPhase::Visible => {
+                    let last_st = self.last_visible.unwrap_or(target_st);
+                    self.phase = AnimPhase::Exiting {
+                        started: now,
+                        from_scale: 1.0,
+                        last_st,
+                    };
+                    Some((last_st, sample_exit(0.0, 1.0)))
+                }
+                AnimPhase::Entering {
+                    started,
+                    from_scale,
+                } => {
+                    let t = started.elapsed().as_secs_f32() / ENTER_DURATION_SECS;
+                    let cur = sample_enter(t, from_scale).scale.max(0.2);
+                    let last_st = self.last_visible.unwrap_or(target_st);
+                    self.phase = AnimPhase::Exiting {
+                        started: now,
+                        from_scale: cur,
+                        last_st,
+                    };
+                    Some((last_st, sample_exit(0.0, cur)))
+                }
+                AnimPhase::Exiting {
+                    started,
+                    from_scale,
+                    last_st,
+                } => {
+                    let t = started.elapsed().as_secs_f32() / EXIT_DURATION_SECS;
+                    if t >= 1.0 {
+                        self.phase = AnimPhase::Hidden;
+                        None
+                    } else {
+                        Some((last_st, sample_exit(t, from_scale)))
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod imp {
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -63,7 +265,10 @@ mod imp {
     };
     use windows::core::PCWSTR;
 
-    use super::{BAR_PHASES, BAR_WEIGHTS, OverlayMode, OverlayState, PillFrame, WaveState, render_pill_bgra};
+    use super::{
+        AnimSample, BAR_PHASES, BAR_WEIGHTS, OverlayAnim, OverlayMode, OverlayState, PillFrame,
+        WaveState, render_pill_bgra,
+    };
     use crate::settings::{OverlayPosition, OverlayStyle};
 
     const WM_HUSH_UPDATE: u32 = WM_APP + 11;
@@ -190,6 +395,7 @@ mod imp {
             let _ = PostThreadMessageW(tid, WM_HUSH_UPDATE, WPARAM(0), LPARAM(0));
 
             let mut timer_active = false;
+            let mut anim = OverlayAnim::default();
             let mut msg = MSG::default();
 
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -200,10 +406,14 @@ mod imp {
                         break;
                     }
                     let st = *shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let visible =
-                        st.mode != OverlayMode::Hidden && st.position != OverlayPosition::None;
-
-                    if !visible {
+                    if let Some((render_st, sample)) = anim.step(st) {
+                        if !timer_active {
+                            let _ = SetTimer(Some(hwnd), TIMER_ID, 16, None);
+                            timer_active = true;
+                        }
+                        paint_overlay(hwnd, &shared, render_st, sample);
+                        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    } else {
                         if timer_active {
                             let _ = KillTimer(Some(hwnd), TIMER_ID);
                             timer_active = false;
@@ -212,13 +422,6 @@ mod imp {
                             *wave = WaveState::default();
                         }
                         let _ = ShowWindow(hwnd, SW_HIDE);
-                    } else {
-                        if !timer_active {
-                            let _ = SetTimer(Some(hwnd), TIMER_ID, 16, None);
-                            timer_active = true;
-                        }
-                        paint_overlay(hwnd, &shared, st);
-                        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                     }
                 } else {
                     let _ = TranslateMessage(&msg);
@@ -242,7 +445,12 @@ mod imp {
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
-    unsafe fn paint_overlay(hwnd: HWND, shared: &OverlayShared, st: OverlayState) {
+    unsafe fn paint_overlay(
+        hwnd: HWND,
+        shared: &OverlayShared,
+        st: OverlayState,
+        anim: AnimSample,
+    ) {
         let mut cursor = POINT::default();
         let _ = unsafe { GetCursorPos(&mut cursor) };
         let monitor = unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) };
@@ -264,9 +472,10 @@ mod imp {
         };
         let pill_w = (pill_w_log * scale).round() as i32;
         let pill_h = (pill_h_log * scale).round() as i32;
-        let pad = (6.0 * scale).round() as i32;
-        let w = pill_w + pad * 2;
-        let h = pill_h + pad * 2;
+        let pad_x = (16.0 * scale).round() as i32;
+        let pad_y = (14.0 * scale).round() as i32;
+        let w = pill_w + pad_x * 2;
+        let h = pill_h + pad_y * 2;
 
         let t = shared.tick.fetch_add(1, Ordering::Relaxed);
         let rms = f32::from_bits(shared.level_bits.load(Ordering::Relaxed));
@@ -295,6 +504,7 @@ mod imp {
             st,
             tick: t,
             bars: bars_copy,
+            anim,
         };
         render_pill_bgra(&mut pixels, &frame);
 
@@ -315,9 +525,9 @@ mod imp {
 
         let dst_x = work.left + ((work.right - work.left) - w) / 2;
         let dst_y = match st.position {
-            OverlayPosition::Top => work.top + (12.0 * scale).round() as i32 - pad,
+            OverlayPosition::Top => work.top + (12.0 * scale).round() as i32 - pad_y,
             OverlayPosition::Bottom | OverlayPosition::None => {
-                work.bottom - pill_h - (14.0 * scale).round() as i32 - pad
+                work.bottom - pill_h - (14.0 * scale).round() as i32 - pad_y
             }
         };
 
@@ -388,7 +598,10 @@ mod imp {
     use std::thread;
     use std::time::Duration;
 
-    use super::{BAR_PHASES, BAR_WEIGHTS, OverlayMode, OverlayState, PillFrame, WaveState, render_pill_bgra};
+    use super::{
+        BAR_PHASES, BAR_WEIGHTS, OverlayAnim, OverlayMode, OverlayState, PillFrame, WaveState,
+        render_pill_bgra,
+    };
     use crate::settings::{OverlayPosition, OverlayStyle};
 
     #[repr(C)]
@@ -651,11 +864,10 @@ mod imp {
                 .name("hush-overlay".to_string())
                 .spawn(move || {
                     let mut was_visible = false;
+                    let mut anim = OverlayAnim::default();
                     while !sh.shutting_down.load(Ordering::Relaxed) {
                         let st = *sh.state.lock().unwrap_or_else(|e| e.into_inner());
-                        let visible =
-                            st.mode != OverlayMode::Hidden && st.position != OverlayPosition::None;
-                        if !visible {
+                        let Some((render_st, sample)) = anim.step(st) else {
                             if was_visible {
                                 was_visible = false;
                                 if let Ok(mut wave) = sh.wave.lock() {
@@ -679,22 +891,23 @@ mod imp {
                                     );
                                 }
                             }
-                            thread::sleep(Duration::from_millis(45));
+                            thread::sleep(Duration::from_millis(30));
                             continue;
-                        }
+                        };
 
                         was_visible = true;
                         let scale = 2.0f32;
-                        let (pill_w_log, pill_h_log): (f32, f32) = match st.style {
+                        let (pill_w_log, pill_h_log): (f32, f32) = match render_st.style {
                             OverlayStyle::Waveform => (92.0, 26.0),
                             OverlayStyle::Compact => (64.0, 22.0),
                             OverlayStyle::Minimal => (36.0, 18.0),
                         };
                         let pill_w = (pill_w_log * scale).round() as i32;
                         let pill_h = (pill_h_log * scale).round() as i32;
-                        let pad = (6.0 * scale).round() as i32;
-                        let w = pill_w + pad * 2;
-                        let h = pill_h + pad * 2;
+                        let pad_x = (16.0 * scale).round() as i32;
+                        let pad_y = (14.0 * scale).round() as i32;
+                        let w = pill_w + pad_x * 2;
+                        let h = pill_h + pad_y * 2;
 
                         let t = sh.tick.fetch_add(1, Ordering::Relaxed);
                         let rms = f32::from_bits(sh.level_bits.load(Ordering::Relaxed));
@@ -720,20 +933,24 @@ mod imp {
                                 pill_w,
                                 pill_h,
                                 scale,
-                                st,
+                                st: render_st,
                                 tick: t,
                                 bars: bars_copy,
+                                anim: sample,
                             },
                         );
 
                         let bounds = unsafe { CGDisplayBounds(CGMainDisplayID()) };
                         let w_log = (w as f64) / (scale as f64);
                         let h_log = (h as f64) / (scale as f64);
+                        let pad_y_log = (pad_y as f64) / (scale as f64);
                         let x = bounds.origin.x + (bounds.size.width - w_log) * 0.5;
                         // Cocoa screen origin is bottom-left.
-                        let y = match st.position {
-                            OverlayPosition::Top => bounds.size.height - h_log - 40.0,
-                            OverlayPosition::Bottom | OverlayPosition::None => 28.0,
+                        let y = match render_st.position {
+                            OverlayPosition::Top => bounds.size.height - h_log - 40.0 + pad_y_log,
+                            OverlayPosition::Bottom | OverlayPosition::None => {
+                                (28.0 - (pad_y_log - 6.0)).max(0.0)
+                            }
                         };
 
                         let payload = Box::new(FramePayload {
@@ -753,7 +970,7 @@ mod imp {
                                 apply_frame_on_main,
                             );
                         }
-                        thread::sleep(Duration::from_millis(20));
+                        thread::sleep(Duration::from_millis(16));
                     }
                 })
                 .expect("spawn hush-overlay thread");
@@ -816,6 +1033,7 @@ struct PillFrame {
     st: OverlayState,
     tick: u64,
     bars: [f32; 9],
+    anim: AnimSample,
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -832,12 +1050,13 @@ struct Canvas<'a> {
     buf: &'a mut [u8],
     w: i32,
     h: i32,
+    alpha_mul: f32,
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 impl Canvas<'_> {
     fn blend_premul(&mut self, idx: usize, c: Rgba) {
-        let src_a = c.a.clamp(0.0, 1.0);
+        let src_a = (c.a * self.alpha_mul).clamp(0.0, 1.0);
         if src_a <= 0.001 {
             return;
         }
@@ -856,16 +1075,25 @@ impl Canvas<'_> {
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 fn render_pill_bgra(buf: &mut [u8], f: &PillFrame) {
+    if f.anim.scale <= 0.005 || f.anim.alpha <= 0.005 {
+        return;
+    }
     let mut canvas = Canvas {
         buf,
         w: f.w,
         h: f.h,
+        alpha_mul: f.anim.alpha,
     };
-    let s = f.scale;
+    let s = f.scale * f.anim.scale;
     let cx = f.w as f32 * 0.5;
-    let cy = f.h as f32 * 0.5;
-    let hw = f.pill_w as f32 * 0.5;
-    let hh = f.pill_h as f32 * 0.5;
+    let lift_dir = if f.st.position == OverlayPosition::Top {
+        -1.0
+    } else {
+        1.0
+    };
+    let cy = f.h as f32 * 0.5 + f.anim.lift * lift_dir * 6.0 * f.scale;
+    let hw = f.pill_w as f32 * 0.5 * f.anim.scale;
+    let hh = f.pill_h as f32 * 0.5 * f.anim.scale;
     let r = hh;
     let blur = 4.5 * s;
 
@@ -941,7 +1169,7 @@ fn render_pill_bgra(buf: &mut [u8], f: &PillFrame) {
             let x0 = cx - ((count - 1) as f32 * 0.5) * step;
             let bar_hw = 1.0 * s;
             let min_hh = bar_hw;
-            let max_hh = (f.pill_h as f32) * 0.31;
+            let max_hh = (hh * 2.0) * 0.31;
 
             for (pos, &bar_idx) in indices.iter().enumerate() {
                 let bx = x0 + pos as f32 * step;
@@ -1036,4 +1264,34 @@ fn sd_round_rect(px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: f32) -
     let ox = qx.max(0.0);
     let oy = qy.max(0.0);
     (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
+}
+
+#[cfg(all(test, any(target_os = "windows", target_os = "macos")))]
+mod tests {
+    use super::{sample_enter, sample_exit};
+
+    #[test]
+    fn enter_spring_overshoots_and_settles() {
+        let start = sample_enter(0.0, 0.0);
+        let peak = sample_enter(0.31, 0.0);
+        let end = sample_enter(1.0, 0.0);
+        assert!((start.scale - 0.0).abs() < 1e-4);
+        assert!(peak.scale > 1.10, "expected overshoot > 1.10, got {}", peak.scale);
+        assert!((end.scale - 1.0).abs() < 1e-4);
+        assert!((end.alpha - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn exit_expands_then_shrinks_and_vanishes() {
+        let start = sample_exit(0.0, 1.0);
+        let peak = sample_exit(0.38, 1.0);
+        let shrink = sample_exit(0.80, 1.0);
+        let end = sample_exit(1.0, 1.0);
+        assert!((start.scale - 1.0).abs() < 1e-4);
+        assert!(peak.scale > 1.15, "expected expand peak > 1.15, got {}", peak.scale);
+        assert!((peak.alpha - 1.0).abs() < 1e-4);
+        assert!(shrink.scale < 1.0);
+        assert!((end.scale - 0.0).abs() < 1e-4);
+        assert!((end.alpha - 0.0).abs() < 1e-4);
+    }
 }

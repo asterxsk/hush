@@ -18,6 +18,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -122,9 +123,14 @@ fun HushApp() {
             LocalMuted provides if (dark) Color(0xFF8A8A93) else Color(0xFF6E6E73),
         ) {
             val state by engine.state.collectAsState()
+            val updateState by HushUpdater.state.collectAsState()
+            val appContext = LocalContext.current
+            LaunchedEffect(Unit) { HushUpdater.checkOnceOnOpen(appContext) }
             var tab by rememberSaveable { mutableIntStateOf(0) }
             var setup by rememberSaveable { mutableStateOf(!prefs.bool("onboarded")) }
             var step by rememberSaveable { mutableIntStateOf(0) }
+            var showUpdates by rememberSaveable { mutableStateOf(false) }
+            BackHandler(enabled = showUpdates) { showUpdates = false }
             val import = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) {
                 it?.let(engine::importModel)
             }
@@ -137,26 +143,50 @@ fun HushApp() {
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            HushMark()
-                            Column {
-                                Text(if (setup) "Hush Setup" else "Hush", fontWeight = FontWeight.SemiBold)
-                                if (!setup) {
+                            if (showUpdates) {
+                                IconButton(
+                                    onClick = { showUpdates = false },
+                                    modifier = Modifier.size(28.dp),
+                                ) {
+                                    Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back", modifier = Modifier.size(20.dp))
+                                }
+                                Column {
+                                    Text("Updates", fontWeight = FontWeight.SemiBold)
                                     Text(
-                                        engine.selectedModel()?.name?.removeSuffix(".gguf") ?: "No active voice model",
+                                        "v${updateState.installed}",
                                         fontSize = 9.sp,
                                         color = LocalMuted.current,
                                         maxLines = 1,
                                     )
                                 }
+                            } else {
+                                HushMark()
+                                Column {
+                                    Text(if (setup) "Hush Setup" else "Hush", fontWeight = FontWeight.SemiBold)
+                                    if (!setup) {
+                                        Text(
+                                            engine.selectedModel()?.name?.removeSuffix(".gguf") ?: "No active voice model",
+                                            fontSize = 9.sp,
+                                            color = LocalMuted.current,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
                             }
                             Spacer(Modifier.weight(1f))
+                            if (!setup && !showUpdates && updateState.hasUpdate) {
+                                UpdateChip(
+                                    version = updateState.latest?.version.orEmpty(),
+                                    onClick = { showUpdates = true },
+                                )
+                            }
                             Badge(state.stage)
                         }
                         HorizontalDivider(color = LocalBorder.current)
                     }
                 },
                 bottomBar = {
-                    if (!setup) {
+                    if (!setup && !showUpdates) {
                         Column(Modifier.background(colors.surfaceVariant).navigationBarsPadding()) {
                             HorizontalDivider(color = LocalBorder.current)
                             Row(Modifier.fillMaxWidth()) {
@@ -200,7 +230,9 @@ fun HushApp() {
                             Text(state.message, fontSize = 12.sp, color = colors.onBackground)
                         }
                     }
-                    if (setup) {
+                    if (showUpdates) {
+                        UpdatesPage()
+                    } else if (setup) {
                         Page {
                             Text(
                                 "${step + 1} / 2  ·  ${if (step == 0) "Voice Model" else "Permissions & Floating Button"}",
@@ -262,7 +294,23 @@ fun HushApp() {
                                 Section("Appearance & Build") {
                                     Choice("Theme", "theme", listOf("Dark", "Light", "System"), "Dark")
                                     SettingRow("Hush Version", "Native Rust local dictation") {
-                                        Text(BuildConfig.VERSION_NAME, style = mono)
+                                        Text("v${BuildConfig.VERSION_NAME}", style = mono)
+                                    }
+                                    SettingRow(
+                                        "Updates",
+                                        when {
+                                            updateState.hasUpdate -> "Version ${updateState.latest?.version} available"
+                                            updateState.phase == UpdatePhase.CHECKING -> "Checking GitHub releases…"
+                                            else -> "Checks once on open · never in the background"
+                                        },
+                                    ) {
+                                        if (updateState.hasUpdate) {
+                                            TextButton(onClick = { showUpdates = true }) {
+                                                Text("Update", color = Color(0xFF10B981))
+                                            }
+                                        } else {
+                                            TextButton(onClick = { showUpdates = true }) { Text("Open") }
+                                        }
                                     }
                                     SettingRow("Inference Runtime", "transcribe.cpp · ggml") {
                                         Text("${prefs.string("engine_version", "unknown")} · arm64-v8a", style = mono)
@@ -338,9 +386,179 @@ private fun HushMark() {
 }
 
 @Composable
+private fun UpdateChip(version: String, onClick: () -> Unit) {
+    val accent = Color(0xFF10B981)
+    Row(
+        Modifier.clip(RoundedCornerShape(30.dp))
+            .background(accent.copy(alpha = .12f))
+            .border(1.dp, accent.copy(alpha = .28f), RoundedCornerShape(30.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 9.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Icon(Icons.Outlined.Download, "Update available", tint = accent, modifier = Modifier.size(12.dp))
+        Text("v$version", fontSize = 10.sp, color = accent, fontWeight = FontWeight.Medium)
+    }
+}
+
+@Composable
+private fun UpdatesPage() {
+    val context = LocalContext.current
+    val updates by HushUpdater.state.collectAsState()
+    val latest = updates.latest
+    val selected = updates.selected
+    val offer = when {
+        updates.hasUpdate -> latest
+        selected != null && selected.version != updates.installed -> selected
+        else -> null
+    }
+    Page {
+        Heading(
+            "Updates",
+            "You are on v${updates.installed}. Hush checks once when opened and never runs interval checks in the background.",
+        )
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            OutlinedButton(
+                onClick = { HushUpdater.check(context, silentIfCurrent = false) },
+                enabled = !updates.busy,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                if (updates.phase == UpdatePhase.CHECKING) {
+                    CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Checking…")
+                } else {
+                    Icon(Icons.Outlined.Refresh, null, Modifier.size(16.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Check for updates")
+                }
+            }
+            if (!updates.message.isNullOrBlank()) {
+                Text(
+                    updates.message!!,
+                    fontSize = 12.sp,
+                    color = if (updates.phase == UpdatePhase.FAILED) Color(0xFFF59E0B) else LocalMuted.current,
+                    lineHeight = 18.sp,
+                )
+            }
+        }
+
+        if (offer != null) {
+            val subtitle = buildList {
+                formatReleaseDate(offer.publishedAt)?.let { add(it) }
+                if (offer.apkBytes > 0L) {
+                    add("${"%.1f".format(offer.apkBytes / (1024.0 * 1024.0))} MB")
+                }
+            }.joinToString(" · ").ifEmpty { "Published on GitHub" }
+
+            Section("Version ${offer.version}") {
+                SettingRow("Hush v${offer.version}", subtitle) {
+                    if (isNewerVersion(offer.version, updates.installed)) {
+                        Badge("New")
+                    }
+                }
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    val notes = shortReleaseNotes(offer.notes)
+                    if (notes.isNotBlank()) {
+                        Text(
+                            notes,
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            lineHeight = 18.sp,
+                        )
+                    }
+                    when {
+                        updates.downloading -> {
+                            LinearProgressIndicator(
+                                progress = { updates.progress },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Text(
+                                "Downloading… ${(updates.progress * 100).toInt()}%",
+                                style = mono,
+                                color = LocalMuted.current,
+                            )
+                        }
+                        updates.downloadedPath != null && updates.downloadedVersion == offer.version -> {
+                            Button(
+                                onClick = { HushUpdater.install(context) },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Icon(Icons.Outlined.SystemUpdate, null, Modifier.size(16.dp))
+                                Spacer(Modifier.width(7.dp))
+                                Text("Install v${offer.version}")
+                            }
+                            Text(
+                                "Android asks you to allow installs from Hush the first time, then shows its own install dialog.",
+                                fontSize = 11.sp,
+                                color = LocalMuted.current,
+                                lineHeight = 16.sp,
+                            )
+                        }
+                        else -> {
+                            Button(
+                                onClick = { HushUpdater.download(context, offer) },
+                                enabled = !updates.busy && offer.hasApk,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Icon(Icons.Outlined.Download, null, Modifier.size(16.dp))
+                                Spacer(Modifier.width(7.dp))
+                                Text("Download v${offer.version}")
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (updates.releases.isEmpty() && updates.phase != UpdatePhase.CHECKING) {
+            Text(
+                if (updates.phase == UpdatePhase.CURRENT) {
+                    "No newer release is published."
+                } else {
+                    "Tap check to ask GitHub for the latest release."
+                },
+                fontSize = 12.sp,
+                color = LocalMuted.current,
+            )
+        }
+
+        if (updates.releases.isNotEmpty()) {
+            Section("Releases") {
+                Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                    Text(
+                        "Installing an older build over this one is refused by Android; downgrading requires uninstalling first.",
+                        fontSize = 11.sp,
+                        color = LocalMuted.current,
+                        lineHeight = 16.sp,
+                    )
+                }
+                HorizontalDivider(color = LocalBorder.current, thickness = .5.dp)
+                updates.releases.forEach { release ->
+                    val isInstalled = release.version == updates.installed
+                    val isSelected = selected?.version == release.version
+                    val whenStr = formatReleaseDate(release.publishedAt)
+                    SettingRow("v${release.version}", whenStr) {
+                        when {
+                            isInstalled -> Badge("Installed")
+                            isSelected -> Badge("Selected")
+                        }
+                        IconButton(
+                            onClick = { HushUpdater.download(context, release) },
+                            enabled = release.hasApk && !updates.busy,
+                        ) {
+                            Icon(Icons.Outlined.Download, "Download v${release.version}", Modifier.size(18.dp))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun Badge(text: String) {
     val color = when (text) {
-        "Ready", "Enabled", "Allowed", "Active" -> Color(0xFF10B981)
+        "Ready", "Enabled", "Allowed", "Active", "New", "Installed" -> Color(0xFF10B981)
         "Recording" -> Color(0xFFEF4444)
         "Transcribing" -> Color(0xFF3B82F6)
         "Loading", "No Model" -> Color(0xFFF59E0B)

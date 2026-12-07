@@ -1,4 +1,4 @@
-import { Check, ChevronsUpDown, Cog, History, Info, SlidersHorizontal, X } from "lucide-react";
+import { Check, ChevronsUpDown, Cog, Download, History, Info, SlidersHorizontal, X } from "lucide-react";
 import type React from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Alert, AlertAction, AlertDescription } from "@/components/ui/alert";
@@ -165,9 +165,25 @@ export function App(): React.ReactElement {
   );
   const canSwitchModel = (snapshot?.models.length ?? 0) > 1;
 
+  const titleBarRight = (
+    <div className="flex items-center gap-2">
+      {snapshot?.update?.has_update && snapshot.update.latest && (
+        <button
+          type="button"
+          onClick={() => setTab("about")}
+          className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/12 px-2.5 py-0.5 text-[11px] font-medium text-emerald-500 transition-colors hover:bg-emerald-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <Download className="size-3" />
+          <span>v{snapshot.update.latest.version}</span>
+        </button>
+      )}
+      {stageBadge}
+    </div>
+  );
+
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-background text-foreground">
-      <TitleBar title="Hush" rightSlot={stageBadge} />
+      <TitleBar title="Hush" rightSlot={titleBarRight} />
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <aside className="flex w-48 shrink-0 flex-col justify-between border-r border-border bg-sidebar p-2.5">

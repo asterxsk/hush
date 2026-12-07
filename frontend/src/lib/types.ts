@@ -142,6 +142,36 @@ export interface ModelLoadState {
   error: string | null;
 }
 
+export type UpdatePhase = "idle" | "checking" | "current" | "available" | "failed";
+
+export interface DesktopRelease {
+  version: string;
+  tag: string;
+  published_at: string | null;
+  notes: string;
+  asset_name: string;
+  asset_url: string;
+  asset_bytes: number;
+  sha256: string | null;
+  html_url: string;
+}
+
+export interface UpdateState {
+  phase: UpdatePhase;
+  installed: string;
+  has_update: boolean;
+  latest: DesktopRelease | null;
+  releases: DesktopRelease[];
+  selected_version: string | null;
+  downloading: boolean;
+  progress: number;
+  received_bytes: number;
+  total_bytes: number;
+  downloaded_path: string | null;
+  downloaded_version: string | null;
+  message: string | null;
+}
+
 export interface HushSnapshot {
   version: string;
   engine_version: string;
@@ -159,6 +189,7 @@ export interface HushSnapshot {
   playing_history_id: string | null;
   retranscribing_id: string | null;
   download: DownloadState;
+  update?: UpdateState;
   recommended_model_present: boolean;
   handy_model_path: string | null;
   notice: { kind: "info" | "warning" | "error" | "success"; message: string } | null;

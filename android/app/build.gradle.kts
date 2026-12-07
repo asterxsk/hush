@@ -5,10 +5,10 @@ plugins {
 }
 
 val cargoVersion = Regex("(?m)^version\\s*=\\s*\"([^\"]+)\"")
-    .find(rootProject.file("../Cargo.toml").readText())?.groupValues?.get(1) ?: "0.1.3"
+    .find(rootProject.file("../Cargo.toml").readText())?.groupValues?.get(1) ?: "0.1.4"
 val resolvedVersionCode = System.getenv("HUSH_VERSION_CODE")?.toIntOrNull()
     ?: System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()?.let { it + 100 }
-    ?: 13
+    ?: 14
 
 val bundledAssets = tasks.register<Copy>("bundleHushAssets") {
     from(rootProject.file("../assets/models/silero-vad-v6.2-F32.gguf")) { into("models") }
@@ -82,6 +82,7 @@ android {
 tasks.named("preBuild").configure { dependsOn(bundledAssets) }
 
 dependencies {
+    implementation("androidx.core:core-ktx:1.15.0")
     implementation(platform("androidx.compose:compose-bom:2025.03.01"))
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("androidx.compose.material3:material3")

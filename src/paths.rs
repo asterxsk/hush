@@ -9,6 +9,7 @@ pub struct AppPaths {
     pub recordings_dir: PathBuf,
     pub logs_dir: PathBuf,
     pub webview_dir: PathBuf,
+    pub updates_dir: PathBuf,
     pub settings_file: PathBuf,
     pub history_file: PathBuf,
 }
@@ -34,28 +35,34 @@ impl AppPaths {
         let recordings_dir = app_data_dir.join("recordings");
 
         #[cfg(target_os = "windows")]
-        let (logs_dir, webview_dir) = {
+        let (logs_dir, webview_dir, updates_dir) = {
             let local_data_dir = local_dir.join("Hush");
             (
                 local_data_dir.join("logs"),
                 local_data_dir.join("webview").join("app"),
+                local_data_dir.join("updates"),
             )
         };
 
         #[cfg(target_os = "macos")]
-        let (logs_dir, webview_dir) = {
+        let (logs_dir, webview_dir, updates_dir) = {
             let home_logs = base
                 .as_ref()
                 .map(|b| b.home_dir().join("Library").join("Logs").join("Hush"))
                 .unwrap_or_else(|| local_dir.join("Hush").join("logs"));
-            (home_logs, _cache_dir.join("Hush").join("webview").join("app"))
+            (
+                home_logs,
+                _cache_dir.join("Hush").join("webview").join("app"),
+                _cache_dir.join("Hush").join("updates"),
+            )
         };
 
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        let (logs_dir, webview_dir) = {
+        let (logs_dir, webview_dir, updates_dir) = {
             (
                 local_dir.join("hush").join("logs"),
                 _cache_dir.join("hush").join("webview").join("app"),
+                _cache_dir.join("hush").join("updates"),
             )
         };
 
@@ -68,6 +75,7 @@ impl AppPaths {
             recordings_dir,
             logs_dir,
             webview_dir,
+            updates_dir,
             settings_file,
             history_file,
         }
@@ -78,6 +86,7 @@ impl AppPaths {
         std::fs::create_dir_all(&self.recordings_dir)?;
         std::fs::create_dir_all(&self.logs_dir)?;
         std::fs::create_dir_all(&self.webview_dir)?;
+        std::fs::create_dir_all(&self.updates_dir)?;
         std::fs::create_dir_all(configured_models_dir)?;
         Ok(())
     }

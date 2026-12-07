@@ -16,6 +16,7 @@ mod settings;
 mod single_instance;
 mod text_cleanup;
 mod tray;
+mod updater;
 
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
@@ -210,6 +211,10 @@ fn main() {
             }
             Event::UserEvent(UserEvent::PasteFinished(outcome)) => {
                 coordinator.on_paste_finished(outcome);
+                need_snapshot = true;
+            }
+            Event::UserEvent(UserEvent::UpdateCheckDone(result)) => {
+                coordinator.on_update_check_done(result);
                 need_snapshot = true;
             }
             Event::UserEvent(UserEvent::Wake) => {}

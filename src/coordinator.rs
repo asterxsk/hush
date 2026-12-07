@@ -30,6 +30,10 @@ use crate::paths::AppPaths;
 use crate::settings::{ModelUnloadTimeout, Settings, ShortcutActivation};
 use crate::text_cleanup::clean_transcript;
 use crate::tray::{TrayAction, TrayController, TrayIconStatus};
+use crate::updater::{
+    InstallOutcome, UpdateCheckResult, UpdateDownloadEvent, UpdatePhase, UpdateSnapshot,
+    download_release, fetch_releases, is_newer_version, launch_installer,
+};
 
 #[derive(Debug)]
 pub struct StartupDiscoveryData {
@@ -61,6 +65,7 @@ pub enum UserEvent {
         outputs: Vec<OutputDeviceInfo>,
     },
     PasteFinished(PasteOutcome),
+    UpdateCheckDone(UpdateCheckResult),
     ShowWindow,
     Quit,
 }
@@ -131,6 +136,7 @@ pub struct AppSnapshot {
     pub playing_history_id: Option<String>,
     pub retranscribing_id: Option<String>,
     pub download: DownloadSnapshot,
+    pub update: UpdateSnapshot,
     pub recommended_model_present: bool,
     pub handy_model_path: Option<String>,
     pub notice: Option<NoticeSnapshot>,
@@ -163,6 +169,9 @@ pub struct Coordinator {
     download_rx: Option<Receiver<DownloadProgress>>,
     download_cancel: Option<Arc<AtomicBool>>,
     download: DownloadSnapshot,
+    update: UpdateSnapshot,
+    update_download_rx: Option<Receiver<UpdateDownloadEvent>>,
+    update_download_cancel: Option<Arc<AtomicBool>>,
     handy_model_path: Option<PathBuf>,
     picking_folder: bool,
     last_tray_signature: String,
@@ -258,7 +267,7 @@ impl Coordinator {
             message,
         });
 
-        let coord = Self {
+        let mut coord = Self {
             paths,
             settings,
             models,
@@ -278,6 +287,9 @@ impl Coordinator {
             download_rx: None,
             download_cancel: None,
             download: DownloadSnapshot::default(),
+            update: UpdateSnapshot::default(),
+            update_download_rx: None,
+            update_download_cancel: None,
             handy_model_path: None,
             picking_folder: false,
             last_tray_signature: String::new(),
@@ -307,6 +319,9 @@ impl Coordinator {
                 let _ = init_proxy.send_event(UserEvent::StartupDiscoveryDone(data));
             })
             .ok();
+
+        // Check for updates once when the app opens; never on periodic intervals.
+        coord.start_update_check(true);
 
         coord
     }
@@ -544,6 +559,53 @@ impl Coordinator {
             }
         }
 
+        if let Some(rx) = &self.update_download_rx {
+            let mut done = false;
+            let events: Vec<UpdateDownloadEvent> = rx.try_iter().collect();
+            for ev in events {
+                changed = true;
+                match ev {
+                    UpdateDownloadEvent::Progress { received, total } => {
+                        self.update.downloading = true;
+                        self.update.received_bytes = received;
+                        self.update.total_bytes = total;
+                        self.update.progress = if total > 0 {
+                            (received as f32 / total as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        self.update.message = None;
+                    }
+                    UpdateDownloadEvent::Finished { version, path } => {
+                        self.update.downloading = false;
+                        self.update.progress = 1.0;
+                        self.update.downloaded_path = Some(path.display().to_string());
+                        self.update.downloaded_version = Some(version);
+                        self.update.message = None;
+                        done = true;
+                    }
+                    UpdateDownloadEvent::Failed(msg) => {
+                        self.update.downloading = false;
+                        self.update.progress = 0.0;
+                        self.update.downloaded_path = None;
+                        self.update.downloaded_version = None;
+                        self.update.message = Some(msg);
+                        done = true;
+                    }
+                    UpdateDownloadEvent::Cancelled => {
+                        self.update.downloading = false;
+                        self.update.progress = 0.0;
+                        self.update.message = Some("Update download cancelled.".to_string());
+                        done = true;
+                    }
+                }
+            }
+            if done {
+                self.update_download_rx = None;
+                self.update_download_cancel = None;
+            }
+        }
+
         changed
     }
 
@@ -738,6 +800,44 @@ impl Coordinator {
             "reopenOnboarding" => {
                 self.settings.onboarding_completed = false;
                 let _ = self.settings.save(&self.paths.settings_file);
+            }
+            "checkForUpdates" => {
+                self.start_update_check(false);
+            }
+            "selectUpdateRelease" => {
+                if let Some(version) = val["version"].as_str() {
+                    if self.update.releases.iter().any(|r| r.version == version) {
+                        self.update.selected_version = Some(version.to_string());
+                        self.update.message = None;
+                    }
+                }
+            }
+            "downloadUpdate" => {
+                let version = val["version"].as_str().map(str::to_string);
+                self.start_update_download(version);
+            }
+            "cancelUpdateDownload" => {
+                if let Some(cancel) = &self.update_download_cancel {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            "installUpdate" => {
+                if let Some(path) = self.update.downloaded_path.clone() {
+                    match launch_installer(std::path::Path::new(&path)) {
+                        Ok(InstallOutcome::Launched {
+                            should_quit,
+                            message,
+                        }) => {
+                            self.update.message = message;
+                            if should_quit {
+                                return CoordinatorCmd::QuitRequested;
+                            }
+                        }
+                        Err(err) => {
+                            self.update.message = Some(err);
+                        }
+                    }
+                }
             }
             "dismissNotice" => {
                 self.notice = None;
@@ -1383,6 +1483,7 @@ impl Coordinator {
             playing_history_id: self.player.playing_id.clone(),
             retranscribing_id: self.retranscribing_id.clone(),
             download: self.download.clone(),
+            update: self.update.clone(),
             recommended_model_present: recommended_present,
             handy_model_path: self
                 .handy_model_path
@@ -1404,9 +1505,135 @@ impl Coordinator {
         .to_string()
     }
 
+    pub fn start_update_check(&mut self, silent_if_current: bool) {
+        if self.update.phase == UpdatePhase::Checking {
+            return;
+        }
+        self.update.phase = UpdatePhase::Checking;
+        if !silent_if_current {
+            self.update.message = None;
+        }
+        let installed = self.update.installed.clone();
+        let proxy = self.proxy.clone();
+        let _ = thread::Builder::new()
+            .name("hush-update-check".to_string())
+            .spawn(move || {
+                let result = match fetch_releases(&installed) {
+                    Ok(releases) => UpdateCheckResult::Ok {
+                        releases,
+                        silent_if_current,
+                    },
+                    Err(message) => UpdateCheckResult::Err {
+                        message,
+                        silent_if_current,
+                    },
+                };
+                let _ = proxy.send_event(UserEvent::UpdateCheckDone(result));
+            });
+    }
+
+    pub fn on_update_check_done(&mut self, result: UpdateCheckResult) {
+        match result {
+            UpdateCheckResult::Ok {
+                releases,
+                silent_if_current,
+            } => {
+                let latest = releases.first().cloned();
+                let has_update = latest
+                    .as_ref()
+                    .map(|r| is_newer_version(&r.version, &self.update.installed))
+                    .unwrap_or(false);
+                if let Some(ref p) = self.update.downloaded_path
+                    && !std::path::Path::new(p).is_file()
+                {
+                    self.update.downloaded_path = None;
+                    self.update.downloaded_version = None;
+                }
+                self.update.phase = if has_update {
+                    UpdatePhase::Available
+                } else {
+                    UpdatePhase::Current
+                };
+                self.update.has_update = has_update;
+                self.update.selected_version = if has_update {
+                    latest.as_ref().map(|r| r.version.clone())
+                } else {
+                    self.update
+                        .selected_version
+                        .clone()
+                        .or_else(|| latest.as_ref().map(|r| r.version.clone()))
+                };
+                self.update.latest = latest;
+                self.update.releases = releases;
+                self.update.message = if has_update || silent_if_current {
+                    None
+                } else {
+                    Some("No updates. You are on the latest build.".to_string())
+                };
+            }
+            UpdateCheckResult::Err {
+                message,
+                silent_if_current,
+            } => {
+                if silent_if_current {
+                    self.update.phase = UpdatePhase::Idle;
+                } else {
+                    self.update.phase = UpdatePhase::Failed;
+                    self.update.message = Some(message);
+                }
+            }
+        }
+    }
+
+    fn start_update_download(&mut self, requested_version: Option<String>) {
+        if self.update.downloading {
+            return;
+        }
+        let target = requested_version
+            .as_deref()
+            .and_then(|v| self.update.releases.iter().find(|r| r.version == v))
+            .or(self.update.latest.as_ref())
+            .cloned();
+        let Some(release) = target else {
+            self.update.message = Some("Check for updates first to fetch the release list.".to_string());
+            return;
+        };
+        if release.asset_url.is_empty() {
+            self.update.message = Some("No installer is published for this operating system yet.".to_string());
+            return;
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.update_download_rx = Some(rx);
+        self.update_download_cancel = Some(Arc::clone(&cancel));
+        self.update.selected_version = Some(release.version.clone());
+        self.update.downloading = true;
+        self.update.progress = 0.0;
+        self.update.received_bytes = 0;
+        self.update.total_bytes = release.asset_bytes;
+        self.update.downloaded_path = None;
+        self.update.downloaded_version = None;
+        self.update.message = None;
+
+        let updates_dir = self.paths.updates_dir.clone();
+        let installed = self.update.installed.clone();
+        let wake_proxy = self.proxy.clone();
+        let _ = thread::Builder::new()
+            .name("hush-update-download".to_string())
+            .spawn(move || {
+                download_release(&release, &updates_dir, &installed, &cancel, &tx, &move || {
+                    let _ = wake_proxy.send_event(UserEvent::Wake);
+                });
+            });
+    }
+
     pub fn shutdown(&mut self) {
         self.cancel_active_dictation();
         if let Some(cancel) = &self.download_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(cancel) = &self.update_download_cancel {
             cancel.store(true, Ordering::Relaxed);
         }
         self.player.stop();
