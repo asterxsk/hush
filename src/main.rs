@@ -26,8 +26,11 @@ use tracing_subscriber::EnvFilter;
 use wry::{WebContext, WebView, WebViewBuilder};
 
 use crate::coordinator::{Coordinator, CoordinatorCmd, UserEvent};
+use crate::hotkey::HotkeyEvent;
 use crate::paths::AppPaths;
-use crate::platform_window::{apply_dark_mode, begin_window_drag, show_and_focus};
+use crate::platform_window::{
+    apply_dark_mode, begin_window_drag, install_capture_menu_guard, show_and_focus,
+};
 use crate::settings::{Settings, ThemeMode};
 use crate::single_instance::SingleInstanceGuard;
 
@@ -85,6 +88,7 @@ fn main() {
 
     let is_dark = boot_settings.theme != ThemeMode::Light;
     apply_dark_mode(&window, is_dark);
+    install_capture_menu_guard(&window);
 
     guard.install_listener(&window, proxy.clone());
 
@@ -160,10 +164,13 @@ fn main() {
                 return;
             }
             Event::UserEvent(UserEvent::Hotkey(hk)) => {
+                let is_preview = matches!(hk, HotkeyEvent::CapturePreview { .. });
                 if let Some(json) = coordinator.handle_hotkey(hk) {
                     push_json_to_webview(&webview, &json);
                 }
-                need_snapshot = true;
+                if !is_preview {
+                    need_snapshot = true;
+                }
             }
             Event::UserEvent(UserEvent::TrayMenu(id)) => {
                 match coordinator.handle_tray_action(&id) {

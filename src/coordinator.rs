@@ -123,6 +123,7 @@ pub struct AppSnapshot {
     pub version: String,
     pub engine_version: String,
     pub platform: String,
+    pub hotkey_hook_active: bool,
     pub settings: Settings,
     pub models: Vec<DiscoveredModel>,
     pub model_state: ModelLoadState,
@@ -611,6 +612,17 @@ impl Coordinator {
 
     pub fn handle_hotkey(&mut self, ev: HotkeyEvent) -> Option<String> {
         match ev {
+            HotkeyEvent::CapturePreview { target, shortcut } => {
+                let payload = serde_json::json!({
+                    "type": "shortcutCapturePreview",
+                    "target": match target {
+                        CaptureTarget::Transcribe => "transcribe",
+                        CaptureTarget::Cancel => "cancel",
+                    },
+                    "shortcut": shortcut,
+                });
+                return Some(payload.to_string());
+            }
             HotkeyEvent::Captured { target, shortcut } => {
                 if let Some(ref sc) = shortcut {
                     match target {
@@ -1492,6 +1504,7 @@ impl Coordinator {
                 "windows"
             }
             .to_string(),
+            hotkey_hook_active: self.hotkey.is_hook_active(),
             settings: self.settings.clone(),
             models: self.models.clone(),
             model_state: self.model_state.clone(),

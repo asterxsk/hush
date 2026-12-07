@@ -48,6 +48,10 @@ export function App(): React.ReactElement {
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const switcherRef = useRef<HTMLDivElement | null>(null);
   const captureNonceRef = useRef(0);
+  const [capturePreview, setCapturePreview] = useState<{
+    target: "transcribe" | "cancel";
+    shortcut: string;
+  } | null>(null);
   const [capturedShortcut, setCapturedShortcut] = useState<{
     target: "transcribe" | "cancel";
     shortcut: string | null;
@@ -58,7 +62,13 @@ export function App(): React.ReactElement {
     const unsub = subscribeHushMessages<HushMessage>((msg) => {
       if (msg.type === "snapshot") {
         setSnapshot(msg.payload);
+      } else if (msg.type === "shortcutCapturePreview") {
+        setCapturePreview({
+          target: msg.target,
+          shortcut: msg.shortcut,
+        });
       } else if (msg.type === "shortcutCaptured") {
+        setCapturePreview(null);
         captureNonceRef.current += 1;
         setCapturedShortcut({
           target: msg.target,
@@ -156,6 +166,7 @@ export function App(): React.ReactElement {
     return (
       <OnboardingView
         snapshot={snapshot}
+        capturePreview={capturePreview}
         capturedShortcut={capturedShortcut}
         onPatchSettings={patchSettings}
       />
@@ -335,6 +346,7 @@ export function App(): React.ReactElement {
               ) : tab === "general" ? (
                 <GeneralPage
                   snapshot={snapshot}
+                  capturePreview={capturePreview}
                   capturedShortcut={capturedShortcut}
                   onPatchSettings={patchSettings}
                 />

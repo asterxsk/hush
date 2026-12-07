@@ -1,3 +1,5 @@
+pub const MAX_SHORTCUT_KEYS: usize = 3;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureTarget {
     Transcribe,
@@ -9,10 +11,19 @@ pub enum HotkeyEvent {
     TranscribeDown,
     TranscribeUp,
     CancelPressed,
+    CapturePreview {
+        target: CaptureTarget,
+        shortcut: String,
+    },
     Captured {
         target: CaptureTarget,
         shortcut: Option<String>,
     },
+}
+
+#[cfg(target_os = "windows")]
+pub fn is_capturing() -> bool {
+    imp::is_capturing()
 }
 
 #[cfg(target_os = "windows")]
@@ -38,74 +49,91 @@ mod imp {
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG,
         PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-        WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
     };
 
-    use super::{CaptureTarget, HotkeyEvent};
+    use super::{CaptureTarget, HotkeyEvent, MAX_SHORTCUT_KEYS};
 
     const HUSH_SYNTHETIC_EXTRA_INFO: usize = 0x4855_5348;
+    const WM_APP_SUPPRESS_MENU: u32 = WM_APP + 1;
+
+    static CAPTURING_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+    pub fn is_capturing() -> bool {
+        CAPTURING_ACTIVE.load(Ordering::Acquire)
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum KeySpec {
+        AnyCtrl,
+        AnyAlt,
+        AnyShift,
+        AnyWin,
+        Exact(u16),
+    }
+
+    impl KeySpec {
+        fn matches_vk(self, vk: u16) -> bool {
+            match self {
+                Self::AnyCtrl => {
+                    vk == VK_LCONTROL.0 || vk == VK_RCONTROL.0 || vk == VK_CONTROL.0
+                }
+                Self::AnyAlt => vk == VK_LMENU.0 || vk == VK_RMENU.0 || vk == VK_MENU.0,
+                Self::AnyShift => vk == VK_LSHIFT.0 || vk == VK_RSHIFT.0 || vk == VK_SHIFT.0,
+                Self::AnyWin => vk == VK_LWIN.0 || vk == VK_RWIN.0,
+                Self::Exact(exact) => vk == exact,
+            }
+        }
+
+        fn uses_alt_or_win(self) -> bool {
+            match self {
+                Self::AnyAlt | Self::AnyWin => true,
+                Self::Exact(vk) => {
+                    vk == VK_LMENU.0
+                        || vk == VK_RMENU.0
+                        || vk == VK_MENU.0
+                        || vk == VK_LWIN.0
+                        || vk == VK_RWIN.0
+                }
+                _ => false,
+            }
+        }
+    }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct ParsedShortcut {
-        ctrl: bool,
-        alt: bool,
-        shift: bool,
-        win: bool,
-        trigger_vk: u16,
-        is_solo_modifier: bool,
+        keys: Vec<KeySpec>,
     }
 
     impl ParsedShortcut {
         fn parse(raw: &str) -> Option<Self> {
-            let parts: Vec<String> = raw
+            let mut keys = Vec::new();
+            for part in raw
                 .split('+')
                 .map(|p| p.trim().to_ascii_lowercase())
                 .filter(|p| !p.is_empty())
-                .collect();
-            if parts.is_empty() {
-                return None;
-            }
-            if parts.len() == 1
-                && let Some(vk) = solo_modifier_vk(&parts[0])
             {
-                return Some(Self {
-                    ctrl: false,
-                    alt: false,
-                    shift: false,
-                    win: false,
-                    trigger_vk: vk,
-                    is_solo_modifier: true,
-                });
-            }
-
-            let mut ctrl = false;
-            let mut alt = false;
-            let mut shift = false;
-            let mut win = false;
-            let mut trigger_vk = None;
-
-            for part in &parts {
-                match part.as_str() {
-                    "ctrl" | "control" => ctrl = true,
-                    "alt" | "option" => alt = true,
-                    "shift" => shift = true,
-                    "win" | "super" | "meta" | "cmd" | "command" => win = true,
-                    other => {
-                        if let Some(vk) = token_to_vk(other) {
-                            trigger_vk = Some(vk);
-                        }
-                    }
+                let spec = token_to_key_spec(&part)?;
+                if !keys.contains(&spec) {
+                    keys.push(spec);
+                }
+                if keys.len() == MAX_SHORTCUT_KEYS {
+                    break;
                 }
             }
+            if keys.is_empty() {
+                return None;
+            }
+            Some(Self { keys })
+        }
 
-            Some(Self {
-                ctrl,
-                alt,
-                shift,
-                win,
-                trigger_vk: trigger_vk?,
-                is_solo_modifier: false,
-            })
+        fn contains_vk(&self, vk: u16) -> bool {
+            self.keys.iter().any(|spec| spec.matches_vk(vk))
+        }
+
+        fn uses_alt_or_win(&self) -> bool {
+            self.keys.iter().any(|spec| spec.uses_alt_or_win())
         }
     }
 
@@ -114,17 +142,13 @@ mod imp {
         cancel: Option<ParsedShortcut>,
         transcribe_active: bool,
         capture: Option<CaptureTarget>,
-        capture_saw_non_mod: bool,
-        capture_pending_solo_mod: Option<u16>,
+        capture_chord: Vec<u16>,
         capture_swallowed_vks: [bool; 256],
-        mod_lctrl: bool,
-        mod_rctrl: bool,
-        mod_lalt: bool,
-        mod_ralt: bool,
-        mod_lshift: bool,
-        mod_rshift: bool,
-        mod_lwin: bool,
-        mod_rwin: bool,
+        active_swallowed_vks: [bool; 256],
+        pressed_vks: [bool; 256],
+        altgr_swallowed_lctrl: bool,
+        last_lctrl_down: Option<u32>,
+        altgr_paired_lctrl_active: bool,
     }
 
     impl Default for HookState {
@@ -134,17 +158,13 @@ mod imp {
                 cancel: None,
                 transcribe_active: false,
                 capture: None,
-                capture_saw_non_mod: false,
-                capture_pending_solo_mod: None,
+                capture_chord: Vec::with_capacity(MAX_SHORTCUT_KEYS),
                 capture_swallowed_vks: [false; 256],
-                mod_lctrl: false,
-                mod_rctrl: false,
-                mod_lalt: false,
-                mod_ralt: false,
-                mod_lshift: false,
-                mod_rshift: false,
-                mod_lwin: false,
-                mod_rwin: false,
+                active_swallowed_vks: [false; 256],
+                pressed_vks: [false; 256],
+                altgr_swallowed_lctrl: false,
+                last_lctrl_down: None,
+                altgr_paired_lctrl_active: false,
             }
         }
     }
@@ -152,61 +172,20 @@ mod imp {
     struct HookAction {
         swallow: bool,
         emit_event: Option<HotkeyEvent>,
-        suppress_alt_menu: bool,
+        suppress_os_menu: bool,
     }
 
     impl HookState {
-        fn ctrl(&self) -> bool {
-            self.mod_lctrl || self.mod_rctrl
-        }
-        fn alt(&self) -> bool {
-            self.mod_lalt || self.mod_ralt
-        }
-        fn shift(&self) -> bool {
-            self.mod_lshift || self.mod_rshift
-        }
-        fn win(&self) -> bool {
-            self.mod_lwin || self.mod_rwin
+        fn is_vk_down(&self, vk: u16) -> bool {
+            self.pressed_vks
+                .get(vk as usize)
+                .copied()
+                .unwrap_or(false)
         }
 
-        fn held_modifier_count(&self) -> u8 {
-            u8::from(self.mod_lctrl)
-                + u8::from(self.mod_rctrl)
-                + u8::from(self.mod_lalt)
-                + u8::from(self.mod_ralt)
-                + u8::from(self.mod_lshift)
-                + u8::from(self.mod_rshift)
-                + u8::from(self.mod_lwin)
-                + u8::from(self.mod_rwin)
-        }
-
-        fn is_modifier_currently_down(&self, vk: u16) -> bool {
-            match vk {
-                v if v == VK_LCONTROL.0 => self.mod_lctrl,
-                v if v == VK_RCONTROL.0 => self.mod_rctrl,
-                v if v == VK_CONTROL.0 => self.ctrl(),
-                v if v == VK_LMENU.0 => self.mod_lalt,
-                v if v == VK_RMENU.0 => self.mod_ralt,
-                v if v == VK_MENU.0 => self.alt(),
-                v if v == VK_LSHIFT.0 => self.mod_lshift,
-                v if v == VK_RSHIFT.0 => self.mod_rshift,
-                v if v == VK_SHIFT.0 => self.shift(),
-                v if v == VK_LWIN.0 => self.mod_lwin,
-                v if v == VK_RWIN.0 => self.mod_rwin,
-                _ => false,
-            }
-        }
-
-        fn sync_modifiers_from_os(&mut self) {
-            unsafe {
-                self.mod_lctrl = (GetAsyncKeyState(i32::from(VK_LCONTROL.0)) as u16 & 0x8000) != 0;
-                self.mod_rctrl = (GetAsyncKeyState(i32::from(VK_RCONTROL.0)) as u16 & 0x8000) != 0;
-                self.mod_lalt = (GetAsyncKeyState(i32::from(VK_LMENU.0)) as u16 & 0x8000) != 0;
-                self.mod_ralt = (GetAsyncKeyState(i32::from(VK_RMENU.0)) as u16 & 0x8000) != 0;
-                self.mod_lshift = (GetAsyncKeyState(i32::from(VK_LSHIFT.0)) as u16 & 0x8000) != 0;
-                self.mod_rshift = (GetAsyncKeyState(i32::from(VK_RSHIFT.0)) as u16 & 0x8000) != 0;
-                self.mod_lwin = (GetAsyncKeyState(i32::from(VK_LWIN.0)) as u16 & 0x8000) != 0;
-                self.mod_rwin = (GetAsyncKeyState(i32::from(VK_RWIN.0)) as u16 & 0x8000) != 0;
+        fn set_vk_down(&mut self, vk: u16, down: bool) {
+            if let Some(slot) = self.pressed_vks.get_mut(vk as usize) {
+                *slot = down;
             }
         }
 
@@ -229,84 +208,231 @@ mod imp {
             }
         }
 
-        fn process_key(&mut self, vk: u16, is_down: bool, is_up: bool, cancel_armed: bool) -> HookAction {
+        fn mark_active_swallowed(&mut self, vk: u16) {
+            if let Some(slot) = self.active_swallowed_vks.get_mut(vk as usize) {
+                *slot = true;
+            }
+        }
+
+        fn is_active_swallowed(&self, vk: u16) -> bool {
+            self.active_swallowed_vks
+                .get(vk as usize)
+                .copied()
+                .unwrap_or(false)
+        }
+
+        fn clear_active_swallowed(&mut self, vk: u16) {
+            if let Some(slot) = self.active_swallowed_vks.get_mut(vk as usize) {
+                *slot = false;
+            }
+        }
+
+        fn clear_capture_state(&mut self) {
+            self.capture = None;
+            self.capture_chord.clear();
+            CAPTURING_ACTIVE.store(false, Ordering::Release);
+        }
+
+        fn reconcile_stuck_keys_from_os(&mut self, incoming_vk: u16) {
+            for vk in 1u16..256u16 {
+                if vk == incoming_vk || !self.pressed_vks[vk as usize] {
+                    continue;
+                }
+                if self.is_capture_swallowed(vk) || self.is_active_swallowed(vk) {
+                    continue;
+                }
+                let down_now =
+                    unsafe { (GetAsyncKeyState(i32::from(vk)) as u16 & 0x8000) != 0 };
+                if !down_now {
+                    self.pressed_vks[vk as usize] = false;
+                }
+            }
+        }
+
+        fn satisfies(&self, spec: KeySpec) -> bool {
+            match spec {
+                KeySpec::AnyCtrl => {
+                    self.is_vk_down(VK_LCONTROL.0)
+                        || self.is_vk_down(VK_RCONTROL.0)
+                        || self.is_vk_down(VK_CONTROL.0)
+                }
+                KeySpec::AnyAlt => {
+                    self.is_vk_down(VK_LMENU.0)
+                        || self.is_vk_down(VK_RMENU.0)
+                        || self.is_vk_down(VK_MENU.0)
+                }
+                KeySpec::AnyShift => {
+                    self.is_vk_down(VK_LSHIFT.0)
+                        || self.is_vk_down(VK_RSHIFT.0)
+                        || self.is_vk_down(VK_SHIFT.0)
+                }
+                KeySpec::AnyWin => self.is_vk_down(VK_LWIN.0) || self.is_vk_down(VK_RWIN.0),
+                KeySpec::Exact(vk) => self.is_vk_down(vk),
+            }
+        }
+
+        fn is_shortcut_satisfied(&self, sc: &ParsedShortcut) -> bool {
+            sc.keys.iter().all(|spec| self.satisfies(*spec))
+        }
+
+        fn matches_exact_chord(&self, sc: &ParsedShortcut, trigger_vk: u16) -> bool {
+            if !sc.contains_vk(trigger_vk) {
+                return false;
+            }
+            if !self.is_shortcut_satisfied(sc) {
+                return false;
+            }
+            for (idx, &down) in self.pressed_vks.iter().enumerate() {
+                if down && !sc.contains_vk(idx as u16) {
+                    return false;
+                }
+            }
+            true
+        }
+
+        fn process_key(
+            &mut self,
+            vk: u16,
+            scan_code: u32,
+            time_ms: u32,
+            is_down: bool,
+            is_up: bool,
+            cancel_armed: bool,
+        ) -> HookAction {
+            // Windows AltGr (Right Alt on international/Indian/EU layouts) synthesizes a fake
+            // VK_LCONTROL with scanCode 0x21D (bit 0x200 set) immediately before VK_RMENU.
+            // Strip it so Right Alt works reliably both solo and in chords.
+            if is_altgr_synthetic_lctrl(vk, scan_code) {
+                if is_down {
+                    let swallow = self.capture.is_some() || self.altgr_swallowed_lctrl;
+                    if swallow {
+                        self.altgr_swallowed_lctrl = true;
+                    }
+                    return HookAction {
+                        swallow,
+                        emit_event: None,
+                        suppress_os_menu: false,
+                    };
+                }
+                if is_up {
+                    let swallow = self.altgr_swallowed_lctrl;
+                    self.altgr_swallowed_lctrl = false;
+                    return HookAction {
+                        swallow,
+                        emit_event: None,
+                        suppress_os_menu: false,
+                    };
+                }
+            }
+
+            let norm_vk = normalize_capture_vk(vk);
+
+            // Secondary AltGr safety net for keyboard drivers that omit bit 0x200 on scanCode
+            // but emit VK_LCONTROL + VK_RMENU with identical timestamps (<= 5ms apart).
+            if is_down && norm_vk == VK_LCONTROL.0 && !self.is_vk_down(VK_LCONTROL.0) {
+                self.last_lctrl_down = Some(time_ms);
+            } else if is_down
+                && norm_vk == VK_RMENU.0
+                && let Some(lctrl_time) = self.last_lctrl_down
+                && time_ms.wrapping_sub(lctrl_time) <= 5
+                && self.is_vk_down(VK_LCONTROL.0)
+            {
+                self.set_vk_down(VK_LCONTROL.0, false);
+                self.capture_chord.retain(|&k| k != VK_LCONTROL.0);
+                self.altgr_paired_lctrl_active = true;
+                self.last_lctrl_down = None;
+            } else if is_up && norm_vk == VK_LCONTROL.0 {
+                self.last_lctrl_down = None;
+                if self.altgr_paired_lctrl_active {
+                    self.altgr_paired_lctrl_active = false;
+                    let swallow = self.is_capture_swallowed(vk);
+                    if swallow {
+                        self.clear_capture_swallowed(vk);
+                    }
+                    self.set_vk_down(vk, false);
+                    return HookAction {
+                        swallow,
+                        emit_event: None,
+                        suppress_os_menu: false,
+                    };
+                }
+            }
+
             let mut swallow = false;
             let mut emit_event: Option<HotkeyEvent> = None;
-            let mut suppress_alt_menu = false;
-            let is_mod = is_modifier_vk(vk);
+            let mut suppress_os_menu = false;
 
             if is_down {
                 if let Some(target) = self.capture {
-                    // Swallow every keydown while capturing so Alt/Win/etc. never open menus or leak to the app.
+                    // Swallow every keydown while capturing so Alt+Space, Win+Space, Win+J,
+                    // Right Alt, etc. never trigger Windows menus or leak to the app.
                     swallow = true;
                     self.mark_capture_swallowed(vk);
-                    if vk == VK_ESCAPE.0 {
-                        if self.alt() {
-                            suppress_alt_menu = true;
-                        }
-                        self.capture = None;
-                        self.capture_saw_non_mod = false;
-                        self.capture_pending_solo_mod = None;
+                    self.set_vk_down(norm_vk, true);
+
+                    if norm_vk == VK_ESCAPE.0 && self.capture_chord.is_empty() {
+                        self.clear_capture_state();
                         emit_event = Some(HotkeyEvent::Captured {
                             target,
                             shortcut: None,
                         });
-                    } else if is_mod {
-                        let was_down = self.is_modifier_currently_down(vk);
-                        self.update_modifier(vk, true);
-                        if !was_down {
-                            if self.held_modifier_count() == 1 {
-                                self.capture_pending_solo_mod = solo_mod_vk_to_name(vk).map(|_| vk);
-                            } else {
-                                self.capture_pending_solo_mod = None;
+                    } else if is_bindable_vk(norm_vk) {
+                        if !self.capture_chord.contains(&norm_vk)
+                            && self.capture_chord.len() < MAX_SHORTCUT_KEYS
+                        {
+                            self.capture_chord.push(norm_vk);
+                            if self.capture_chord.len() >= MAX_SHORTCUT_KEYS {
+                                let formatted = format_chord(&self.capture_chord);
+                                self.clear_capture_state();
+                                emit_event = Some(HotkeyEvent::Captured {
+                                    target,
+                                    shortcut: formatted,
+                                });
+                            } else if let Some(preview) = format_chord(&self.capture_chord) {
+                                emit_event = Some(HotkeyEvent::CapturePreview {
+                                    target,
+                                    shortcut: preview,
+                                });
                             }
                         }
-                    } else if let Some(formatted) = self.format_capture(vk) {
-                        if self.alt() {
-                            suppress_alt_menu = true;
-                        }
-                        self.capture = None;
-                        self.capture_saw_non_mod = true;
-                        self.capture_pending_solo_mod = None;
-                        emit_event = Some(HotkeyEvent::Captured {
-                            target,
-                            shortcut: Some(formatted),
-                        });
                     }
                 } else if self.is_capture_swallowed(vk) {
                     // Auto-repeat of a key swallowed during capture: keep swallowing until release.
                     swallow = true;
+                } else if self.is_active_swallowed(vk) {
+                    // Auto-repeat of a key that triggered the active shortcut: keep swallowing.
+                    swallow = true;
                 } else {
-                    if is_mod {
-                        self.update_modifier(vk, true);
-                    }
+                    self.set_vk_down(norm_vk, true);
 
                     if cancel_armed
                         && let Some(cancel) = self.cancel.clone()
-                        && self.matches(&cancel, vk)
+                        && self.matches_exact_chord(&cancel, norm_vk)
                     {
                         emit_event = Some(HotkeyEvent::CancelPressed);
-                        swallow = true;
-                        if cancel.alt {
-                            suppress_alt_menu = true;
+                        if !is_modifier_vk(norm_vk) {
+                            swallow = true;
+                            self.mark_active_swallowed(vk);
+                        }
+                        if cancel.uses_alt_or_win() {
+                            suppress_os_menu = true;
                         }
                     }
 
                     if emit_event.is_none()
                         && let Some(sc) = self.transcribe.clone()
-                        && self.matches(&sc, vk)
+                        && self.matches_exact_chord(&sc, norm_vk)
                     {
                         if !self.transcribe_active {
                             self.transcribe_active = true;
                             emit_event = Some(HotkeyEvent::TranscribeDown);
                         }
-                        if !sc.is_solo_modifier {
+                        if !is_modifier_vk(norm_vk) {
                             swallow = true;
-                            if sc.alt {
-                                suppress_alt_menu = true;
-                            }
-                        } else if sc.trigger_vk == VK_LMENU.0 || sc.trigger_vk == VK_RMENU.0 {
-                            suppress_alt_menu = true;
+                            self.mark_active_swallowed(vk);
+                        }
+                        if sc.uses_alt_or_win() {
+                            suppress_os_menu = true;
                         }
                     }
                 }
@@ -317,50 +443,30 @@ mod imp {
                     swallow = true;
                 }
 
-                if let Some(target) = self.capture {
-                    if is_mod {
-                        let is_alt_vk = vk == VK_LMENU.0 || vk == VK_RMENU.0 || vk == VK_MENU.0;
-                        self.update_modifier(vk, false);
-                        if !self.capture_saw_non_mod
-                            && let Some(pending_vk) = self.capture_pending_solo_mod
-                            && pending_vk == vk
-                            && let Some(name) = solo_mod_vk_to_name(vk)
-                        {
-                            self.capture = None;
-                            self.capture_pending_solo_mod = None;
-                            if is_alt_vk && !was_capture_swallowed {
-                                suppress_alt_menu = true;
-                            }
-                            emit_event = Some(HotkeyEvent::Captured {
-                                target,
-                                shortcut: Some(name.to_string()),
-                            });
-                        }
-                    }
-                } else if was_capture_swallowed {
-                    if is_mod {
-                        self.update_modifier(vk, false);
-                    }
-                } else {
-                    if let Some(sc) = self.transcribe.clone() {
-                        let released_active = if sc.is_solo_modifier {
-                            vk == sc.trigger_vk
-                        } else {
-                            vk == sc.trigger_vk
-                                || (is_mod && !modifier_still_satisfied(self, &sc, vk))
-                        };
+                self.set_vk_down(norm_vk, false);
 
-                        let was_active = self.transcribe_active;
-                        if was_active && released_active {
-                            self.transcribe_active = false;
-                            emit_event = Some(HotkeyEvent::TranscribeUp);
-                        }
-                        if !sc.is_solo_modifier && vk == sc.trigger_vk && was_active {
-                            swallow = true;
-                        }
+                if let Some(target) = self.capture {
+                    // Commit the chord on the first release of a recorded key (for 1- or 2-key
+                    // shortcuts; 3-key shortcuts already committed on the 3rd keydown).
+                    if !self.capture_chord.is_empty() && self.capture_chord.contains(&norm_vk) {
+                        let formatted = format_chord(&self.capture_chord);
+                        self.clear_capture_state();
+                        emit_event = Some(HotkeyEvent::Captured {
+                            target,
+                            shortcut: formatted,
+                        });
                     }
-                    if is_mod {
-                        self.update_modifier(vk, false);
+                } else if !was_capture_swallowed {
+                    if self.is_active_swallowed(vk) {
+                        self.clear_active_swallowed(vk);
+                        swallow = true;
+                    }
+                    if self.transcribe_active
+                        && let Some(sc) = self.transcribe.clone()
+                        && !self.is_shortcut_satisfied(&sc)
+                    {
+                        self.transcribe_active = false;
+                        emit_event = Some(HotkeyEvent::TranscribeUp);
                     }
                 }
             }
@@ -368,70 +474,15 @@ mod imp {
             HookAction {
                 swallow,
                 emit_event,
-                suppress_alt_menu,
+                suppress_os_menu,
             }
-        }
-
-        fn update_modifier(&mut self, vk: u16, is_down: bool) {
-            match vk {
-                v if v == VK_LCONTROL.0 => self.mod_lctrl = is_down,
-                v if v == VK_RCONTROL.0 => self.mod_rctrl = is_down,
-                v if v == VK_CONTROL.0 => {
-                    self.mod_lctrl = is_down;
-                    self.mod_rctrl = is_down;
-                }
-                v if v == VK_LMENU.0 => self.mod_lalt = is_down,
-                v if v == VK_RMENU.0 => self.mod_ralt = is_down,
-                v if v == VK_MENU.0 => {
-                    self.mod_lalt = is_down;
-                    self.mod_ralt = is_down;
-                }
-                v if v == VK_LSHIFT.0 => self.mod_lshift = is_down,
-                v if v == VK_RSHIFT.0 => self.mod_rshift = is_down,
-                v if v == VK_SHIFT.0 => {
-                    self.mod_lshift = is_down;
-                    self.mod_rshift = is_down;
-                }
-                v if v == VK_LWIN.0 => self.mod_lwin = is_down,
-                v if v == VK_RWIN.0 => self.mod_rwin = is_down,
-                _ => {}
-            }
-        }
-
-        fn matches(&self, sc: &ParsedShortcut, vk: u16) -> bool {
-            if sc.is_solo_modifier {
-                return vk == sc.trigger_vk;
-            }
-            vk == sc.trigger_vk
-                && self.ctrl() == sc.ctrl
-                && self.alt() == sc.alt
-                && self.shift() == sc.shift
-                && self.win() == sc.win
-        }
-
-        fn format_capture(&self, vk: u16) -> Option<String> {
-            let key_name = vk_to_token(vk)?;
-            let mut parts = Vec::new();
-            if self.ctrl() {
-                parts.push("ctrl".to_string());
-            }
-            if self.alt() {
-                parts.push("alt".to_string());
-            }
-            if self.shift() {
-                parts.push("shift".to_string());
-            }
-            if self.win() {
-                parts.push("win".to_string());
-            }
-            parts.push(key_name);
-            Some(parts.join("+"))
         }
     }
 
     struct SharedHookCtx {
         state: Mutex<HookState>,
         cancel_armed: Arc<AtomicBool>,
+        hook_thread_id: Arc<AtomicU32>,
         emit: Box<dyn Fn(HotkeyEvent) + Send + Sync>,
     }
 
@@ -450,6 +501,7 @@ mod imp {
             on_event: impl Fn(HotkeyEvent) + Send + Sync + 'static,
         ) -> Self {
             let cancel_armed = Arc::new(AtomicBool::new(false));
+            let thread_id = Arc::new(AtomicU32::new(0));
             let _ = HOOK_CTX.set(SharedHookCtx {
                 state: Mutex::new(HookState {
                     transcribe: ParsedShortcut::parse(transcribe_shortcut),
@@ -457,11 +509,12 @@ mod imp {
                     ..HookState::default()
                 }),
                 cancel_armed: Arc::clone(&cancel_armed),
+                hook_thread_id: Arc::clone(&thread_id),
                 emit: Box::new(on_event),
             });
 
-            let thread_id = Arc::new(AtomicU32::new(0));
             let tid_clone = Arc::clone(&thread_id);
+            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<bool>(1);
 
             let join = thread::Builder::new()
                 .name("hush-hotkey".to_string())
@@ -469,27 +522,51 @@ mod imp {
                     tid_clone.store(GetCurrentThreadId(), Ordering::SeqCst);
                     let hmod = GetModuleHandleW(None).ok().map(HINSTANCE::from);
                     let hook =
-                        SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), hmod, 0);
+                        SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), hmod, 0)
+                            .or_else(|_| {
+                                SetWindowsHookExW(
+                                    WH_KEYBOARD_LL,
+                                    Some(keyboard_hook_proc),
+                                    None,
+                                    0,
+                                )
+                            });
                     let Ok(hhook) = hook else {
                         tracing::error!("Failed to install global keyboard hook: {hook:?}");
+                        HOOK_ACTIVE.store(false, Ordering::Release);
+                        let _ = ready_tx.send(false);
                         return;
                     };
+                    HOOK_ACTIVE.store(true, Ordering::Release);
+                    let _ = ready_tx.send(true);
+                    tracing::info!("Global keyboard hook installed");
 
                     let mut msg = MSG::default();
                     while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                        if msg.message == WM_APP_SUPPRESS_MENU {
+                            send_unassigned_vk_tap();
+                            continue;
+                        }
                         let _ = TranslateMessage(&msg);
                         DispatchMessageW(&msg);
                     }
 
+                    HOOK_ACTIVE.store(false, Ordering::Release);
                     let _ = UnhookWindowsHookEx(hhook);
                 })
                 .expect("spawn hush-hotkey thread");
+
+            let _ = ready_rx.recv_timeout(std::time::Duration::from_millis(500));
 
             Self {
                 thread_id,
                 cancel_armed,
                 join: Some(join),
             }
+        }
+
+        pub fn is_hook_active(&self) -> bool {
+            HOOK_ACTIVE.load(Ordering::Acquire)
         }
 
         pub fn update_shortcuts(&self, transcribe: &str, cancel: &str) {
@@ -510,11 +587,16 @@ mod imp {
             if let Some(ctx) = HOOK_CTX.get()
                 && let Ok(mut st) = ctx.state.lock()
             {
-                st.sync_modifiers_from_os();
                 st.capture = Some(target);
-                st.capture_saw_non_mod = false;
-                st.capture_pending_solo_mod = None;
+                st.capture_chord.clear();
                 st.capture_swallowed_vks = [false; 256];
+                st.active_swallowed_vks = [false; 256];
+                st.pressed_vks = [false; 256];
+                st.transcribe_active = false;
+                st.altgr_swallowed_lctrl = false;
+                st.altgr_paired_lctrl_active = false;
+                st.last_lctrl_down = None;
+                CAPTURING_ACTIVE.store(true, Ordering::Release);
             }
         }
 
@@ -522,15 +604,14 @@ mod imp {
             if let Some(ctx) = HOOK_CTX.get()
                 && let Ok(mut st) = ctx.state.lock()
             {
-                st.capture = None;
-                st.capture_saw_non_mod = false;
-                st.capture_pending_solo_mod = None;
+                st.clear_capture_state();
             }
         }
     }
 
     impl Drop for HotkeyManager {
         fn drop(&mut self) {
+            CAPTURING_ACTIVE.store(false, Ordering::Release);
             let tid = self.thread_id.load(Ordering::SeqCst);
             if tid != 0 {
                 unsafe {
@@ -562,6 +643,8 @@ mod imp {
         let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
         let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
         let vk = kb.vkCode as u16;
+        let scan_code = kb.scanCode;
+        let time_ms = kb.time;
 
         let Some(ctx) = HOOK_CTX.get() else {
             return unsafe { CallNextHookEx(Some(HHOOK::default()), code, wparam, lparam) };
@@ -571,15 +654,28 @@ mod imp {
             if is_injected && st.capture.is_none() && !st.is_capture_swallowed(vk) {
                 return unsafe { CallNextHookEx(Some(HHOOK::default()), code, wparam, lparam) };
             }
-            st.process_key(vk, is_down, is_up, ctx.cancel_armed.load(Ordering::SeqCst))
+            if is_down && st.capture.is_none() && !is_altgr_synthetic_lctrl(vk, scan_code) {
+                st.reconcile_stuck_keys_from_os(normalize_capture_vk(vk));
+            }
+            st.process_key(
+                vk,
+                scan_code,
+                time_ms,
+                is_down,
+                is_up,
+                ctx.cancel_armed.load(Ordering::SeqCst),
+            )
         } else {
             return unsafe { CallNextHookEx(Some(HHOOK::default()), code, wparam, lparam) };
         };
 
-        if action.suppress_alt_menu {
-            thread::spawn(|| {
-                send_unassigned_vk_tap();
-            });
+        if action.suppress_os_menu {
+            let tid = ctx.hook_thread_id.load(Ordering::Relaxed);
+            if tid != 0 {
+                unsafe {
+                    let _ = PostThreadMessageW(tid, WM_APP_SUPPRESS_MENU, WPARAM(0), LPARAM(0));
+                }
+            }
         }
 
         if let Some(ev) = action.emit_event {
@@ -625,35 +721,22 @@ mod imp {
         }
     }
 
-    fn modifier_still_satisfied(st: &HookState, sc: &ParsedShortcut, released_vk: u16) -> bool {
-        let ctrl_now = match released_vk {
-            v if v == VK_LCONTROL.0 => st.mod_rctrl,
-            v if v == VK_RCONTROL.0 => st.mod_lctrl,
-            v if v == VK_CONTROL.0 => false,
-            _ => st.ctrl(),
-        };
-        let alt_now = match released_vk {
-            v if v == VK_LMENU.0 => st.mod_ralt,
-            v if v == VK_RMENU.0 => st.mod_lalt,
-            v if v == VK_MENU.0 => false,
-            _ => st.alt(),
-        };
-        let shift_now = match released_vk {
-            v if v == VK_LSHIFT.0 => st.mod_rshift,
-            v if v == VK_RSHIFT.0 => st.mod_lshift,
-            v if v == VK_SHIFT.0 => false,
-            _ => st.shift(),
-        };
-        let win_now = match released_vk {
-            v if v == VK_LWIN.0 => st.mod_rwin,
-            v if v == VK_RWIN.0 => st.mod_lwin,
-            _ => st.win(),
-        };
+    fn is_altgr_synthetic_lctrl(vk: u16, scan_code: u32) -> bool {
+        vk == VK_LCONTROL.0 && (scan_code == 0x21D || (scan_code & 0x200) != 0)
+    }
 
-        (!sc.ctrl || ctrl_now)
-            && (!sc.alt || alt_now)
-            && (!sc.shift || shift_now)
-            && (!sc.win || win_now)
+    fn normalize_capture_vk(vk: u16) -> u16 {
+        match vk {
+            v if v == VK_CONTROL.0 => VK_LCONTROL.0,
+            v if v == VK_MENU.0 => VK_LMENU.0,
+            v if v == VK_SHIFT.0 => VK_LSHIFT.0,
+            other => other,
+        }
+    }
+
+    fn is_bindable_vk(vk: u16) -> bool {
+        // Exclude null, mouse buttons (0x01..=0x06), synthetic 0xE8, and sentinel 0xFF.
+        vk >= 0x08 && vk != 0xE8 && vk < 0xFF
     }
 
     fn is_modifier_vk(vk: u16) -> bool {
@@ -673,18 +756,128 @@ mod imp {
         )
     }
 
-    fn solo_modifier_vk(token: &str) -> Option<u16> {
+    fn modifier_sort_rank(vk: u16) -> u8 {
+        match vk {
+            v if v == VK_LCONTROL.0 || v == VK_RCONTROL.0 || v == VK_CONTROL.0 => 0,
+            v if v == VK_LMENU.0 || v == VK_RMENU.0 || v == VK_MENU.0 => 1,
+            v if v == VK_LSHIFT.0 || v == VK_RSHIFT.0 || v == VK_SHIFT.0 => 2,
+            v if v == VK_LWIN.0 || v == VK_RWIN.0 => 3,
+            _ => 4,
+        }
+    }
+
+    fn format_chord(chord: &[u16]) -> Option<String> {
+        if chord.is_empty() {
+            return None;
+        }
+        let mut ordered: Vec<u16> = chord.iter().copied().take(MAX_SHORTCUT_KEYS).collect();
+        ordered.sort_by_key(|&vk| modifier_sort_rank(vk));
+
+        if ordered.len() == 1 {
+            let vk = ordered[0];
+            if let Some(solo) = solo_mod_vk_to_name(vk) {
+                return Some(solo.to_string());
+            }
+            return vk_to_token(vk);
+        }
+
+        let has_both_ctrl =
+            ordered.contains(&VK_LCONTROL.0) && ordered.contains(&VK_RCONTROL.0);
+        let has_both_alt = ordered.contains(&VK_LMENU.0) && ordered.contains(&VK_RMENU.0);
+        let has_both_shift = ordered.contains(&VK_LSHIFT.0) && ordered.contains(&VK_RSHIFT.0);
+        let has_both_win = ordered.contains(&VK_LWIN.0) && ordered.contains(&VK_RWIN.0);
+
+        let mut parts = Vec::with_capacity(ordered.len());
+        for vk in ordered {
+            let token = match vk {
+                v if v == VK_LCONTROL.0 => {
+                    if has_both_ctrl {
+                        "ctrl_left".to_string()
+                    } else {
+                        "ctrl".to_string()
+                    }
+                }
+                v if v == VK_RCONTROL.0 => {
+                    if has_both_ctrl {
+                        "ctrl_right".to_string()
+                    } else {
+                        "ctrl".to_string()
+                    }
+                }
+                v if v == VK_CONTROL.0 => "ctrl".to_string(),
+                v if v == VK_LMENU.0 => {
+                    if has_both_alt {
+                        "alt_left".to_string()
+                    } else {
+                        "alt".to_string()
+                    }
+                }
+                v if v == VK_RMENU.0 => {
+                    if has_both_alt {
+                        "alt_right".to_string()
+                    } else {
+                        "alt".to_string()
+                    }
+                }
+                v if v == VK_MENU.0 => "alt".to_string(),
+                v if v == VK_LSHIFT.0 => {
+                    if has_both_shift {
+                        "shift_left".to_string()
+                    } else {
+                        "shift".to_string()
+                    }
+                }
+                v if v == VK_RSHIFT.0 => {
+                    if has_both_shift {
+                        "shift_right".to_string()
+                    } else {
+                        "shift".to_string()
+                    }
+                }
+                v if v == VK_SHIFT.0 => "shift".to_string(),
+                v if v == VK_LWIN.0 => {
+                    if has_both_win {
+                        "win_left".to_string()
+                    } else {
+                        "win".to_string()
+                    }
+                }
+                v if v == VK_RWIN.0 => {
+                    if has_both_win {
+                        "win_right".to_string()
+                    } else {
+                        "win".to_string()
+                    }
+                }
+                other => vk_to_token(other)?,
+            };
+            if !parts.contains(&token) {
+                parts.push(token);
+            }
+        }
+
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("+"))
+        }
+    }
+
+    fn token_to_key_spec(token: &str) -> Option<KeySpec> {
         match token {
-            "alt_right" | "ralt" => Some(VK_RMENU.0),
-            "alt_left" | "lalt" => Some(VK_LMENU.0),
-            "ctrl_right" | "rctrl" => Some(VK_RCONTROL.0),
-            "ctrl_left" | "lctrl" => Some(VK_LCONTROL.0),
-            "shift_right" | "rshift" => Some(VK_RSHIFT.0),
-            "shift_left" | "lshift" => Some(VK_LSHIFT.0),
-            "win_right" | "rwin" => Some(VK_RWIN.0),
-            "win_left" | "lwin" => Some(VK_LWIN.0),
-            "capslock" => Some(VK_CAPITAL.0),
-            _ => None,
+            "ctrl" | "control" => Some(KeySpec::AnyCtrl),
+            "alt" | "option" => Some(KeySpec::AnyAlt),
+            "shift" => Some(KeySpec::AnyShift),
+            "win" | "super" | "meta" | "cmd" | "command" => Some(KeySpec::AnyWin),
+            "alt_right" | "ralt" | "option_right" => Some(KeySpec::Exact(VK_RMENU.0)),
+            "alt_left" | "lalt" | "option_left" => Some(KeySpec::Exact(VK_LMENU.0)),
+            "ctrl_right" | "rctrl" => Some(KeySpec::Exact(VK_RCONTROL.0)),
+            "ctrl_left" | "lctrl" => Some(KeySpec::Exact(VK_LCONTROL.0)),
+            "shift_right" | "rshift" => Some(KeySpec::Exact(VK_RSHIFT.0)),
+            "shift_left" | "lshift" => Some(KeySpec::Exact(VK_LSHIFT.0)),
+            "win_right" | "rwin" | "cmd_right" | "rcmd" => Some(KeySpec::Exact(VK_RWIN.0)),
+            "win_left" | "lwin" | "cmd_left" | "lcmd" => Some(KeySpec::Exact(VK_LWIN.0)),
+            other => token_to_vk(other).map(KeySpec::Exact),
         }
     }
 
@@ -703,12 +896,21 @@ mod imp {
     }
 
     fn token_to_vk(token: &str) -> Option<u16> {
+        if let Some(hex) = token.strip_prefix("vk_0x").or_else(|| token.strip_prefix("vk_")) {
+            if let Ok(vk) = u16::from_str_radix(hex, 16)
+                && is_bindable_vk(vk)
+            {
+                return Some(vk);
+            }
+            return None;
+        }
         match token {
             "space" => Some(VK_SPACE.0),
             "escape" | "esc" => Some(VK_ESCAPE.0),
             "enter" | "return" => Some(VK_RETURN.0),
             "tab" => Some(VK_TAB.0),
             "backspace" => Some(VK_BACK.0),
+            "clear" => Some(0x0C),
             "delete" | "del" => Some(VK_DELETE.0),
             "insert" | "ins" => Some(VK_INSERT.0),
             "home" => Some(VK_HOME.0),
@@ -724,6 +926,12 @@ mod imp {
             "scrolllock" => Some(VK_SCROLL.0),
             "numlock" => Some(VK_NUMLOCK.0),
             "capslock" => Some(VK_CAPITAL.0),
+            "menu" | "apps" | "contextmenu" => Some(0x5D),
+            "sleep" => Some(0x5F),
+            "help" => Some(0x2F),
+            "select" => Some(0x29),
+            "print" => Some(0x2A),
+            "execute" => Some(0x2B),
             "f1" => Some(VK_F1.0),
             "f2" => Some(VK_F2.0),
             "f3" => Some(VK_F3.0),
@@ -760,9 +968,28 @@ mod imp {
             "numpad9" => Some(VK_NUMPAD9.0),
             "numpad_multiply" => Some(VK_MULTIPLY.0),
             "numpad_add" => Some(VK_ADD.0),
+            "numpad_separator" => Some(0x6C),
             "numpad_subtract" => Some(VK_SUBTRACT.0),
             "numpad_decimal" => Some(VK_DECIMAL.0),
             "numpad_divide" => Some(VK_DIVIDE.0),
+            "browser_back" => Some(0xA6),
+            "browser_forward" => Some(0xA7),
+            "browser_refresh" => Some(0xA8),
+            "browser_stop" => Some(0xA9),
+            "browser_search" => Some(0xAA),
+            "browser_favorites" => Some(0xAB),
+            "browser_home" => Some(0xAC),
+            "vol_mute" => Some(0xAD),
+            "vol_down" => Some(0xAE),
+            "vol_up" => Some(0xAF),
+            "media_next" => Some(0xB0),
+            "media_prev" => Some(0xB1),
+            "media_stop" => Some(0xB2),
+            "media_play" => Some(0xB3),
+            "launch_mail" => Some(0xB4),
+            "launch_media" => Some(0xB5),
+            "launch_app1" => Some(0xB6),
+            "launch_app2" => Some(0xB7),
             "semicolon" => Some(0xBA),
             "equal" => Some(0xBB),
             "comma" => Some(0xBC),
@@ -774,6 +1001,7 @@ mod imp {
             "backslash" => Some(0xDC),
             "bracketright" => Some(0xDD),
             "quote" => Some(0xDE),
+            "oem_8" => Some(0xDF),
             "intlbackslash" => Some(VK_OEM_102.0),
             s if s.len() == 1 => {
                 let b = s.as_bytes()[0].to_ascii_uppercase();
@@ -794,6 +1022,7 @@ mod imp {
             v if v == VK_RETURN.0 => "enter",
             v if v == VK_TAB.0 => "tab",
             v if v == VK_BACK.0 => "backspace",
+            0x0C => "clear",
             v if v == VK_DELETE.0 => "delete",
             v if v == VK_INSERT.0 => "insert",
             v if v == VK_HOME.0 => "home",
@@ -809,6 +1038,12 @@ mod imp {
             v if v == VK_SCROLL.0 => "scrolllock",
             v if v == VK_NUMLOCK.0 => "numlock",
             v if v == VK_CAPITAL.0 => "capslock",
+            0x5D => "menu",
+            0x5F => "sleep",
+            0x2F => "help",
+            0x29 => "select",
+            0x2A => "print",
+            0x2B => "execute",
             v if v == VK_F1.0 => "f1",
             v if v == VK_F2.0 => "f2",
             v if v == VK_F3.0 => "f3",
@@ -845,9 +1080,28 @@ mod imp {
             v if v == VK_NUMPAD9.0 => "numpad9",
             v if v == VK_MULTIPLY.0 => "numpad_multiply",
             v if v == VK_ADD.0 => "numpad_add",
+            0x6C => "numpad_separator",
             v if v == VK_SUBTRACT.0 => "numpad_subtract",
             v if v == VK_DECIMAL.0 => "numpad_decimal",
             v if v == VK_DIVIDE.0 => "numpad_divide",
+            0xA6 => "browser_back",
+            0xA7 => "browser_forward",
+            0xA8 => "browser_refresh",
+            0xA9 => "browser_stop",
+            0xAA => "browser_search",
+            0xAB => "browser_favorites",
+            0xAC => "browser_home",
+            0xAD => "vol_mute",
+            0xAE => "vol_down",
+            0xAF => "vol_up",
+            0xB0 => "media_next",
+            0xB1 => "media_prev",
+            0xB2 => "media_stop",
+            0xB3 => "media_play",
+            0xB4 => "launch_mail",
+            0xB5 => "launch_media",
+            0xB6 => "launch_app1",
+            0xB7 => "launch_app2",
             0xBA => "semicolon",
             0xBB => "equal",
             0xBC => "comma",
@@ -859,9 +1113,13 @@ mod imp {
             0xDC => "backslash",
             0xDD => "bracketright",
             0xDE => "quote",
+            0xDF => "oem_8",
             v if v == VK_OEM_102.0 => "intlbackslash",
             0x30..=0x39 | 0x41..=0x5A => {
                 return Some((vk as u8 as char).to_ascii_lowercase().to_string());
+            }
+            other if is_bindable_vk(other) => {
+                return Some(format!("vk_0x{other:02x}"));
             }
             _ => return None,
         };
@@ -872,75 +1130,298 @@ mod imp {
     mod tests {
         use super::*;
 
+        fn down(st: &mut HookState, vk: u16) -> HookAction {
+            st.process_key(vk, 0, 100, true, false, false)
+        }
+
+        fn up(st: &mut HookState, vk: u16) -> HookAction {
+            st.process_key(vk, 0, 120, false, true, false)
+        }
+
         #[test]
-        fn capture_alt_combo_swallows_alt_and_suppresses_menu() {
+        fn capture_alt_space_swallows_all_and_commits_on_release() {
             let mut st = HookState::default();
             st.capture = Some(CaptureTarget::Transcribe);
 
-            let alt_down = st.process_key(VK_LMENU.0, true, false, false);
+            let alt_down = down(&mut st, VK_LMENU.0);
             assert!(alt_down.swallow);
-            assert!(alt_down.emit_event.is_none());
+            assert!(matches!(
+                alt_down.emit_event,
+                Some(HotkeyEvent::CapturePreview { ref shortcut, .. }) if shortcut == "alt_left"
+            ));
 
-            let f_down = st.process_key(b'F' as u16, true, false, false);
-            assert!(f_down.swallow);
-            assert!(f_down.suppress_alt_menu);
-            match f_down.emit_event {
+            let space_down = down(&mut st, VK_SPACE.0);
+            assert!(space_down.swallow);
+            assert!(matches!(
+                space_down.emit_event,
+                Some(HotkeyEvent::CapturePreview { ref shortcut, .. }) if shortcut == "alt+space"
+            ));
+
+            let space_up = up(&mut st, VK_SPACE.0);
+            assert!(space_up.swallow);
+            assert!(matches!(
+                space_up.emit_event,
                 Some(HotkeyEvent::Captured {
                     target: CaptureTarget::Transcribe,
                     shortcut: Some(ref sc),
-                }) => assert_eq!(sc, "alt+f"),
-                other => panic!("unexpected event: {other:?}"),
-            }
+                }) if sc == "alt+space"
+            ));
 
-            // Key-ups after capture completes stay swallowed and clear modifier state.
-            let f_up = st.process_key(b'F' as u16, false, true, false);
-            assert!(f_up.swallow);
-            let alt_up = st.process_key(VK_LMENU.0, false, true, false);
+            let alt_up = up(&mut st, VK_LMENU.0);
             assert!(alt_up.swallow);
-            assert!(!st.alt());
+            assert!(!st.is_vk_down(VK_LMENU.0));
         }
 
         #[test]
-        fn capture_solo_modifier_swallows_press_and_release() {
-            let mut st = HookState::default();
-            st.capture = Some(CaptureTarget::Transcribe);
+        fn capture_win_space_and_win_j_bind_cleanly() {
+            for (vk, expected) in [(VK_SPACE.0, "win+space"), (b'J' as u16, "win+j")] {
+                let mut st = HookState::default();
+                st.capture = Some(CaptureTarget::Transcribe);
 
-            let down = st.process_key(VK_RMENU.0, true, false, false);
-            assert!(down.swallow);
-            assert!(down.emit_event.is_none());
+                let win_down = down(&mut st, VK_LWIN.0);
+                assert!(win_down.swallow);
 
-            let up = st.process_key(VK_RMENU.0, false, true, false);
-            assert!(up.swallow);
-            match up.emit_event {
-                Some(HotkeyEvent::Captured {
-                    target: CaptureTarget::Transcribe,
-                    shortcut: Some(ref sc),
-                }) => assert_eq!(sc, "alt_right"),
-                other => panic!("unexpected event: {other:?}"),
+                let key_down = down(&mut st, vk);
+                assert!(key_down.swallow);
+                assert!(matches!(
+                    key_down.emit_event,
+                    Some(HotkeyEvent::CapturePreview { ref shortcut, .. }) if shortcut == expected
+                ));
+
+                let key_up = up(&mut st, vk);
+                assert!(key_up.swallow);
+                assert!(matches!(
+                    key_up.emit_event,
+                    Some(HotkeyEvent::Captured {
+                        shortcut: Some(ref sc),
+                        ..
+                    }) if sc == expected
+                ));
+
+                let win_up = up(&mut st, VK_LWIN.0);
+                assert!(win_up.swallow);
+                assert!(!st.is_vk_down(VK_LWIN.0));
             }
-            assert!(!st.alt());
         }
 
         #[test]
-        fn capture_multi_modifier_does_not_commit_solo_on_partial_release() {
+        fn capture_right_alt_with_altgr_scancode_0x21d() {
             let mut st = HookState::default();
             st.capture = Some(CaptureTarget::Transcribe);
 
-            let _ = st.process_key(VK_LCONTROL.0, true, false, false);
-            let _ = st.process_key(VK_LSHIFT.0, true, false, false);
-            let shift_up = st.process_key(VK_LSHIFT.0, false, true, false);
-            assert!(shift_up.swallow);
-            assert!(shift_up.emit_event.is_none());
-            assert_eq!(st.capture, Some(CaptureTarget::Transcribe));
+            // Synthetic AltGr LCtrl down (scanCode 0x21D)
+            let fake_ctrl_down = st.process_key(VK_LCONTROL.0, 0x21D, 100, true, false, false);
+            assert!(fake_ctrl_down.swallow);
+            assert!(fake_ctrl_down.emit_event.is_none());
 
-            let k_down = st.process_key(b'K' as u16, true, false, false);
-            assert!(k_down.swallow);
-            match k_down.emit_event {
+            let ralt_down = st.process_key(VK_RMENU.0, 0x38, 100, true, false, false);
+            assert!(ralt_down.swallow);
+            assert!(matches!(
+                ralt_down.emit_event,
+                Some(HotkeyEvent::CapturePreview { ref shortcut, .. }) if shortcut == "alt_right"
+            ));
+
+            // Synthetic AltGr LCtrl up before RMENU up
+            let fake_ctrl_up = st.process_key(VK_LCONTROL.0, 0x21D, 150, false, true, false);
+            assert!(fake_ctrl_up.swallow);
+            assert!(fake_ctrl_up.emit_event.is_none());
+
+            let ralt_up = st.process_key(VK_RMENU.0, 0x38, 150, false, true, false);
+            assert!(ralt_up.swallow);
+            assert!(matches!(
+                ralt_up.emit_event,
                 Some(HotkeyEvent::Captured {
                     shortcut: Some(ref sc),
                     ..
-                }) => assert_eq!(sc, "ctrl+k"),
-                other => panic!("unexpected event: {other:?}"),
+                }) if sc == "alt_right"
+            ));
+        }
+
+        #[test]
+        fn capture_right_alt_with_timestamp_paired_altgr_fallback() {
+            let mut st = HookState::default();
+            st.capture = Some(CaptureTarget::Transcribe);
+
+            let _ = st.process_key(VK_LCONTROL.0, 0x1D, 500, true, false, false);
+            let ralt_down = st.process_key(VK_RMENU.0, 0x38, 500, true, false, false);
+            assert!(ralt_down.swallow);
+            assert!(matches!(
+                ralt_down.emit_event,
+                Some(HotkeyEvent::CapturePreview { ref shortcut, .. }) if shortcut == "alt_right"
+            ));
+
+            let lctrl_up = st.process_key(VK_LCONTROL.0, 0x1D, 600, false, true, false);
+            assert!(lctrl_up.swallow);
+            assert!(lctrl_up.emit_event.is_none());
+
+            let ralt_up = st.process_key(VK_RMENU.0, 0x38, 600, false, true, false);
+            assert!(ralt_up.swallow);
+            assert!(matches!(
+                ralt_up.emit_event,
+                Some(HotkeyEvent::Captured {
+                    shortcut: Some(ref sc),
+                    ..
+                }) if sc == "alt_right"
+            ));
+        }
+
+        #[test]
+        fn capture_three_key_chord_commits_immediately_on_third_key() {
+            let mut st = HookState::default();
+            st.capture = Some(CaptureTarget::Transcribe);
+
+            let _ = down(&mut st, VK_LCONTROL.0);
+            let _ = down(&mut st, VK_LSHIFT.0);
+            let six_down = down(&mut st, b'6' as u16);
+            assert!(six_down.swallow);
+            assert!(matches!(
+                six_down.emit_event,
+                Some(HotkeyEvent::Captured {
+                    shortcut: Some(ref sc),
+                    ..
+                }) if sc == "ctrl+shift+6"
+            ));
+            assert!(st.capture.is_none());
+
+            // Key-ups remain swallowed.
+            assert!(up(&mut st, b'6' as u16).swallow);
+            assert!(up(&mut st, VK_LSHIFT.0).swallow);
+            assert!(up(&mut st, VK_LCONTROL.0).swallow);
+        }
+
+        #[test]
+        fn capture_arbitrary_non_modifier_and_modifier_only_chords() {
+            // Two non-modifiers: j+k
+            let mut st = HookState::default();
+            st.capture = Some(CaptureTarget::Transcribe);
+            let _ = down(&mut st, b'J' as u16);
+            let _ = down(&mut st, b'K' as u16);
+            let res = up(&mut st, b'K' as u16);
+            assert!(matches!(
+                res.emit_event,
+                Some(HotkeyEvent::Captured { shortcut: Some(ref sc), .. }) if sc == "j+k"
+            ));
+
+            // Two modifiers: ctrl+win
+            let mut st2 = HookState::default();
+            st2.capture = Some(CaptureTarget::Transcribe);
+            let _ = down(&mut st2, VK_LCONTROL.0);
+            let _ = down(&mut st2, VK_LWIN.0);
+            let res2 = up(&mut st2, VK_LWIN.0);
+            assert!(matches!(
+                res2.emit_event,
+                Some(HotkeyEvent::Captured { shortcut: Some(ref sc), .. }) if sc == "ctrl+win"
+            ));
+
+            // Three non-modifiers: a+s+d
+            let mut st3 = HookState::default();
+            st3.capture = Some(CaptureTarget::Transcribe);
+            let _ = down(&mut st3, b'A' as u16);
+            let _ = down(&mut st3, b'S' as u16);
+            let res3 = down(&mut st3, b'D' as u16);
+            assert!(matches!(
+                res3.emit_event,
+                Some(HotkeyEvent::Captured { shortcut: Some(ref sc), .. }) if sc == "a+s+d"
+            ));
+        }
+
+        #[test]
+        fn runtime_matching_for_win_j_alt_space_ctrl_shift_6_and_j_k() {
+            // win+j suppresses Start menu and swallows J
+            let mut st = HookState::default();
+            st.transcribe = ParsedShortcut::parse("win+j");
+            let w = down(&mut st, VK_LWIN.0);
+            assert!(!w.swallow);
+            let j = down(&mut st, b'J' as u16);
+            assert!(j.swallow);
+            assert!(j.suppress_os_menu);
+            assert!(matches!(j.emit_event, Some(HotkeyEvent::TranscribeDown)));
+            let j_up = up(&mut st, b'J' as u16);
+            assert!(j_up.swallow);
+            assert!(matches!(j_up.emit_event, Some(HotkeyEvent::TranscribeUp)));
+            let _ = up(&mut st, VK_LWIN.0);
+
+            // ctrl+shift+6 triggers only when exact chord is held
+            st.transcribe = ParsedShortcut::parse("ctrl+shift+6");
+            let _ = down(&mut st, VK_LCONTROL.0);
+            let _ = down(&mut st, VK_LSHIFT.0);
+            let _ = down(&mut st, VK_LMENU.0);
+            let extra = down(&mut st, b'6' as u16);
+            assert!(extra.emit_event.is_none());
+            let _ = up(&mut st, b'6' as u16);
+            let _ = up(&mut st, VK_LMENU.0);
+            let ok = down(&mut st, b'6' as u16);
+            assert!(ok.swallow);
+            assert!(matches!(ok.emit_event, Some(HotkeyEvent::TranscribeDown)));
+            let rel = up(&mut st, VK_LSHIFT.0);
+            assert!(matches!(rel.emit_event, Some(HotkeyEvent::TranscribeUp)));
+            let six_up = up(&mut st, b'6' as u16);
+            assert!(six_up.swallow);
+            let _ = up(&mut st, VK_LCONTROL.0);
+
+            // j+k works as arbitrary two-key shortcut
+            st.transcribe = ParsedShortcut::parse("j+k");
+            let j_down = down(&mut st, b'J' as u16);
+            assert!(!j_down.swallow);
+            let k_down = down(&mut st, b'K' as u16);
+            assert!(k_down.swallow);
+            assert!(matches!(k_down.emit_event, Some(HotkeyEvent::TranscribeDown)));
+            let k_up = up(&mut st, b'K' as u16);
+            assert!(k_up.swallow);
+            assert!(matches!(k_up.emit_event, Some(HotkeyEvent::TranscribeUp)));
+            let _ = up(&mut st, b'J' as u16);
+        }
+
+        #[test]
+        fn solo_escape_cancels_but_ctrl_escape_binds() {
+            let mut st = HookState::default();
+            st.capture = Some(CaptureTarget::Transcribe);
+            let esc = down(&mut st, VK_ESCAPE.0);
+            assert!(esc.swallow);
+            assert!(matches!(
+                esc.emit_event,
+                Some(HotkeyEvent::Captured { shortcut: None, .. })
+            ));
+            let _ = up(&mut st, VK_ESCAPE.0);
+
+            st.capture = Some(CaptureTarget::Transcribe);
+            let _ = down(&mut st, VK_LCONTROL.0);
+            let ctrl_esc = down(&mut st, VK_ESCAPE.0);
+            assert!(ctrl_esc.swallow);
+            let rel = up(&mut st, VK_ESCAPE.0);
+            assert!(matches!(
+                rel.emit_event,
+                Some(HotkeyEvent::Captured { shortcut: Some(ref sc), .. }) if sc == "ctrl+escape"
+            ));
+        }
+
+        #[test]
+        fn right_alt_solo_runtime_works_with_altgr_and_ignores_left_alt() {
+            let mut st = HookState::default();
+            st.transcribe = ParsedShortcut::parse("alt_right");
+
+            // Left Alt must NOT trigger alt_right
+            let lalt = down(&mut st, VK_LMENU.0);
+            assert!(lalt.emit_event.is_none());
+            let _ = up(&mut st, VK_LMENU.0);
+
+            // Right Alt with AltGr fake LCtrl MUST trigger alt_right and suppress Alt menu
+            let _ = st.process_key(VK_LCONTROL.0, 0x21D, 100, true, false, false);
+            let ralt = st.process_key(VK_RMENU.0, 0x38, 100, true, false, false);
+            assert!(ralt.suppress_os_menu);
+            assert!(matches!(ralt.emit_event, Some(HotkeyEvent::TranscribeDown)));
+
+            let _ = st.process_key(VK_LCONTROL.0, 0x21D, 140, false, true, false);
+            let ralt_up = st.process_key(VK_RMENU.0, 0x38, 140, false, true, false);
+            assert!(matches!(ralt_up.emit_event, Some(HotkeyEvent::TranscribeUp)));
+        }
+
+        #[test]
+        fn exotic_and_media_keys_roundtrip() {
+            for vk in [0x5D_u16, 0xAF, 0xB3, 0xDF, 0xE3] {
+                let tok = vk_to_token(vk).expect("vk_to_token");
+                let parsed = ParsedShortcut::parse(&tok).expect("parse");
+                assert_eq!(parsed.keys, vec![KeySpec::Exact(vk)]);
             }
         }
     }
@@ -954,7 +1435,7 @@ mod imp {
     use std::sync::{Arc, Mutex, OnceLock};
     use std::thread;
 
-    use super::{CaptureTarget, HotkeyEvent};
+    use super::{CaptureTarget, HotkeyEvent, MAX_SHORTCUT_KEYS};
 
     type CFMachPortRef = *mut c_void;
     type CFRunLoopRef = *mut c_void;
@@ -978,6 +1459,8 @@ mod imp {
     const K_CG_EVENT_FLAG_MASK_CONTROL: u64 = 0x0004_0000;
     const K_CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 0x0008_0000;
     const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
+
+    static TAP_ACTIVE: AtomicBool = AtomicBool::new(false);
 
     type CGEventTapCallBack = unsafe extern "C" fn(
         proxy: CGEventTapProxy,
@@ -1016,67 +1499,57 @@ mod imp {
         fn CFRelease(cf: *const c_void);
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum KeySpec {
+        AnyCtrl,
+        AnyAlt,
+        AnyShift,
+        AnyCmd,
+        Exact(u16),
+    }
+
+    impl KeySpec {
+        fn matches_kc(self, kc: u16) -> bool {
+            match self {
+                Self::AnyCtrl => kc == 0x3B || kc == 0x3E,
+                Self::AnyAlt => kc == 0x3A || kc == 0x3D,
+                Self::AnyShift => kc == 0x38 || kc == 0x3C,
+                Self::AnyCmd => kc == 0x37 || kc == 0x36,
+                Self::Exact(exact) => kc == exact,
+            }
+        }
+    }
+
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct ParsedShortcut {
-        ctrl: bool,
-        alt: bool,
-        shift: bool,
-        cmd: bool,
-        keycode: u16,
-        is_solo_modifier: bool,
+        keys: Vec<KeySpec>,
     }
 
     impl ParsedShortcut {
         fn parse(raw: &str) -> Option<Self> {
-            let parts: Vec<String> = raw
+            let mut keys = Vec::new();
+            for part in raw
                 .split('+')
                 .map(|p| p.trim().to_ascii_lowercase())
                 .filter(|p| !p.is_empty())
-                .collect();
-            if parts.is_empty() {
-                return None;
-            }
-            if parts.len() == 1
-                && let Some(kc) = solo_modifier_kc(&parts[0])
             {
-                return Some(Self {
-                    ctrl: false,
-                    alt: false,
-                    shift: false,
-                    cmd: false,
-                    keycode: kc,
-                    is_solo_modifier: true,
-                });
-            }
-
-            let mut ctrl = false;
-            let mut alt = false;
-            let mut shift = false;
-            let mut cmd = false;
-            let mut keycode = None;
-
-            for part in &parts {
-                match part.as_str() {
-                    "ctrl" | "control" => ctrl = true,
-                    "alt" | "option" => alt = true,
-                    "shift" => shift = true,
-                    "win" | "super" | "meta" | "cmd" | "command" => cmd = true,
-                    other => {
-                        if let Some(kc) = token_to_kc(other) {
-                            keycode = Some(kc);
-                        }
-                    }
+                let spec = token_to_key_spec(&part)?;
+                if !keys.contains(&spec) {
+                    keys.push(spec);
+                }
+                if keys.len() == MAX_SHORTCUT_KEYS {
+                    break;
                 }
             }
+            if keys.is_empty() {
+                None
+            } else {
+                Some(Self { keys })
+            }
+        }
 
-            Some(Self {
-                ctrl,
-                alt,
-                shift,
-                cmd,
-                keycode: keycode?,
-                is_solo_modifier: false,
-            })
+        fn contains_kc(&self, kc: u16) -> bool {
+            self.keys.iter().any(|spec| spec.matches_kc(kc))
         }
     }
 
@@ -1085,9 +1558,10 @@ mod imp {
         cancel: Option<ParsedShortcut>,
         transcribe_active: bool,
         capture: Option<CaptureTarget>,
-        capture_saw_non_mod: bool,
-        capture_pending_solo_mod: Option<u16>,
+        capture_chord: Vec<u16>,
         capture_swallowed_kcs: [bool; 256],
+        active_swallowed_kcs: [bool; 256],
+        pressed_kcs: [bool; 256],
         mod_ctrl: bool,
         mod_alt: bool,
         mod_shift: bool,
@@ -1101,9 +1575,10 @@ mod imp {
                 cancel: None,
                 transcribe_active: false,
                 capture: None,
-                capture_saw_non_mod: false,
-                capture_pending_solo_mod: None,
+                capture_chord: Vec::with_capacity(MAX_SHORTCUT_KEYS),
                 capture_swallowed_kcs: [false; 256],
+                active_swallowed_kcs: [false; 256],
+                pressed_kcs: [false; 256],
                 mod_ctrl: false,
                 mod_alt: false,
                 mod_shift: false,
@@ -1113,11 +1588,14 @@ mod imp {
     }
 
     impl TapState {
-        fn held_modifier_count(&self) -> u8 {
-            u8::from(self.mod_ctrl)
-                + u8::from(self.mod_alt)
-                + u8::from(self.mod_shift)
-                + u8::from(self.mod_cmd)
+        fn is_kc_down(&self, kc: u16) -> bool {
+            self.pressed_kcs.get(kc as usize).copied().unwrap_or(false)
+        }
+
+        fn set_kc_down(&mut self, kc: u16, down: bool) {
+            if let Some(slot) = self.pressed_kcs.get_mut(kc as usize) {
+                *slot = down;
+            }
         }
 
         fn mark_capture_swallowed(&mut self, kc: u16) {
@@ -1138,41 +1616,75 @@ mod imp {
                 *slot = false;
             }
         }
+
+        fn mark_active_swallowed(&mut self, kc: u16) {
+            if let Some(slot) = self.active_swallowed_kcs.get_mut(kc as usize) {
+                *slot = true;
+            }
+        }
+
+        fn is_active_swallowed(&self, kc: u16) -> bool {
+            self.active_swallowed_kcs
+                .get(kc as usize)
+                .copied()
+                .unwrap_or(false)
+        }
+
+        fn clear_active_swallowed(&mut self, kc: u16) {
+            if let Some(slot) = self.active_swallowed_kcs.get_mut(kc as usize) {
+                *slot = false;
+            }
+        }
+
         fn sync_flags(&mut self, flags: u64) {
             self.mod_ctrl = (flags & K_CG_EVENT_FLAG_MASK_CONTROL) != 0;
             self.mod_alt = (flags & K_CG_EVENT_FLAG_MASK_ALTERNATE) != 0;
             self.mod_shift = (flags & K_CG_EVENT_FLAG_MASK_SHIFT) != 0;
             self.mod_cmd = (flags & K_CG_EVENT_FLAG_MASK_COMMAND) != 0;
+            if !self.mod_ctrl {
+                self.set_kc_down(0x3B, false);
+                self.set_kc_down(0x3E, false);
+            }
+            if !self.mod_alt {
+                self.set_kc_down(0x3A, false);
+                self.set_kc_down(0x3D, false);
+            }
+            if !self.mod_shift {
+                self.set_kc_down(0x38, false);
+                self.set_kc_down(0x3C, false);
+            }
+            if !self.mod_cmd {
+                self.set_kc_down(0x37, false);
+                self.set_kc_down(0x36, false);
+            }
         }
 
-        fn matches(&self, sc: &ParsedShortcut, kc: u16) -> bool {
-            if sc.is_solo_modifier {
-                return kc == sc.keycode;
+        fn satisfies(&self, spec: KeySpec) -> bool {
+            match spec {
+                KeySpec::AnyCtrl => self.mod_ctrl || self.is_kc_down(0x3B) || self.is_kc_down(0x3E),
+                KeySpec::AnyAlt => self.mod_alt || self.is_kc_down(0x3A) || self.is_kc_down(0x3D),
+                KeySpec::AnyShift => {
+                    self.mod_shift || self.is_kc_down(0x38) || self.is_kc_down(0x3C)
+                }
+                KeySpec::AnyCmd => self.mod_cmd || self.is_kc_down(0x37) || self.is_kc_down(0x36),
+                KeySpec::Exact(kc) => self.is_kc_down(kc),
             }
-            kc == sc.keycode
-                && self.mod_ctrl == sc.ctrl
-                && self.mod_alt == sc.alt
-                && self.mod_shift == sc.shift
-                && self.mod_cmd == sc.cmd
         }
 
-        fn format_capture(&self, kc: u16) -> Option<String> {
-            let key = kc_to_token(kc)?;
-            let mut parts = Vec::new();
-            if self.mod_ctrl {
-                parts.push("ctrl".to_string());
+        fn is_shortcut_satisfied(&self, sc: &ParsedShortcut) -> bool {
+            sc.keys.iter().all(|spec| self.satisfies(*spec))
+        }
+
+        fn matches_exact_chord(&self, sc: &ParsedShortcut, trigger_kc: u16) -> bool {
+            if !sc.contains_kc(trigger_kc) || !self.is_shortcut_satisfied(sc) {
+                return false;
             }
-            if self.mod_alt {
-                parts.push("alt".to_string());
+            for (idx, &down) in self.pressed_kcs.iter().enumerate() {
+                if down && !sc.contains_kc(idx as u16) {
+                    return false;
+                }
             }
-            if self.mod_shift {
-                parts.push("shift".to_string());
-            }
-            if self.mod_cmd {
-                parts.push("cmd".to_string());
-            }
-            parts.push(key);
-            Some(parts.join("+"))
+            true
         }
     }
 
@@ -1227,6 +1739,7 @@ mod imp {
                         ptr::null_mut(),
                     );
                     if tap.is_null() {
+                        TAP_ACTIVE.store(false, Ordering::Release);
                         tracing::warn!(
                             "macOS CGEventTap unavailable — grant Input Monitoring / Accessibility permission in System Settings"
                         );
@@ -1240,7 +1753,9 @@ mod imp {
                     rl_clone.store(rl, Ordering::SeqCst);
                     CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
                     CGEventTapEnable(tap, true);
+                    TAP_ACTIVE.store(true, Ordering::Release);
                     CFRunLoopRun();
+                    TAP_ACTIVE.store(false, Ordering::Release);
                     rl_clone.store(ptr::null_mut(), Ordering::SeqCst);
                     if !source.is_null() {
                         CFRelease(source);
@@ -1254,6 +1769,10 @@ mod imp {
                 cancel_armed,
                 join: Some(join),
             }
+        }
+
+        pub fn is_hook_active(&self) -> bool {
+            TAP_ACTIVE.load(Ordering::Acquire)
         }
 
         pub fn update_shortcuts(&self, transcribe: &str, cancel: &str) {
@@ -1275,9 +1794,11 @@ mod imp {
                 && let Ok(mut st) = ctx.state.lock()
             {
                 st.capture = Some(target);
-                st.capture_saw_non_mod = false;
-                st.capture_pending_solo_mod = None;
+                st.capture_chord.clear();
                 st.capture_swallowed_kcs = [false; 256];
+                st.active_swallowed_kcs = [false; 256];
+                st.pressed_kcs = [false; 256];
+                st.transcribe_active = false;
             }
         }
 
@@ -1286,8 +1807,7 @@ mod imp {
                 && let Ok(mut st) = ctx.state.lock()
             {
                 st.capture = None;
-                st.capture_saw_non_mod = false;
-                st.capture_pending_solo_mod = None;
+                st.capture_chord.clear();
             }
         }
     }
@@ -1346,60 +1866,89 @@ mod imp {
                     if let Some(target) = st.capture {
                         swallow = true;
                         st.mark_capture_swallowed(kc);
-                        if kc == 0x35 {
+                        st.set_kc_down(kc, true);
+                        if kc == 0x35 && st.capture_chord.is_empty() {
                             st.capture = None;
-                            st.capture_saw_non_mod = false;
-                            st.capture_pending_solo_mod = None;
+                            st.capture_chord.clear();
                             emit_event = Some(HotkeyEvent::Captured {
                                 target,
                                 shortcut: None,
                             });
-                        } else if let Some(formatted) = st.format_capture(kc) {
-                            st.capture = None;
-                            st.capture_saw_non_mod = true;
-                            st.capture_pending_solo_mod = None;
-                            emit_event = Some(HotkeyEvent::Captured {
-                                target,
-                                shortcut: Some(formatted),
-                            });
+                        } else if !st.capture_chord.contains(&kc)
+                            && st.capture_chord.len() < MAX_SHORTCUT_KEYS
+                            && kc_to_token(kc).is_some()
+                        {
+                            st.capture_chord.push(kc);
+                            if st.capture_chord.len() >= MAX_SHORTCUT_KEYS {
+                                let formatted = format_chord(&st.capture_chord);
+                                st.capture = None;
+                                st.capture_chord.clear();
+                                emit_event = Some(HotkeyEvent::Captured {
+                                    target,
+                                    shortcut: formatted,
+                                });
+                            } else if let Some(preview) = format_chord(&st.capture_chord) {
+                                emit_event = Some(HotkeyEvent::CapturePreview {
+                                    target,
+                                    shortcut: preview,
+                                });
+                            }
                         }
-                    } else if st.is_capture_swallowed(kc) {
+                    } else if st.is_capture_swallowed(kc) || st.is_active_swallowed(kc) {
                         swallow = true;
                     } else {
+                        st.set_kc_down(kc, true);
                         if ctx.cancel_armed.load(Ordering::SeqCst)
                             && let Some(cancel) = st.cancel.clone()
-                            && st.matches(&cancel, kc)
+                            && st.matches_exact_chord(&cancel, kc)
                         {
                             emit_event = Some(HotkeyEvent::CancelPressed);
                             swallow = true;
+                            st.mark_active_swallowed(kc);
                         }
                         if emit_event.is_none()
                             && let Some(sc) = st.transcribe.clone()
-                            && st.matches(&sc, kc)
+                            && st.matches_exact_chord(&sc, kc)
                         {
                             if !st.transcribe_active {
                                 st.transcribe_active = true;
                                 emit_event = Some(HotkeyEvent::TranscribeDown);
                             }
-                            if !sc.is_solo_modifier {
-                                swallow = true;
-                            }
+                            swallow = true;
+                            st.mark_active_swallowed(kc);
                         }
                     }
                 }
                 K_CG_EVENT_KEY_UP => {
-                    if st.is_capture_swallowed(kc) {
+                    let was_capture_swallowed = st.is_capture_swallowed(kc);
+                    if was_capture_swallowed {
                         st.clear_capture_swallowed(kc);
                         swallow = true;
-                    } else if st.capture.is_none()
-                        && let Some(sc) = st.transcribe.clone()
-                        && !sc.is_solo_modifier
-                        && kc == sc.keycode
-                        && st.transcribe_active
-                    {
-                        st.transcribe_active = false;
-                        emit_event = Some(HotkeyEvent::TranscribeUp);
-                        swallow = true;
+                    }
+                    st.set_kc_down(kc, false);
+
+                    if let Some(target) = st.capture {
+                        if !st.capture_chord.is_empty() && st.capture_chord.contains(&kc) {
+                            let formatted = format_chord(&st.capture_chord);
+                            st.capture = None;
+                            st.capture_chord.clear();
+                            emit_event = Some(HotkeyEvent::Captured {
+                                target,
+                                shortcut: formatted,
+                            });
+                        }
+                    } else if !was_capture_swallowed {
+                        if st.is_active_swallowed(kc) {
+                            st.clear_active_swallowed(kc);
+                            swallow = true;
+                        }
+                        if st.transcribe_active
+                            && let Some(sc) = st.transcribe.clone()
+                            && !st.is_shortcut_satisfied(&sc)
+                        {
+                            st.transcribe_active = false;
+                            emit_event = Some(HotkeyEvent::TranscribeUp);
+                        }
                     }
                 }
                 K_CG_EVENT_FLAGS_CHANGED => {
@@ -1417,41 +1966,64 @@ mod imp {
                         0x37 | 0x36 => prev_cmd && !st.mod_cmd,
                         _ => false,
                     };
+                    if mod_down {
+                        st.set_kc_down(kc, true);
+                    } else if mod_up {
+                        st.set_kc_down(kc, false);
+                    }
 
                     if let Some(target) = st.capture {
-                        if mod_down {
-                            if st.held_modifier_count() == 1 && solo_mod_kc_to_name(kc).is_some() {
-                                st.capture_pending_solo_mod = Some(kc);
-                            } else {
-                                st.capture_pending_solo_mod = None;
+                        if mod_down
+                            && !st.capture_chord.contains(&kc)
+                            && st.capture_chord.len() < MAX_SHORTCUT_KEYS
+                            && solo_mod_kc_to_name(kc).is_some()
+                        {
+                            st.capture_chord.push(kc);
+                            if st.capture_chord.len() >= MAX_SHORTCUT_KEYS {
+                                let formatted = format_chord(&st.capture_chord);
+                                st.capture = None;
+                                st.capture_chord.clear();
+                                emit_event = Some(HotkeyEvent::Captured {
+                                    target,
+                                    shortcut: formatted,
+                                });
+                            } else if let Some(preview) = format_chord(&st.capture_chord) {
+                                emit_event = Some(HotkeyEvent::CapturePreview {
+                                    target,
+                                    shortcut: preview,
+                                });
                             }
                         } else if mod_up
-                            && !st.capture_saw_non_mod
-                            && st.capture_pending_solo_mod == Some(kc)
-                            && let Some(name) = solo_mod_kc_to_name(kc)
+                            && !st.capture_chord.is_empty()
+                            && st.capture_chord.contains(&kc)
                         {
+                            let formatted = format_chord(&st.capture_chord);
                             st.capture = None;
-                            st.capture_pending_solo_mod = None;
+                            st.capture_chord.clear();
                             emit_event = Some(HotkeyEvent::Captured {
                                 target,
-                                shortcut: Some(name.to_string()),
+                                shortcut: formatted,
                             });
                         }
-                    } else if let Some(sc) = st.transcribe.clone() {
-                        if sc.is_solo_modifier && kc == sc.keycode {
-                            if mod_down && !st.transcribe_active {
+                    } else {
+                        if mod_down
+                            && ctx.cancel_armed.load(Ordering::SeqCst)
+                            && let Some(cancel) = st.cancel.clone()
+                            && st.matches_exact_chord(&cancel, kc)
+                        {
+                            emit_event = Some(HotkeyEvent::CancelPressed);
+                        }
+                        if emit_event.is_none()
+                            && let Some(sc) = st.transcribe.clone()
+                        {
+                            if mod_down && st.matches_exact_chord(&sc, kc) && !st.transcribe_active
+                            {
                                 st.transcribe_active = true;
                                 emit_event = Some(HotkeyEvent::TranscribeDown);
-                            } else if mod_up && st.transcribe_active {
-                                st.transcribe_active = false;
-                                emit_event = Some(HotkeyEvent::TranscribeUp);
-                            }
-                        } else if st.transcribe_active {
-                            let still_held = (!sc.ctrl || st.mod_ctrl)
-                                && (!sc.alt || st.mod_alt)
-                                && (!sc.shift || st.mod_shift)
-                                && (!sc.cmd || st.mod_cmd);
-                            if !still_held {
+                            } else if mod_up
+                                && st.transcribe_active
+                                && !st.is_shortcut_satisfied(&sc)
+                            {
                                 st.transcribe_active = false;
                                 emit_event = Some(HotkeyEvent::TranscribeUp);
                             }
@@ -1469,18 +2041,123 @@ mod imp {
         if swallow { ptr::null_mut() } else { event }
     }
 
-    fn solo_modifier_kc(token: &str) -> Option<u16> {
+    fn modifier_sort_rank(kc: u16) -> u8 {
+        match kc {
+            0x3B | 0x3E => 0,
+            0x3A | 0x3D => 1,
+            0x38 | 0x3C => 2,
+            0x37 | 0x36 => 3,
+            _ => 4,
+        }
+    }
+
+    fn format_chord(chord: &[u16]) -> Option<String> {
+        if chord.is_empty() {
+            return None;
+        }
+        let mut ordered: Vec<u16> = chord.iter().copied().take(MAX_SHORTCUT_KEYS).collect();
+        ordered.sort_by_key(|&kc| modifier_sort_rank(kc));
+
+        if ordered.len() == 1 {
+            let kc = ordered[0];
+            if let Some(solo) = solo_mod_kc_to_name(kc) {
+                return Some(solo.to_string());
+            }
+            return kc_to_token(kc);
+        }
+
+        let has_both_ctrl = ordered.contains(&0x3B) && ordered.contains(&0x3E);
+        let has_both_alt = ordered.contains(&0x3A) && ordered.contains(&0x3D);
+        let has_both_shift = ordered.contains(&0x38) && ordered.contains(&0x3C);
+        let has_both_cmd = ordered.contains(&0x37) && ordered.contains(&0x36);
+
+        let mut parts = Vec::with_capacity(ordered.len());
+        for kc in ordered {
+            let tok = match kc {
+                0x3B => {
+                    if has_both_ctrl {
+                        "ctrl_left".to_string()
+                    } else {
+                        "ctrl".to_string()
+                    }
+                }
+                0x3E => {
+                    if has_both_ctrl {
+                        "ctrl_right".to_string()
+                    } else {
+                        "ctrl".to_string()
+                    }
+                }
+                0x3A => {
+                    if has_both_alt {
+                        "alt_left".to_string()
+                    } else {
+                        "alt".to_string()
+                    }
+                }
+                0x3D => {
+                    if has_both_alt {
+                        "alt_right".to_string()
+                    } else {
+                        "alt".to_string()
+                    }
+                }
+                0x38 => {
+                    if has_both_shift {
+                        "shift_left".to_string()
+                    } else {
+                        "shift".to_string()
+                    }
+                }
+                0x3C => {
+                    if has_both_shift {
+                        "shift_right".to_string()
+                    } else {
+                        "shift".to_string()
+                    }
+                }
+                0x37 => {
+                    if has_both_cmd {
+                        "cmd_left".to_string()
+                    } else {
+                        "cmd".to_string()
+                    }
+                }
+                0x36 => {
+                    if has_both_cmd {
+                        "cmd_right".to_string()
+                    } else {
+                        "cmd".to_string()
+                    }
+                }
+                other => kc_to_token(other)?,
+            };
+            if !parts.contains(&tok) {
+                parts.push(tok);
+            }
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("+"))
+        }
+    }
+
+    fn token_to_key_spec(token: &str) -> Option<KeySpec> {
         match token {
-            "alt_right" | "ralt" | "option_right" => Some(0x3D),
-            "alt_left" | "lalt" | "option_left" => Some(0x3A),
-            "ctrl_right" | "rctrl" => Some(0x3E),
-            "ctrl_left" | "lctrl" => Some(0x3B),
-            "shift_right" | "rshift" => Some(0x3C),
-            "shift_left" | "lshift" => Some(0x38),
-            "cmd_right" | "rcmd" => Some(0x36),
-            "cmd_left" | "lcmd" => Some(0x37),
-            "capslock" => Some(0x39),
-            _ => None,
+            "ctrl" | "control" => Some(KeySpec::AnyCtrl),
+            "alt" | "option" => Some(KeySpec::AnyAlt),
+            "shift" => Some(KeySpec::AnyShift),
+            "win" | "super" | "meta" | "cmd" | "command" => Some(KeySpec::AnyCmd),
+            "alt_right" | "ralt" | "option_right" => Some(KeySpec::Exact(0x3D)),
+            "alt_left" | "lalt" | "option_left" => Some(KeySpec::Exact(0x3A)),
+            "ctrl_right" | "rctrl" => Some(KeySpec::Exact(0x3E)),
+            "ctrl_left" | "lctrl" => Some(KeySpec::Exact(0x3B)),
+            "shift_right" | "rshift" => Some(KeySpec::Exact(0x3C)),
+            "shift_left" | "lshift" => Some(KeySpec::Exact(0x38)),
+            "cmd_right" | "rcmd" | "win_right" | "rwin" => Some(KeySpec::Exact(0x36)),
+            "cmd_left" | "lcmd" | "win_left" | "lwin" => Some(KeySpec::Exact(0x37)),
+            other => token_to_kc(other).map(KeySpec::Exact),
         }
     }
 
@@ -1499,6 +2176,9 @@ mod imp {
     }
 
     fn token_to_kc(token: &str) -> Option<u16> {
+        if let Some(hex) = token.strip_prefix("kc_0x").or_else(|| token.strip_prefix("kc_")) {
+            return u16::from_str_radix(hex, 16).ok().filter(|&k| k < 256);
+        }
         Some(match token {
             "space" => 0x31,
             "escape" | "esc" => 0x35,
@@ -1654,6 +2334,7 @@ mod imp {
             0x2E => "m",
             0x2F => "period",
             0x32 => "backquote",
+            other if other < 256 => return Some(format!("kc_0x{other:02x}")),
             _ => return None,
         };
         Some(s.to_string())
@@ -1669,7 +2350,7 @@ mod imp {
     use std::thread;
     use std::time::Duration;
 
-    use super::{CaptureTarget, HotkeyEvent};
+    use super::{CaptureTarget, HotkeyEvent, MAX_SHORTCUT_KEYS};
 
     type Display = c_void;
     type Window = c_ulong;
@@ -1766,6 +2447,7 @@ mod imp {
     pub struct HotkeyManager {
         state: Arc<Mutex<SharedState>>,
         cancel_armed: Arc<AtomicBool>,
+        hook_active: Arc<AtomicBool>,
         shutdown: Arc<AtomicBool>,
         join: Option<thread::JoinHandle<()>>,
     }
@@ -1783,10 +2465,12 @@ mod imp {
                 capture: None,
             }));
             let cancel_armed = Arc::new(AtomicBool::new(false));
+            let hook_active = Arc::new(AtomicBool::new(false));
             let shutdown = Arc::new(AtomicBool::new(false));
 
             let st_c = Arc::clone(&state);
             let armed_c = Arc::clone(&cancel_armed);
+            let active_c = Arc::clone(&hook_active);
             let shut_c = Arc::clone(&shutdown);
 
             let join = thread::Builder::new()
@@ -1799,21 +2483,27 @@ mod imp {
                         );
                         return;
                     }
+                    active_c.store(true, Ordering::Release);
                     let root = XDefaultRootWindow(display);
                     let mut active_transcribe: Option<LinuxBinding> = None;
                     let mut active_cancel: Option<LinuxBinding> = None;
                     let mut grabbed_cancel = false;
                     let mut keyboard_grabbed = false;
                     let mut transcribe_down = false;
-                    let mut capture_pending_solo_mod: Option<(u8, &'static str)> = None;
-                    let mut capture_saw_non_mod = false;
+                    let mut capture_chord: Vec<(u8, KeySym)> =
+                        Vec::with_capacity(MAX_SHORTCUT_KEYS);
 
                     while !shut_c.load(Ordering::Relaxed) {
                         let (need_rebind, t_raw, c_raw, mut capture_target) = {
                             let mut s = st_c.lock().unwrap_or_else(|e| e.into_inner());
                             let dirty = s.dirty;
                             s.dirty = false;
-                            (dirty, s.transcribe_raw.clone(), s.cancel_raw.clone(), s.capture)
+                            (
+                                dirty,
+                                s.transcribe_raw.clone(),
+                                s.cancel_raw.clone(),
+                                s.capture,
+                            )
                         };
 
                         if capture_target.is_some() && !keyboard_grabbed {
@@ -1822,15 +2512,13 @@ mod imp {
                             XSync(display, 0);
                             if status == 0 {
                                 keyboard_grabbed = true;
-                                capture_pending_solo_mod = None;
-                                capture_saw_non_mod = false;
+                                capture_chord.clear();
                             }
                         } else if capture_target.is_none() && keyboard_grabbed {
                             XUngrabKeyboard(display, 0);
                             XSync(display, 0);
                             keyboard_grabbed = false;
-                            capture_pending_solo_mod = None;
-                            capture_saw_non_mod = false;
+                            capture_chord.clear();
                         }
 
                         if need_rebind {
@@ -1873,66 +2561,61 @@ mod imp {
                             }
                             let key = ev.xkey;
                             let kc = key.keycode as u8;
-                            let clean_mods = key.state & (SHIFT_MASK | CONTROL_MASK | MOD1_MASK | MOD4_MASK);
+                            let clean_mods =
+                                key.state & (SHIFT_MASK | CONTROL_MASK | MOD1_MASK | MOD4_MASK);
 
                             if let Some(target) = capture_target {
                                 let ks = XKeycodeToKeysym(display, kc, 0);
                                 if ev.event_type == KEY_PRESS {
-                                    if ks == 0xFF1B {
+                                    if ks == 0xFF1B && capture_chord.is_empty() {
                                         if let Ok(mut s) = st_c.lock() {
                                             s.capture = None;
                                         }
                                         capture_target = None;
-                                        capture_pending_solo_mod = None;
+                                        capture_chord.clear();
                                         on_event(HotkeyEvent::Captured {
                                             target,
                                             shortcut: None,
                                         });
-                                    } else if let Some(solo_name) = solo_mod_keysym_to_name(ks) {
-                                        if clean_mods == 0 && capture_pending_solo_mod.is_none() {
-                                            capture_pending_solo_mod = Some((kc, solo_name));
-                                        } else {
-                                            capture_pending_solo_mod = None;
+                                    } else if !capture_chord.iter().any(|&(k, _)| k == kc)
+                                        && capture_chord.len() < MAX_SHORTCUT_KEYS
+                                        && (solo_mod_keysym_to_name(ks).is_some()
+                                            || keysym_to_token(ks).is_some())
+                                    {
+                                        capture_chord.push((kc, ks));
+                                        if capture_chord.len() >= MAX_SHORTCUT_KEYS {
+                                            let formatted = format_x11_chord(&capture_chord);
+                                            capture_chord.clear();
+                                            if let Ok(mut s) = st_c.lock() {
+                                                s.capture = None;
+                                            }
+                                            capture_target = None;
+                                            on_event(HotkeyEvent::Captured {
+                                                target,
+                                                shortcut: formatted,
+                                            });
+                                        } else if let Some(preview) =
+                                            format_x11_chord(&capture_chord)
+                                        {
+                                            on_event(HotkeyEvent::CapturePreview {
+                                                target,
+                                                shortcut: preview,
+                                            });
                                         }
-                                    } else if let Some(tok) = keysym_to_token(ks) {
-                                        capture_saw_non_mod = true;
-                                        capture_pending_solo_mod = None;
-                                        let mut parts = Vec::new();
-                                        if (clean_mods & CONTROL_MASK) != 0 {
-                                            parts.push("ctrl".to_string());
-                                        }
-                                        if (clean_mods & MOD1_MASK) != 0 {
-                                            parts.push("alt".to_string());
-                                        }
-                                        if (clean_mods & SHIFT_MASK) != 0 {
-                                            parts.push("shift".to_string());
-                                        }
-                                        if (clean_mods & MOD4_MASK) != 0 {
-                                            parts.push("super".to_string());
-                                        }
-                                        parts.push(tok);
-                                        if let Ok(mut s) = st_c.lock() {
-                                            s.capture = None;
-                                        }
-                                        capture_target = None;
-                                        on_event(HotkeyEvent::Captured {
-                                            target,
-                                            shortcut: Some(parts.join("+")),
-                                        });
                                     }
                                 } else if ev.event_type == KEY_RELEASE
-                                    && !capture_saw_non_mod
-                                    && let Some((pending_kc, solo_name)) = capture_pending_solo_mod
-                                    && pending_kc == kc
+                                    && !capture_chord.is_empty()
+                                    && capture_chord.iter().any(|&(k, _)| k == kc)
                                 {
-                                    capture_pending_solo_mod = None;
+                                    let formatted = format_x11_chord(&capture_chord);
+                                    capture_chord.clear();
                                     if let Ok(mut s) = st_c.lock() {
                                         s.capture = None;
                                     }
                                     capture_target = None;
                                     on_event(HotkeyEvent::Captured {
                                         target,
-                                        shortcut: Some(solo_name.to_string()),
+                                        shortcut: formatted,
                                     });
                                 }
                                 continue;
@@ -1968,6 +2651,7 @@ mod imp {
                         thread::sleep(Duration::from_millis(12));
                     }
 
+                    active_c.store(false, Ordering::Release);
                     if keyboard_grabbed {
                         XUngrabKeyboard(display, 0);
                     }
@@ -1984,9 +2668,14 @@ mod imp {
             Self {
                 state,
                 cancel_armed,
+                hook_active,
                 shutdown,
                 join: Some(join),
             }
+        }
+
+        pub fn is_hook_active(&self) -> bool {
+            self.hook_active.load(Ordering::Acquire)
         }
 
         pub fn update_shortcuts(&self, transcribe: &str, cancel: &str) {
@@ -2020,6 +2709,44 @@ mod imp {
             if let Some(handle) = self.join.take() {
                 let _ = handle.join();
             }
+        }
+    }
+
+    fn format_x11_chord(chord: &[(u8, KeySym)]) -> Option<String> {
+        if chord.is_empty() {
+            return None;
+        }
+        let mut syms: Vec<KeySym> = chord.iter().map(|&(_, ks)| ks).take(MAX_SHORTCUT_KEYS).collect();
+        syms.sort_by_key(|&ks| match ks {
+            0xFFE3 | 0xFFE4 => 0u8,
+            0xFFE9 | 0xFFEA | 0xFE03 => 1,
+            0xFFE1 | 0xFFE2 => 2,
+            0xFFEB | 0xFFEC => 3,
+            _ => 4,
+        });
+        if syms.len() == 1 {
+            if let Some(solo) = solo_mod_keysym_to_name(syms[0]) {
+                return Some(solo.to_string());
+            }
+            return keysym_to_token(syms[0]);
+        }
+        let mut parts = Vec::with_capacity(syms.len());
+        for ks in syms {
+            let tok = match ks {
+                0xFFE3 | 0xFFE4 => "ctrl".to_string(),
+                0xFFE9 | 0xFFEA | 0xFE03 => "alt".to_string(),
+                0xFFE1 | 0xFFE2 => "shift".to_string(),
+                0xFFEB | 0xFFEC => "super".to_string(),
+                other => keysym_to_token(other)?,
+            };
+            if !parts.contains(&tok) {
+                parts.push(tok);
+            }
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("+"))
         }
     }
 
@@ -2104,6 +2831,8 @@ mod imp {
             "ctrl_left" | "lctrl" => "Control_L",
             "shift_right" | "rshift" => "Shift_R",
             "shift_left" | "lshift" => "Shift_L",
+            "win_left" | "lwin" => "Super_L",
+            "win_right" | "rwin" => "Super_R",
             "f1" => "F1",
             "f2" => "F2",
             "f3" => "F3",
@@ -2134,11 +2863,13 @@ mod imp {
     fn solo_mod_keysym_to_name(ks: KeySym) -> Option<&'static str> {
         match ks {
             0xFFE9 => Some("alt_left"),
-            0xFFEA => Some("alt_right"),
+            0xFFEA | 0xFE03 => Some("alt_right"),
             0xFFE3 => Some("ctrl_left"),
             0xFFE4 => Some("ctrl_right"),
             0xFFE1 => Some("shift_left"),
             0xFFE2 => Some("shift_right"),
+            0xFFEB => Some("win_left"),
+            0xFFEC => Some("win_right"),
             _ => None,
         }
     }

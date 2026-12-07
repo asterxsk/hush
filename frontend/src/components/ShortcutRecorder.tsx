@@ -8,11 +8,15 @@ import { formatShortcutParts } from "@/lib/languages";
 import type { Platform } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
+const MAX_SHORTCUT_KEYS = 3;
+
 interface ShortcutRecorderProps {
   target: "transcribe" | "cancel";
   value: string;
   defaultValue: string;
   platform?: Platform;
+  nativeCaptureActive?: boolean;
+  capturePreview?: { target: "transcribe" | "cancel"; shortcut: string } | null;
   capturedShortcut: { target: "transcribe" | "cancel"; shortcut: string | null; nonce: number } | null;
   onReset: () => void;
 }
@@ -20,65 +24,92 @@ interface ShortcutRecorderProps {
 // Ensures only one ShortcutRecorder captures at a time across the page.
 let activeCaptureCancel: (() => void) | null = null;
 
-function soloModifierToken(code: string, key: string, platform: Platform): string | null {
-  switch (code) {
-    case "AltLeft":
-      return "alt_left";
-    case "AltRight":
-      return "alt_right";
+interface ChordKey {
+  id: string;
+  soloToken: string;
+  comboToken: string;
+  modFamily: "ctrl" | "alt" | "shift" | "win" | null;
+  sortRank: number;
+}
+
+function eventToChordKey(e: KeyboardEvent, platform: Platform): ChordKey | null {
+  const winToken = platform === "macos" ? "cmd" : platform === "linux" ? "super" : "win";
+  const winLeft = platform === "macos" ? "cmd_left" : "win_left";
+  const winRight = platform === "macos" ? "cmd_right" : "win_right";
+
+  switch (e.code) {
     case "ControlLeft":
-      return "ctrl_left";
+      return { id: "ControlLeft", soloToken: "ctrl_left", comboToken: "ctrl", modFamily: "ctrl", sortRank: 0 };
     case "ControlRight":
-      return "ctrl_right";
+      return { id: "ControlRight", soloToken: "ctrl_right", comboToken: "ctrl", modFamily: "ctrl", sortRank: 0 };
+    case "AltLeft":
+      return { id: "AltLeft", soloToken: "alt_left", comboToken: "alt", modFamily: "alt", sortRank: 1 };
+    case "AltRight":
+      return { id: "AltRight", soloToken: "alt_right", comboToken: "alt", modFamily: "alt", sortRank: 1 };
     case "ShiftLeft":
-      return "shift_left";
+      return { id: "ShiftLeft", soloToken: "shift_left", comboToken: "shift", modFamily: "shift", sortRank: 2 };
     case "ShiftRight":
-      return "shift_right";
+      return { id: "ShiftRight", soloToken: "shift_right", comboToken: "shift", modFamily: "shift", sortRank: 2 };
     case "MetaLeft":
     case "OSLeft":
-      return platform === "macos" ? "cmd_left" : "win_left";
+      return { id: "MetaLeft", soloToken: winLeft, comboToken: winToken, modFamily: "win", sortRank: 3 };
     case "MetaRight":
     case "OSRight":
-      return platform === "macos" ? "cmd_right" : "win_right";
+      return { id: "MetaRight", soloToken: winRight, comboToken: winToken, modFamily: "win", sortRank: 3 };
     default:
       break;
   }
-  switch (key) {
-    case "Alt":
-      return "alt_left";
-    case "AltGraph":
-      return "alt_right";
+
+  switch (e.key) {
     case "Control":
-      return "ctrl_left";
+      return { id: "ControlLeft", soloToken: "ctrl_left", comboToken: "ctrl", modFamily: "ctrl", sortRank: 0 };
+    case "Alt":
+      return { id: "AltLeft", soloToken: "alt_left", comboToken: "alt", modFamily: "alt", sortRank: 1 };
+    case "AltGraph":
+      return { id: "AltRight", soloToken: "alt_right", comboToken: "alt", modFamily: "alt", sortRank: 1 };
     case "Shift":
-      return "shift_left";
+      return { id: "ShiftLeft", soloToken: "shift_left", comboToken: "shift", modFamily: "shift", sortRank: 2 };
     case "Meta":
     case "OS":
-      return platform === "macos" ? "cmd_left" : "win_left";
+      return { id: "MetaLeft", soloToken: winLeft, comboToken: winToken, modFamily: "win", sortRank: 3 };
     default:
-      return null;
+      break;
   }
+
+  const token = eventToShortcutToken(e);
+  if (!token) return null;
+  return {
+    id: e.code || token,
+    soloToken: token,
+    comboToken: token,
+    modFamily: null,
+    sortRank: 4,
+  };
 }
 
-function isModifierEvent(e: KeyboardEvent): boolean {
-  return (
-    e.key === "Control" ||
-    e.key === "Shift" ||
-    e.key === "Alt" ||
-    e.key === "AltGraph" ||
-    e.key === "Meta" ||
-    e.key === "OS" ||
-    e.code === "ControlLeft" ||
-    e.code === "ControlRight" ||
-    e.code === "ShiftLeft" ||
-    e.code === "ShiftRight" ||
-    e.code === "AltLeft" ||
-    e.code === "AltRight" ||
-    e.code === "MetaLeft" ||
-    e.code === "MetaRight" ||
-    e.code === "OSLeft" ||
-    e.code === "OSRight"
-  );
+function formatChordKeys(chord: ChordKey[]): string | null {
+  if (chord.length === 0) return null;
+  const ordered = [...chord].slice(0, MAX_SHORTCUT_KEYS).sort((a, b) => a.sortRank - b.sortRank);
+  if (ordered.length === 1) {
+    return ordered[0].soloToken;
+  }
+  const familyCounts = new Map<string, number>();
+  for (const item of ordered) {
+    if (item.modFamily) {
+      familyCounts.set(item.modFamily, (familyCounts.get(item.modFamily) ?? 0) + 1);
+    }
+  }
+  const parts: string[] = [];
+  for (const item of ordered) {
+    const tok =
+      item.modFamily && (familyCounts.get(item.modFamily) ?? 0) > 1
+        ? item.soloToken
+        : item.comboToken;
+    if (!parts.includes(tok)) {
+      parts.push(tok);
+    }
+  }
+  return parts.length > 0 ? parts.join("+") : null;
 }
 
 function eventToShortcutToken(e: KeyboardEvent): string | null {
@@ -117,6 +148,7 @@ function eventToShortcutToken(e: KeyboardEvent): string | null {
     ScrollLock: "scrolllock",
     NumLock: "numlock",
     CapsLock: "capslock",
+    ContextMenu: "menu",
     Semicolon: "semicolon",
     Equal: "equal",
     Comma: "comma",
@@ -134,6 +166,20 @@ function eventToShortcutToken(e: KeyboardEvent): string | null {
     NumpadSubtract: "numpad_subtract",
     NumpadDecimal: "numpad_decimal",
     NumpadDivide: "numpad_divide",
+    AudioVolumeMute: "vol_mute",
+    AudioVolumeDown: "vol_down",
+    AudioVolumeUp: "vol_up",
+    MediaTrackNext: "media_next",
+    MediaTrackPrevious: "media_prev",
+    MediaStop: "media_stop",
+    MediaPlayPause: "media_play",
+    BrowserBack: "browser_back",
+    BrowserForward: "browser_forward",
+    BrowserRefresh: "browser_refresh",
+    BrowserStop: "browser_stop",
+    BrowserSearch: "browser_search",
+    BrowserFavorites: "browser_favorites",
+    BrowserHome: "browser_home",
   };
   if (code in codeMap) {
     return codeMap[code];
@@ -150,16 +196,20 @@ export function ShortcutRecorder({
   value,
   defaultValue,
   platform = "windows",
+  nativeCaptureActive = false,
+  capturePreview = null,
   capturedShortcut,
   onReset,
 }: ShortcutRecorderProps): React.ReactElement {
   const [capturing, setCapturing] = useState(false);
+  const [localPreview, setLocalPreview] = useState<string | null>(null);
   const buttonRef = useRef<HTMLButtonElement | null>(null);
   const capturingRef = useRef(false);
 
   const stopLocalCapture = useCallback(() => {
     capturingRef.current = false;
     setCapturing(false);
+    setLocalPreview(null);
   }, []);
 
   const cancelCapture = useCallback(() => {
@@ -196,61 +246,84 @@ export function ShortcutRecorder({
   useEffect(() => {
     if (!capturing) return;
 
-    const heldMods = new Set<string>();
-    let pendingSoloMod: { code: string; token: string } | null = null;
-    let sawNonMod = false;
+    const chord: ChordKey[] = [];
+    let lastLeftCtrlTs = -1;
+    let altGrPairedCtrl = false;
 
     const onKeyDown = (e: KeyboardEvent) => {
       e.preventDefault();
       e.stopPropagation();
 
-      if (e.key === "Escape" || e.code === "Escape") {
+      // When the native OS keyboard hook is active (always on Windows, and on macOS/Linux
+      // when permissions/X11 are available), let the native hook own shortcut capture so
+      // OS-intercepted chords (Alt+Space, Win+Space, Win+J, Right Alt) never get truncated
+      // by WebView2.
+      if (nativeCaptureActive) {
+        return;
+      }
+
+      if ((e.key === "Escape" || e.code === "Escape") && chord.length === 0) {
         cancelCapture();
         return;
       }
 
-      if (isModifierEvent(e)) {
-        const modId = e.code || e.key;
-        const alreadyHeld = heldMods.has(modId);
-        heldMods.add(modId);
-        if (!alreadyHeld) {
-          if (heldMods.size === 1) {
-            const solo = soloModifierToken(e.code, e.key, platform);
-            pendingSoloMod = solo ? { code: modId, token: solo } : null;
-          } else {
-            pendingSoloMod = null;
-          }
+      const item = eventToChordKey(e, platform);
+      if (!item) return;
+
+      // Strip synthetic ControlLeft emitted by Windows AltGr layouts right before AltRight.
+      if (item.id === "ControlLeft" && !chord.some((k) => k.id === "ControlLeft")) {
+        lastLeftCtrlTs = e.timeStamp;
+      } else if (
+        item.id === "AltRight" &&
+        (e.key === "AltGraph" || (lastLeftCtrlTs >= 0 && Math.abs(e.timeStamp - lastLeftCtrlTs) <= 15))
+      ) {
+        const idx = chord.findIndex((k) => k.id === "ControlLeft");
+        if (idx >= 0) {
+          chord.splice(idx, 1);
+          altGrPairedCtrl = true;
         }
+        lastLeftCtrlTs = -1;
+      }
+
+      if (chord.some((k) => k.id === item.id)) {
+        return;
+      }
+      if (chord.length >= MAX_SHORTCUT_KEYS) {
         return;
       }
 
-      if (e.repeat) return;
-
-      const token = eventToShortcutToken(e);
-      if (!token) return;
-
-      sawNonMod = true;
-      pendingSoloMod = null;
-      const parts: string[] = [];
-      if (e.ctrlKey) parts.push("ctrl");
-      if (e.altKey) parts.push("alt");
-      if (e.shiftKey) parts.push("shift");
-      if (e.metaKey) parts.push(platform === "macos" ? "cmd" : platform === "linux" ? "super" : "win");
-      parts.push(token);
-      commitCapture(parts.join("+"));
+      chord.push(item);
+      const formatted = formatChordKeys(chord);
+      if (chord.length >= MAX_SHORTCUT_KEYS) {
+        if (formatted) {
+          commitCapture(formatted);
+        }
+      } else {
+        setLocalPreview(formatted);
+      }
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
       e.preventDefault();
       e.stopPropagation();
 
-      if (isModifierEvent(e)) {
-        const modId = e.code || e.key;
-        heldMods.delete(modId);
-        if (!sawNonMod && pendingSoloMod && pendingSoloMod.code === modId) {
-          const soloToken = pendingSoloMod.token;
-          pendingSoloMod = null;
-          commitCapture(soloToken);
+      if (nativeCaptureActive) {
+        return;
+      }
+
+      const item = eventToChordKey(e, platform);
+      if (!item) return;
+
+      if (item.id === "ControlLeft" && altGrPairedCtrl) {
+        altGrPairedCtrl = false;
+        lastLeftCtrlTs = -1;
+        return;
+      }
+
+      if (chord.length > 0 && chord.some((k) => k.id === item.id)) {
+        const formatted = formatChordKeys(chord);
+        if (formatted) {
+          commitCapture(formatted);
         }
       }
     };
@@ -276,7 +349,7 @@ export function ShortcutRecorder({
       document.removeEventListener("mousedown", onMouseDown, true);
       window.removeEventListener("blur", onBlur);
     };
-  }, [capturing, platform, cancelCapture, commitCapture]);
+  }, [capturing, nativeCaptureActive, platform, cancelCapture, commitCapture]);
 
   useEffect(() => {
     return () => {
@@ -296,11 +369,18 @@ export function ShortcutRecorder({
     }
     activeCaptureCancel = cancelCapture;
     capturingRef.current = true;
+    setLocalPreview(null);
     setCapturing(true);
     buttonRef.current?.blur();
     postIpc("startShortcutCapture", { target });
   };
 
+  const activePreviewShortcut = capturing
+    ? (capturePreview && capturePreview.target === target ? capturePreview.shortcut : localPreview)
+    : null;
+  const previewParts = activePreviewShortcut
+    ? formatShortcutParts(activePreviewShortcut, platform)
+    : [];
   const parts = formatShortcutParts(value, platform);
   const isDefault = value.toLowerCase() === defaultValue.toLowerCase();
 
@@ -313,13 +393,31 @@ export function ShortcutRecorder({
         className={cn(
           "inline-flex h-8 min-w-36 items-center justify-center rounded-lg border px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
           capturing
-            ? "border-ring bg-accent text-foreground animate-pulse"
+            ? "border-ring bg-accent text-foreground"
             : "border-input bg-background/80 text-foreground hover:bg-accent/50",
         )}
-        title={capturing ? "Press your desired key or shortcut (Esc to cancel)" : "Click to change shortcut"}
+        title={
+          capturing
+            ? "Press any 1–3 keys together (Esc to cancel)"
+            : "Click to change shortcut (any 1–3 keys)"
+        }
       >
         {capturing ? (
-          <span className="text-muted-foreground">Press keys…</span>
+          previewParts.length > 0 ? (
+            <KbdGroup>
+              {previewParts.map((part, idx) => (
+                <span key={`${part}-${idx}`} className="inline-flex items-center gap-1">
+                  {idx > 0 && <span className="text-muted-foreground text-[11px]">+</span>}
+                  <Kbd className="px-1.5 font-mono text-[11px]">{part}</Kbd>
+                </span>
+              ))}
+              {previewParts.length < MAX_SHORTCUT_KEYS && (
+                <span className="text-muted-foreground text-[11px] ml-0.5">+ …</span>
+              )}
+            </KbdGroup>
+          ) : (
+            <span className="text-muted-foreground animate-pulse">Press 1–3 keys…</span>
+          )
         ) : parts.length > 0 ? (
           <KbdGroup>
             {parts.map((part, idx) => (

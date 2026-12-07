@@ -176,6 +176,7 @@ export interface HushSnapshot {
   version: string;
   engine_version: string;
   platform?: Platform;
+  hotkey_hook_active?: boolean;
   settings: HushSettings;
   models: DiscoveredModel[];
   model_state: ModelLoadState;
@@ -201,6 +202,12 @@ export interface HushSnapshot {
   };
 }
 
+export interface ShortcutCapturePreviewEvent {
+  type: "shortcutCapturePreview";
+  target: "transcribe" | "cancel";
+  shortcut: string;
+}
+
 export interface ShortcutCapturedEvent {
   type: "shortcutCaptured";
   target: "transcribe" | "cancel";
@@ -210,4 +217,5 @@ export interface ShortcutCapturedEvent {
 
 export type HushMessage =
   | { type: "snapshot"; payload: HushSnapshot }
+  | ShortcutCapturePreviewEvent
   | ShortcutCapturedEvent;

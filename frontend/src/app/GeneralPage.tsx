@@ -39,6 +39,10 @@ import type {
 
 interface GeneralPageProps {
   snapshot: HushSnapshot;
+  capturePreview: {
+    target: "transcribe" | "cancel";
+    shortcut: string;
+  } | null;
   capturedShortcut: {
     target: "transcribe" | "cancel";
     shortcut: string | null;
@@ -49,6 +53,7 @@ interface GeneralPageProps {
 
 export function GeneralPage({
   snapshot,
+  capturePreview,
   capturedShortcut,
   onPatchSettings,
 }: GeneralPageProps): React.ReactElement {
@@ -168,6 +173,8 @@ export function GeneralPage({
             value={settings.transcribe_shortcut}
             defaultValue="alt+space"
             platform={platform}
+            nativeCaptureActive={snapshot.hotkey_hook_active ?? false}
+            capturePreview={capturePreview}
             capturedShortcut={capturedShortcut}
             onReset={() => onPatchSettings({ transcribe_shortcut: "alt+space" })}
           />
@@ -213,6 +220,8 @@ export function GeneralPage({
             value={settings.cancel_shortcut}
             defaultValue="escape"
             platform={platform}
+            nativeCaptureActive={snapshot.hotkey_hook_active ?? false}
+            capturePreview={capturePreview}
             capturedShortcut={capturedShortcut}
             onReset={() => onPatchSettings({ cancel_shortcut: "escape" })}
           />

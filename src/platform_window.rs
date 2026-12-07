@@ -5,18 +5,56 @@ use tao::window::Window;
 #[cfg(target_os = "windows")]
 mod imp {
     use std::path::Path;
+    use std::sync::atomic::{AtomicIsize, Ordering};
 
     use tao::platform::windows::WindowExtWindows;
     use tao::window::Window;
-    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
     use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        HTCAPTION, PostMessageW, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SetForegroundWindow,
-        ShowWindow, WM_NCLBUTTONDOWN,
+        CallWindowProcW, GWLP_WNDPROC, HTCAPTION, PostMessageW, SC_KEYMENU, SW_RESTORE, SW_SHOW,
+        SW_SHOWNORMAL, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, WM_NCLBUTTONDOWN,
+        WM_SYSCOMMAND, WNDPROC,
     };
     use windows::core::PCWSTR;
+
+    static PREV_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+
+    unsafe extern "system" fn capture_guard_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_SYSCOMMAND
+            && (wparam.0 & 0xFFF0) == SC_KEYMENU as usize
+            && crate::hotkey::is_capturing()
+        {
+            return LRESULT(0);
+        }
+        let prev = PREV_WNDPROC.load(Ordering::Acquire);
+        if prev != 0 {
+            let proc_fn: WNDPROC = unsafe { std::mem::transmute(prev) };
+            return unsafe { CallWindowProcW(proc_fn, hwnd, msg, wparam, lparam) };
+        }
+        LRESULT(0)
+    }
+
+    pub fn install_capture_menu_guard(window: &Window) {
+        let hwnd = hwnd_from_window(window);
+        unsafe {
+            let prev = SetWindowLongPtrW(
+                hwnd,
+                GWLP_WNDPROC,
+                capture_guard_wndproc as *const () as isize,
+            );
+            if prev != 0 && prev != capture_guard_wndproc as *const () as isize {
+                PREV_WNDPROC.store(prev, Ordering::Release);
+            }
+        }
+    }
 
     fn hwnd_from_window(window: &Window) -> HWND {
         HWND(window.hwnd() as *mut core::ffi::c_void)
@@ -122,6 +160,8 @@ mod imp {
 
     pub fn apply_dark_mode(_window: &Window, _dark: bool) {}
 
+    pub fn install_capture_menu_guard(_window: &Window) {}
+
     pub fn begin_window_drag(window: &Window) {
         let _ = window.drag_window();
     }
@@ -150,6 +190,8 @@ mod imp {
 
     pub fn apply_dark_mode(_window: &Window, _dark: bool) {}
 
+    pub fn install_capture_menu_guard(_window: &Window) {}
+
     pub fn begin_window_drag(window: &Window) {
         let _ = window.drag_window();
     }
@@ -170,6 +212,10 @@ mod imp {
 
 pub fn apply_dark_mode(window: &Window, dark: bool) {
     imp::apply_dark_mode(window, dark);
+}
+
+pub fn install_capture_menu_guard(window: &Window) {
+    imp::install_capture_menu_guard(window);
 }
 
 pub fn begin_window_drag(window: &Window) {

@@ -37,6 +37,10 @@ import { cn } from "@/lib/utils";
 
 interface OnboardingViewProps {
   snapshot: HushSnapshot;
+  capturePreview: {
+    target: "transcribe" | "cancel";
+    shortcut: string;
+  } | null;
   capturedShortcut: {
     target: "transcribe" | "cancel";
     shortcut: string | null;
@@ -47,6 +51,7 @@ interface OnboardingViewProps {
 
 export function OnboardingView({
   snapshot,
+  capturePreview,
   capturedShortcut,
   onPatchSettings,
 }: OnboardingViewProps): React.ReactElement {
@@ -263,6 +268,8 @@ export function OnboardingView({
                     value={settings.transcribe_shortcut}
                     defaultValue="alt+space"
                     platform={platform}
+                    nativeCaptureActive={snapshot.hotkey_hook_active ?? false}
+                    capturePreview={capturePreview}
                     capturedShortcut={capturedShortcut}
                     onReset={() =>
                       onPatchSettings({ transcribe_shortcut: "alt+space" })

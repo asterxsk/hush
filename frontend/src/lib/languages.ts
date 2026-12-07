@@ -144,13 +144,48 @@ export function formatShortcutParts(
     numpad9: "Num 9",
     numpad_multiply: "Num *",
     numpad_add: "Num +",
+    numpad_separator: "Num ,",
     numpad_subtract: "Num -",
     numpad_decimal: "Num .",
     numpad_divide: "Num /",
+    menu: "Menu",
+    apps: "Menu",
+    contextmenu: "Menu",
+    clear: "Clear",
+    sleep: "Sleep",
+    help: "Help",
+    select: "Select",
+    print: "Print",
+    execute: "Exec",
+    oem_8: "OEM 8",
+    browser_back: "Back",
+    browser_forward: "Fwd",
+    browser_refresh: "Refresh",
+    browser_stop: "Stop",
+    browser_search: "Search",
+    browser_favorites: "Favs",
+    browser_home: "Home",
+    vol_mute: "Mute",
+    vol_down: "Vol -",
+    vol_up: "Vol +",
+    media_next: "Next",
+    media_prev: "Prev",
+    media_stop: "Stop",
+    media_play: "Play",
+    launch_mail: "Mail",
+    launch_media: "Media",
+    launch_app1: "App 1",
+    launch_app2: "App 2",
   };
   return shortcut
     .split("+")
     .map((p) => p.trim().toLowerCase())
     .filter(Boolean)
-    .map((part) => labelMap[part] ?? part.toUpperCase());
+    .map((part) => {
+      if (part in labelMap) return labelMap[part];
+      if (part.startsWith("vk_0x") || part.startsWith("kc_0x")) {
+        return `Key ${part.slice(5).toUpperCase()}`;
+      }
+      return part.toUpperCase();
+    });
 }
