@@ -30,7 +30,7 @@ foreach ($name in $names) {
 
 try {
     $cargoToml = Get-Content -LiteralPath 'Cargo.toml' -Raw
-    $appVersion = if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') { $Matches[1] } else { '0.1.2' }
+    $appVersion = if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') { $Matches[1] } else { '0.1.3' }
     Write-Output "==> Building Hush v$appVersion for Android (arm64-v8a)"
 
     # 1. Ensure bundled Silero VAD v6.2 GGUF exists and verify SHA-256

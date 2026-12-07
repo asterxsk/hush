@@ -200,7 +200,7 @@ impl Default for Settings {
             autostart_enabled: true,
             show_tray_icon: true,
             overlay_position: OverlayPosition::Bottom,
-            overlay_style: OverlayStyle::Waveform,
+            overlay_style: OverlayStyle::Minimal,
             model_unload_timeout: ModelUnloadTimeout::Immediately,
             paste_method: if cfg!(target_os = "macos") {
                 PasteMethod::CmdV
@@ -303,5 +303,18 @@ impl Settings {
         next.sanitize();
         *self = next;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_default_settings_match_expected_defaults() {
+        let s = Settings::default();
+        assert_eq!(s.overlay_style, OverlayStyle::Minimal);
+        assert_eq!(s.model_unload_timeout, ModelUnloadTimeout::Immediately);
+        assert_eq!(s.history_limit, 5);
     }
 }

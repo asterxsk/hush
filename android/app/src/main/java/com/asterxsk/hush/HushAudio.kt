@@ -9,6 +9,7 @@ import android.media.*
 import android.os.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlin.math.pow
 import kotlin.math.sqrt
 
 class HushAudioRecorder {
@@ -33,7 +34,7 @@ class HushAudioRecorder {
                 if(n<0) { running=false; break }; if(n==0) continue
                 val samples=if(format==AudioFormat.ENCODING_PCM_FLOAT) floats.copyOf(n) else FloatArray(n) { shorts[it]/32768f }
                 synchronized(chunks) { chunks.add(samples) }
-                val rms=sqrt(samples.sumOf { (it*it).toDouble() }/n).toFloat(); level.value=level.value*.65f+(rms*6f).coerceIn(0f,1f)*.35f
+                val rms=sqrt(samples.sumOf { (it*it).toDouble() }/n).toFloat(); val shaped=(rms*8.5f).pow(0.75f).coerceIn(0f,1f); val rate=if(shaped>level.value) 0.45f else 0.22f; level.value+=((shaped-level.value)*rate)
                 if(synchronized(chunks) { chunks.size }>=14063) running=false // Bound recordings to 15 minutes.
             } } catch(_: Exception) { running=false }
         },"Hush microphone").also { it.start() }

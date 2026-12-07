@@ -196,7 +196,7 @@ impl Default for Settings {
             autostart_enabled: true,
             show_tray_icon: true,
             overlay_position: OverlayPosition::Bottom,
-            overlay_style: OverlayStyle::Waveform,
+            overlay_style: OverlayStyle::Minimal,
             model_unload_timeout: ModelUnloadTimeout::Immediately,
             paste_method: if cfg!(target_os = "macos") {
                 PasteMethod::CmdV
@@ -234,5 +234,23 @@ impl Settings {
                 .clamp(2, 6),
             ..Self::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_settings_match_expected_defaults() {
+        let s = Settings::default();
+        assert_eq!(s.overlay_style, OverlayStyle::Minimal);
+        assert_eq!(s.model_unload_timeout, ModelUnloadTimeout::Immediately);
+        assert_eq!(s.history_limit, 5);
+
+        let m = Settings::mobile_defaults();
+        assert_eq!(m.overlay_style, OverlayStyle::Minimal);
+        assert_eq!(m.model_unload_timeout, ModelUnloadTimeout::Immediately);
+        assert_eq!(m.history_limit, 5);
     }
 }

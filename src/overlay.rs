@@ -89,7 +89,7 @@ mod imp {
                 state: Mutex::new(OverlayState {
                     mode: OverlayMode::Hidden,
                     position: OverlayPosition::Bottom,
-                    style: OverlayStyle::Waveform,
+                    style: OverlayStyle::Minimal,
                 }),
                 level_bits,
                 tick: AtomicU64::new(0),
@@ -638,7 +638,7 @@ mod imp {
                 state: Mutex::new(OverlayState {
                     mode: OverlayMode::Hidden,
                     position: OverlayPosition::Bottom,
-                    style: OverlayStyle::Waveform,
+                    style: OverlayStyle::Minimal,
                 }),
                 level_bits,
                 tick: AtomicU64::new(0),
