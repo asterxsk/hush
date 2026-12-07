@@ -1,0 +1,67 @@
+name: Bug Report
+description: Report a crash, transcription issue, hotkey bug, or installer problem
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue with **Hush**! Please fill out the details below so we can reproduce it quickly.
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Windows (x86_64)
+        - macOS (Apple Silicon / arm64)
+        - macOS (Intel / x86_64)
+        - Linux (X11)
+        - Linux (Wayland)
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Hush Version
+      placeholder: e.g. 0.1.2
+    validations:
+      required: true
+
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware & Compute Backend
+      description: CPU/GPU and selected backend (Auto, Vulkan, Metal, CPU)
+      placeholder: e.g. Apple M3 (Metal) or Ryzen 5 5600 + RTX 3060 (Vulkan)
+
+  - type: input
+    id: model
+    attributes:
+      label: Speech Model
+      placeholder: e.g. fluid-speech-pro-Q8_0.gguf
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug and what you expected to happen instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Open Hush
+        2. Press Alt+Space / Option+Space
+        3. ...
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Log Output
+      description: Paste any relevant lines from Hush's Logs directory (About → Logs Directory).
+      render: text

@@ -1,0 +1,32 @@
+name: Feature Request
+description: Suggest an improvement, new platform integration, or setting
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Motivation
+      description: What workflow or pain point would this improve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe how you'd like this to behave in Hush.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Target Platform(s)
+      options:
+        - All platforms (Windows, macOS, Linux)
+        - Windows
+        - macOS
+        - Linux
+    validations:
+      required: true

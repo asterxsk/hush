@@ -1,6 +1,23 @@
-# Hush
+<div align="center">
+  <img src="assets/hush-256.png" width="96" height="96" alt="Hush app icon" />
 
-**Private, local speech-to-text dictation for Windows, macOS, and Linux.**
+  <h1>Hush</h1>
+
+  <p><strong>Private, local speech-to-text dictation for Windows, macOS, and Linux.</strong></p>
+
+  <p>
+    <a href="https://github.com/asterxsk/hush/releases/latest">
+      <img src="https://img.shields.io/github/v/tag/asterxsk/hush?sort=semver&style=flat-square&label=version&color=18181b" alt="Version" />
+    </a>
+    <a href="https://github.com/asterxsk/hush/actions/workflows/release.yml">
+      <img src="https://img.shields.io/github/actions/workflow/status/asterxsk/hush/release.yml?style=flat-square&label=build" alt="Build Status" />
+    </a>
+    <a href="LICENSE">
+      <img src="https://img.shields.io/github/license/asterxsk/hush?style=flat-square&color=2563eb" alt="MIT License" />
+    </a>
+    <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-52525b?style=flat-square" alt="Platforms: Windows, macOS, Linux" />
+  </p>
+</div>
 
 Hush is a fast, native desktop dictation app built in Rust (`tao` + `wry`), React (Coss UI), and [`transcribe.cpp`](https://github.com/handy-computer/transcribe.cpp) (`ggml`). Every word is transcribed 100% locally on your machine with automatic GPU acceleration (**Vulkan** on Windows/Linux, **Metal** on Apple Silicon) and CPU fallback — no cloud accounts, no telemetry, and no Python runtime required.
 
@@ -50,7 +67,7 @@ Typical reference estimates for transcribing a **10-second dictation clip** with
 
 ## Installation
 
-Download the latest release for your platform from **GitHub Releases**:
+Download the latest release for your platform from **[GitHub Releases](https://github.com/asterxsk/hush/releases/latest)**:
 
 ### Windows (`x86_64`)
 - **Installer (Recommended)**: Run `Hush-Setup-0.1.2.exe` (Inno Setup 6 per-user wizard — no admin rights required).

@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Releases & Downloads
+    url: https://github.com/asterxsk/hush/releases
+    about: Download the latest Windows, macOS, and Linux installers for Hush.
+  - name: Security Policy
+    url: https://github.com/asterxsk/hush/security/policy
+    about: Report security vulnerabilities privately.
