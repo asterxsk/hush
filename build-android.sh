@@ -33,7 +33,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 APP_VERSION="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)"/\1/p' Cargo.toml | head -n 1)"
-APP_VERSION="${APP_VERSION:-0.1.4}"
+APP_VERSION="${APP_VERSION:-0.1.5}"
 echo "==> Building Hush v${APP_VERSION} for Android (arm64-v8a)"
 
 # 1. Ensure bundled Silero VAD v6.2 GGUF exists and verify SHA-256

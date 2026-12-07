@@ -156,6 +156,7 @@ data class EngineState(
 @android.annotation.SuppressLint("StaticFieldLeak")
 object HushEngineController {
     const val RECOMMENDED_MODEL_FILENAME = "fluid-speech-pro-Q8_0.gguf"
+    const val ERROR_AUTO_DISMISS_MS = 5_000L
 
     lateinit var context: Context; private set
     lateinit var settings: HushSettings; private set
@@ -166,7 +167,8 @@ object HushEngineController {
     val recorder = HushAudioRecorder()
     private var unloadJob: Job? = null
     private var busyJob: Job? = null
-    private var loadedPath = ""
+    private var errorResetJob: Job? = null
+    @Volatile private var loadedPath = ""
     var onTranscript: ((String) -> Unit)? = null
     val modelsDir get() = File(context.filesDir, "models").apply { mkdirs() }
 
@@ -195,7 +197,21 @@ object HushEngineController {
     }
 
     fun parse(raw: String): JSONObject = NativePayload.parse(raw)
-    private fun fail(t: Throwable) { state.value = EngineState("Error", t.message ?: "Operation failed") }
+
+    private fun idleStage(): String =
+        resolveIdleStage(hasModels = models.value.isNotEmpty(), hasLoadedModel = loadedPath.isNotBlank())
+
+    private fun fail(t: Throwable) {
+        errorResetJob?.cancel()
+        val errorState = EngineState("Error", t.message ?: "Operation failed")
+        state.value = errorState
+        errorResetJob = scope.launch {
+            delay(ERROR_AUTO_DISMISS_MS)
+            if (state.value == errorState) {
+                state.value = EngineState(idleStage())
+            }
+        }
+    }
 
     fun refreshModels() {
         models.value = modelsDir.listFiles()
@@ -212,6 +228,7 @@ object HushEngineController {
 
     fun selectModel(file: File) {
         if (state.value.stage in listOf("Recording", "Transcribing", "Loading", "Cancelling")) return
+        errorResetJob?.cancel()
         settings.set("model", file.path)
         scope.launch(Dispatchers.IO) {
             if (HushNative.isLoaded) HushNative.unloadModel()
@@ -222,6 +239,7 @@ object HushEngineController {
 
     fun deleteModel(file: File) {
         if (state.value.stage in listOf("Recording", "Transcribing", "Loading", "Cancelling")) return
+        errorResetJob?.cancel()
         scope.launch(Dispatchers.IO) {
             if (loadedPath == file.path && HushNative.isLoaded) {
                 HushNative.unloadModel()
@@ -234,6 +252,7 @@ object HushEngineController {
     }
 
     fun importModel(uri: Uri) {
+        errorResetJob?.cancel()
         scope.launch(Dispatchers.IO) {
             runCatching {
                 val name = context.contentResolver
@@ -268,6 +287,7 @@ object HushEngineController {
             return
         }
         HushRecordingService.start(context, false)
+        errorResetJob?.cancel()
         busyJob = scope.launch(Dispatchers.IO) {
             state.value = EngineState(downloading = true)
             runCatching {
@@ -311,6 +331,7 @@ object HushEngineController {
             return
         }
         unloadJob?.cancel()
+        errorResetJob?.cancel()
         runCatching {
             HushRecordingService.start(context, true)
             recorder.start(context)
@@ -331,6 +352,7 @@ object HushEngineController {
 
     fun cancel() {
         if (state.value.downloading || state.value.stage == "Cancelling") return
+        errorResetJob?.cancel()
         val processing = state.value.stage in listOf("Loading", "Transcribing")
         recorder.stop()
         if (HushNative.isLoaded) HushNative.cancelTranscription()
@@ -449,6 +471,13 @@ object HushEngineController {
         history.update(history.entries.value.map { it.copy(wav = "") })
     }
 }
+
+internal fun resolveIdleStage(hasModels: Boolean, hasLoadedModel: Boolean): String =
+    when {
+        !hasModels -> "No Model"
+        hasLoadedModel -> "Ready"
+        else -> "Standby"
+    }
 
 internal fun trimHistory(entries: List<HistoryEntry>, limit: Int): List<HistoryEntry> {
     if (limit <= 0) return entries

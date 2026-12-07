@@ -23,4 +23,11 @@ class DefaultsAndHistoryTest {
         val trimmed = trimHistory(entries, HushSettings.DEFAULT_HISTORY_LIMIT)
         assertEquals(listOf("1", "2", "3", "4", "5", "6", "7"), trimmed.map { it.id })
     }
+
+    @Test fun errorAutoDismissDurationAndIdleStageResolution() {
+        assertEquals(5_000L, HushEngineController.ERROR_AUTO_DISMISS_MS)
+        assertEquals("No Model", resolveIdleStage(hasModels = false, hasLoadedModel = false))
+        assertEquals("Standby", resolveIdleStage(hasModels = true, hasLoadedModel = false))
+        assertEquals("Ready", resolveIdleStage(hasModels = true, hasLoadedModel = true))
+    }
 }

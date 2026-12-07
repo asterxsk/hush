@@ -48,7 +48,7 @@ case "$HOST_ARCH" in
 esac
 
 APP_VERSION="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)"/\1/p' Cargo.toml | head -n 1)"
-APP_VERSION="${APP_VERSION:-0.1.4}"
+APP_VERSION="${APP_VERSION:-0.1.5}"
 
 echo "==> Building Hush v${APP_VERSION} for Linux (${LINUX_ARCH})"
 

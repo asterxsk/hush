@@ -5,10 +5,10 @@ plugins {
 }
 
 val cargoVersion = Regex("(?m)^version\\s*=\\s*\"([^\"]+)\"")
-    .find(rootProject.file("../Cargo.toml").readText())?.groupValues?.get(1) ?: "0.1.4"
+    .find(rootProject.file("../Cargo.toml").readText())?.groupValues?.get(1) ?: "0.1.5"
 val resolvedVersionCode = System.getenv("HUSH_VERSION_CODE")?.toIntOrNull()
     ?: System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()?.let { it + 100 }
-    ?: 14
+    ?: 15
 
 val bundledAssets = tasks.register<Copy>("bundleHushAssets") {
     from(rootProject.file("../assets/models/silero-vad-v6.2-F32.gguf")) { into("models") }

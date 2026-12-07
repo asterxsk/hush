@@ -747,6 +747,32 @@ impl Coordinator {
                 };
                 self.hotkey.start_capture(target);
             }
+            "commitShortcutCapture" => {
+                self.hotkey.stop_capture();
+                let target = match val["target"].as_str() {
+                    Some("cancel") => CaptureTarget::Cancel,
+                    _ => CaptureTarget::Transcribe,
+                };
+                if let Some(sc) = val["shortcut"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    match target {
+                        CaptureTarget::Transcribe => {
+                            self.settings.transcribe_shortcut = sc.to_string();
+                        }
+                        CaptureTarget::Cancel => {
+                            self.settings.cancel_shortcut = sc.to_string();
+                        }
+                    }
+                    let _ = self.settings.save(&self.paths.settings_file);
+                    self.hotkey.update_shortcuts(
+                        &self.settings.transcribe_shortcut,
+                        &self.settings.cancel_shortcut,
+                    );
+                }
+            }
             "cancelShortcutCapture" => {
                 self.hotkey.stop_capture();
             }

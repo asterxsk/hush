@@ -21,15 +21,19 @@ mod imp {
     use std::sync::{Arc, Mutex, OnceLock};
     use std::thread;
 
-    use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
-        VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F2,
-        VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_F10, VK_F11, VK_F12, VK_HOME,
-        VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PAUSE,
-        VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
-        VK_SPACE, VK_TAB, VK_UP,
+        GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+        VIRTUAL_KEY, VK_ADD, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DECIMAL, VK_DELETE, VK_DIVIDE,
+        VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9,
+        VK_F10, VK_F11, VK_F12, VK_F13, VK_F14, VK_F15, VK_F16, VK_F17, VK_F18, VK_F19, VK_F20,
+        VK_F21, VK_F22, VK_F23, VK_F24, VK_HOME, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU,
+        VK_LSHIFT, VK_LWIN, VK_MENU, VK_MULTIPLY, VK_NEXT, VK_NUMLOCK, VK_NUMPAD0, VK_NUMPAD1,
+        VK_NUMPAD2, VK_NUMPAD3, VK_NUMPAD4, VK_NUMPAD5, VK_NUMPAD6, VK_NUMPAD7, VK_NUMPAD8,
+        VK_NUMPAD9, VK_OEM_102, VK_PAUSE, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU,
+        VK_RSHIFT, VK_RWIN, VK_SCROLL, VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG,
@@ -38,6 +42,8 @@ mod imp {
     };
 
     use super::{CaptureTarget, HotkeyEvent};
+
+    const HUSH_SYNTHETIC_EXTRA_INFO: usize = 0x4855_5348;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct ParsedShortcut {
@@ -103,7 +109,6 @@ mod imp {
         }
     }
 
-    #[derive(Default)]
     struct HookState {
         transcribe: Option<ParsedShortcut>,
         cancel: Option<ParsedShortcut>,
@@ -111,6 +116,7 @@ mod imp {
         capture: Option<CaptureTarget>,
         capture_saw_non_mod: bool,
         capture_pending_solo_mod: Option<u16>,
+        capture_swallowed_vks: [bool; 256],
         mod_lctrl: bool,
         mod_rctrl: bool,
         mod_lalt: bool,
@@ -119,6 +125,34 @@ mod imp {
         mod_rshift: bool,
         mod_lwin: bool,
         mod_rwin: bool,
+    }
+
+    impl Default for HookState {
+        fn default() -> Self {
+            Self {
+                transcribe: None,
+                cancel: None,
+                transcribe_active: false,
+                capture: None,
+                capture_saw_non_mod: false,
+                capture_pending_solo_mod: None,
+                capture_swallowed_vks: [false; 256],
+                mod_lctrl: false,
+                mod_rctrl: false,
+                mod_lalt: false,
+                mod_ralt: false,
+                mod_lshift: false,
+                mod_rshift: false,
+                mod_lwin: false,
+                mod_rwin: false,
+            }
+        }
+    }
+
+    struct HookAction {
+        swallow: bool,
+        emit_event: Option<HotkeyEvent>,
+        suppress_alt_menu: bool,
     }
 
     impl HookState {
@@ -133,6 +167,209 @@ mod imp {
         }
         fn win(&self) -> bool {
             self.mod_lwin || self.mod_rwin
+        }
+
+        fn held_modifier_count(&self) -> u8 {
+            u8::from(self.mod_lctrl)
+                + u8::from(self.mod_rctrl)
+                + u8::from(self.mod_lalt)
+                + u8::from(self.mod_ralt)
+                + u8::from(self.mod_lshift)
+                + u8::from(self.mod_rshift)
+                + u8::from(self.mod_lwin)
+                + u8::from(self.mod_rwin)
+        }
+
+        fn is_modifier_currently_down(&self, vk: u16) -> bool {
+            match vk {
+                v if v == VK_LCONTROL.0 => self.mod_lctrl,
+                v if v == VK_RCONTROL.0 => self.mod_rctrl,
+                v if v == VK_CONTROL.0 => self.ctrl(),
+                v if v == VK_LMENU.0 => self.mod_lalt,
+                v if v == VK_RMENU.0 => self.mod_ralt,
+                v if v == VK_MENU.0 => self.alt(),
+                v if v == VK_LSHIFT.0 => self.mod_lshift,
+                v if v == VK_RSHIFT.0 => self.mod_rshift,
+                v if v == VK_SHIFT.0 => self.shift(),
+                v if v == VK_LWIN.0 => self.mod_lwin,
+                v if v == VK_RWIN.0 => self.mod_rwin,
+                _ => false,
+            }
+        }
+
+        fn sync_modifiers_from_os(&mut self) {
+            unsafe {
+                self.mod_lctrl = (GetAsyncKeyState(i32::from(VK_LCONTROL.0)) as u16 & 0x8000) != 0;
+                self.mod_rctrl = (GetAsyncKeyState(i32::from(VK_RCONTROL.0)) as u16 & 0x8000) != 0;
+                self.mod_lalt = (GetAsyncKeyState(i32::from(VK_LMENU.0)) as u16 & 0x8000) != 0;
+                self.mod_ralt = (GetAsyncKeyState(i32::from(VK_RMENU.0)) as u16 & 0x8000) != 0;
+                self.mod_lshift = (GetAsyncKeyState(i32::from(VK_LSHIFT.0)) as u16 & 0x8000) != 0;
+                self.mod_rshift = (GetAsyncKeyState(i32::from(VK_RSHIFT.0)) as u16 & 0x8000) != 0;
+                self.mod_lwin = (GetAsyncKeyState(i32::from(VK_LWIN.0)) as u16 & 0x8000) != 0;
+                self.mod_rwin = (GetAsyncKeyState(i32::from(VK_RWIN.0)) as u16 & 0x8000) != 0;
+            }
+        }
+
+        fn mark_capture_swallowed(&mut self, vk: u16) {
+            if let Some(slot) = self.capture_swallowed_vks.get_mut(vk as usize) {
+                *slot = true;
+            }
+        }
+
+        fn is_capture_swallowed(&self, vk: u16) -> bool {
+            self.capture_swallowed_vks
+                .get(vk as usize)
+                .copied()
+                .unwrap_or(false)
+        }
+
+        fn clear_capture_swallowed(&mut self, vk: u16) {
+            if let Some(slot) = self.capture_swallowed_vks.get_mut(vk as usize) {
+                *slot = false;
+            }
+        }
+
+        fn process_key(&mut self, vk: u16, is_down: bool, is_up: bool, cancel_armed: bool) -> HookAction {
+            let mut swallow = false;
+            let mut emit_event: Option<HotkeyEvent> = None;
+            let mut suppress_alt_menu = false;
+            let is_mod = is_modifier_vk(vk);
+
+            if is_down {
+                if let Some(target) = self.capture {
+                    // Swallow every keydown while capturing so Alt/Win/etc. never open menus or leak to the app.
+                    swallow = true;
+                    self.mark_capture_swallowed(vk);
+                    if vk == VK_ESCAPE.0 {
+                        if self.alt() {
+                            suppress_alt_menu = true;
+                        }
+                        self.capture = None;
+                        self.capture_saw_non_mod = false;
+                        self.capture_pending_solo_mod = None;
+                        emit_event = Some(HotkeyEvent::Captured {
+                            target,
+                            shortcut: None,
+                        });
+                    } else if is_mod {
+                        let was_down = self.is_modifier_currently_down(vk);
+                        self.update_modifier(vk, true);
+                        if !was_down {
+                            if self.held_modifier_count() == 1 {
+                                self.capture_pending_solo_mod = solo_mod_vk_to_name(vk).map(|_| vk);
+                            } else {
+                                self.capture_pending_solo_mod = None;
+                            }
+                        }
+                    } else if let Some(formatted) = self.format_capture(vk) {
+                        if self.alt() {
+                            suppress_alt_menu = true;
+                        }
+                        self.capture = None;
+                        self.capture_saw_non_mod = true;
+                        self.capture_pending_solo_mod = None;
+                        emit_event = Some(HotkeyEvent::Captured {
+                            target,
+                            shortcut: Some(formatted),
+                        });
+                    }
+                } else if self.is_capture_swallowed(vk) {
+                    // Auto-repeat of a key swallowed during capture: keep swallowing until release.
+                    swallow = true;
+                } else {
+                    if is_mod {
+                        self.update_modifier(vk, true);
+                    }
+
+                    if cancel_armed
+                        && let Some(cancel) = self.cancel.clone()
+                        && self.matches(&cancel, vk)
+                    {
+                        emit_event = Some(HotkeyEvent::CancelPressed);
+                        swallow = true;
+                        if cancel.alt {
+                            suppress_alt_menu = true;
+                        }
+                    }
+
+                    if emit_event.is_none()
+                        && let Some(sc) = self.transcribe.clone()
+                        && self.matches(&sc, vk)
+                    {
+                        if !self.transcribe_active {
+                            self.transcribe_active = true;
+                            emit_event = Some(HotkeyEvent::TranscribeDown);
+                        }
+                        if !sc.is_solo_modifier {
+                            swallow = true;
+                            if sc.alt {
+                                suppress_alt_menu = true;
+                            }
+                        } else if sc.trigger_vk == VK_LMENU.0 || sc.trigger_vk == VK_RMENU.0 {
+                            suppress_alt_menu = true;
+                        }
+                    }
+                }
+            } else if is_up {
+                let was_capture_swallowed = self.is_capture_swallowed(vk);
+                if was_capture_swallowed {
+                    self.clear_capture_swallowed(vk);
+                    swallow = true;
+                }
+
+                if let Some(target) = self.capture {
+                    if is_mod {
+                        let is_alt_vk = vk == VK_LMENU.0 || vk == VK_RMENU.0 || vk == VK_MENU.0;
+                        self.update_modifier(vk, false);
+                        if !self.capture_saw_non_mod
+                            && let Some(pending_vk) = self.capture_pending_solo_mod
+                            && pending_vk == vk
+                            && let Some(name) = solo_mod_vk_to_name(vk)
+                        {
+                            self.capture = None;
+                            self.capture_pending_solo_mod = None;
+                            if is_alt_vk && !was_capture_swallowed {
+                                suppress_alt_menu = true;
+                            }
+                            emit_event = Some(HotkeyEvent::Captured {
+                                target,
+                                shortcut: Some(name.to_string()),
+                            });
+                        }
+                    }
+                } else if was_capture_swallowed {
+                    if is_mod {
+                        self.update_modifier(vk, false);
+                    }
+                } else {
+                    if let Some(sc) = self.transcribe.clone() {
+                        let released_active = if sc.is_solo_modifier {
+                            vk == sc.trigger_vk
+                        } else {
+                            vk == sc.trigger_vk
+                                || (is_mod && !modifier_still_satisfied(self, &sc, vk))
+                        };
+
+                        let was_active = self.transcribe_active;
+                        if was_active && released_active {
+                            self.transcribe_active = false;
+                            emit_event = Some(HotkeyEvent::TranscribeUp);
+                        }
+                        if !sc.is_solo_modifier && vk == sc.trigger_vk && was_active {
+                            swallow = true;
+                        }
+                    }
+                    if is_mod {
+                        self.update_modifier(vk, false);
+                    }
+                }
+            }
+
+            HookAction {
+                swallow,
+                emit_event,
+                suppress_alt_menu,
+            }
         }
 
         fn update_modifier(&mut self, vk: u16, is_down: bool) {
@@ -230,8 +467,9 @@ mod imp {
                 .name("hush-hotkey".to_string())
                 .spawn(move || unsafe {
                     tid_clone.store(GetCurrentThreadId(), Ordering::SeqCst);
+                    let hmod = GetModuleHandleW(None).ok().map(HINSTANCE::from);
                     let hook =
-                        SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), None, 0);
+                        SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), hmod, 0);
                     let Ok(hhook) = hook else {
                         tracing::error!("Failed to install global keyboard hook: {hook:?}");
                         return;
@@ -272,9 +510,11 @@ mod imp {
             if let Some(ctx) = HOOK_CTX.get()
                 && let Ok(mut st) = ctx.state.lock()
             {
+                st.sync_modifiers_from_os();
                 st.capture = Some(target);
                 st.capture_saw_non_mod = false;
                 st.capture_pending_solo_mod = None;
+                st.capture_swallowed_vks = [false; 256];
             }
         }
 
@@ -313,7 +553,8 @@ mod imp {
         }
 
         let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        if (kb.flags.0 & LLKHF_INJECTED.0) != 0 {
+        let is_injected = (kb.flags.0 & LLKHF_INJECTED.0) != 0;
+        if is_injected && kb.dwExtraInfo == HUSH_SYNTHETIC_EXTRA_INFO {
             return unsafe { CallNextHookEx(Some(HHOOK::default()), code, wparam, lparam) };
         }
 
@@ -326,119 +567,26 @@ mod imp {
             return unsafe { CallNextHookEx(Some(HHOOK::default()), code, wparam, lparam) };
         };
 
-        let mut swallow = false;
-        let mut emit_event: Option<HotkeyEvent> = None;
-        let mut suppress_alt_menu = false;
-
-        if let Ok(mut st) = ctx.state.lock() {
-            let is_mod = is_modifier_vk(vk);
-
-            if is_down {
-                if let Some(target) = st.capture {
-                    if vk == VK_ESCAPE.0 {
-                        st.capture = None;
-                        st.capture_saw_non_mod = false;
-                        st.capture_pending_solo_mod = None;
-                        emit_event = Some(HotkeyEvent::Captured {
-                            target,
-                            shortcut: None,
-                        });
-                        swallow = true;
-                    } else if is_mod {
-                        st.update_modifier(vk, true);
-                        st.capture_pending_solo_mod = solo_mod_vk_to_name(vk).map(|_| vk);
-                    } else if let Some(formatted) = st.format_capture(vk) {
-                        st.capture = None;
-                        st.capture_saw_non_mod = true;
-                        st.capture_pending_solo_mod = None;
-                        emit_event = Some(HotkeyEvent::Captured {
-                            target,
-                            shortcut: Some(formatted),
-                        });
-                        swallow = true;
-                    }
-                } else {
-                    if is_mod {
-                        st.update_modifier(vk, true);
-                    }
-
-                    if ctx.cancel_armed.load(Ordering::SeqCst)
-                        && let Some(cancel) = st.cancel.clone()
-                        && st.matches(&cancel, vk)
-                    {
-                        emit_event = Some(HotkeyEvent::CancelPressed);
-                        swallow = true;
-                    }
-
-                    if emit_event.is_none()
-                        && let Some(sc) = st.transcribe.clone()
-                        && st.matches(&sc, vk)
-                    {
-                        if !st.transcribe_active {
-                            st.transcribe_active = true;
-                            emit_event = Some(HotkeyEvent::TranscribeDown);
-                        }
-                        if !sc.is_solo_modifier {
-                            swallow = true;
-                            if sc.alt {
-                                suppress_alt_menu = true;
-                            }
-                        }
-                    }
-                }
-            } else if is_up {
-                if let Some(target) = st.capture {
-                    if is_mod {
-                        st.update_modifier(vk, false);
-                        if !st.capture_saw_non_mod
-                            && let Some(pending_vk) = st.capture_pending_solo_mod
-                            && pending_vk == vk
-                            && let Some(name) = solo_mod_vk_to_name(vk)
-                        {
-                            st.capture = None;
-                            st.capture_pending_solo_mod = None;
-                            emit_event = Some(HotkeyEvent::Captured {
-                                target,
-                                shortcut: Some(name.to_string()),
-                            });
-                        }
-                    }
-                } else {
-                    if let Some(sc) = st.transcribe.clone() {
-                        let released_active = if sc.is_solo_modifier {
-                            vk == sc.trigger_vk
-                        } else {
-                            vk == sc.trigger_vk
-                                || (is_mod && !modifier_still_satisfied(&st, &sc, vk))
-                        };
-
-                        let was_active = st.transcribe_active;
-                        if was_active && released_active {
-                            st.transcribe_active = false;
-                            emit_event = Some(HotkeyEvent::TranscribeUp);
-                        }
-                        if !sc.is_solo_modifier && vk == sc.trigger_vk && was_active {
-                            swallow = true;
-                        }
-                    }
-                    if is_mod {
-                        st.update_modifier(vk, false);
-                    }
-                }
+        let action = if let Ok(mut st) = ctx.state.lock() {
+            if is_injected && st.capture.is_none() && !st.is_capture_swallowed(vk) {
+                return unsafe { CallNextHookEx(Some(HHOOK::default()), code, wparam, lparam) };
             }
-        }
+            st.process_key(vk, is_down, is_up, ctx.cancel_armed.load(Ordering::SeqCst))
+        } else {
+            return unsafe { CallNextHookEx(Some(HHOOK::default()), code, wparam, lparam) };
+        };
 
-        if suppress_alt_menu {
+        if action.suppress_alt_menu {
             thread::spawn(|| {
                 send_unassigned_vk_tap();
             });
         }
 
-        if let Some(ev) = emit_event {
+        if let Some(ev) = action.emit_event {
             (ctx.emit)(ev);
         }
 
-        if swallow {
+        if action.swallow {
             LRESULT(1)
         } else {
             unsafe { CallNextHookEx(Some(HHOOK::default()), code, wparam, lparam) }
@@ -455,7 +603,7 @@ mod imp {
                         wScan: 0,
                         dwFlags: Default::default(),
                         time: 0,
-                        dwExtraInfo: 0,
+                        dwExtraInfo: HUSH_SYNTHETIC_EXTRA_INFO,
                     },
                 },
             },
@@ -467,7 +615,7 @@ mod imp {
                         wScan: 0,
                         dwFlags: KEYEVENTF_KEYUP,
                         time: 0,
-                        dwExtraInfo: 0,
+                        dwExtraInfo: HUSH_SYNTHETIC_EXTRA_INFO,
                     },
                 },
             },
@@ -533,6 +681,8 @@ mod imp {
             "ctrl_left" | "lctrl" => Some(VK_LCONTROL.0),
             "shift_right" | "rshift" => Some(VK_RSHIFT.0),
             "shift_left" | "lshift" => Some(VK_LSHIFT.0),
+            "win_right" | "rwin" => Some(VK_RWIN.0),
+            "win_left" | "lwin" => Some(VK_LWIN.0),
             "capslock" => Some(VK_CAPITAL.0),
             _ => None,
         }
@@ -546,6 +696,8 @@ mod imp {
             v if v == VK_LCONTROL.0 => Some("ctrl_left"),
             v if v == VK_RSHIFT.0 => Some("shift_right"),
             v if v == VK_LSHIFT.0 => Some("shift_left"),
+            v if v == VK_RWIN.0 => Some("win_right"),
+            v if v == VK_LWIN.0 => Some("win_left"),
             _ => None,
         }
     }
@@ -568,6 +720,9 @@ mod imp {
             "left" => Some(VK_LEFT.0),
             "right" => Some(VK_RIGHT.0),
             "pause" => Some(VK_PAUSE.0),
+            "printscreen" => Some(VK_SNAPSHOT.0),
+            "scrolllock" => Some(VK_SCROLL.0),
+            "numlock" => Some(VK_NUMLOCK.0),
             "capslock" => Some(VK_CAPITAL.0),
             "f1" => Some(VK_F1.0),
             "f2" => Some(VK_F2.0),
@@ -581,6 +736,33 @@ mod imp {
             "f10" => Some(VK_F10.0),
             "f11" => Some(VK_F11.0),
             "f12" => Some(VK_F12.0),
+            "f13" => Some(VK_F13.0),
+            "f14" => Some(VK_F14.0),
+            "f15" => Some(VK_F15.0),
+            "f16" => Some(VK_F16.0),
+            "f17" => Some(VK_F17.0),
+            "f18" => Some(VK_F18.0),
+            "f19" => Some(VK_F19.0),
+            "f20" => Some(VK_F20.0),
+            "f21" => Some(VK_F21.0),
+            "f22" => Some(VK_F22.0),
+            "f23" => Some(VK_F23.0),
+            "f24" => Some(VK_F24.0),
+            "numpad0" => Some(VK_NUMPAD0.0),
+            "numpad1" => Some(VK_NUMPAD1.0),
+            "numpad2" => Some(VK_NUMPAD2.0),
+            "numpad3" => Some(VK_NUMPAD3.0),
+            "numpad4" => Some(VK_NUMPAD4.0),
+            "numpad5" => Some(VK_NUMPAD5.0),
+            "numpad6" => Some(VK_NUMPAD6.0),
+            "numpad7" => Some(VK_NUMPAD7.0),
+            "numpad8" => Some(VK_NUMPAD8.0),
+            "numpad9" => Some(VK_NUMPAD9.0),
+            "numpad_multiply" => Some(VK_MULTIPLY.0),
+            "numpad_add" => Some(VK_ADD.0),
+            "numpad_subtract" => Some(VK_SUBTRACT.0),
+            "numpad_decimal" => Some(VK_DECIMAL.0),
+            "numpad_divide" => Some(VK_DIVIDE.0),
             "semicolon" => Some(0xBA),
             "equal" => Some(0xBB),
             "comma" => Some(0xBC),
@@ -592,6 +774,7 @@ mod imp {
             "backslash" => Some(0xDC),
             "bracketright" => Some(0xDD),
             "quote" => Some(0xDE),
+            "intlbackslash" => Some(VK_OEM_102.0),
             s if s.len() == 1 => {
                 let b = s.as_bytes()[0].to_ascii_uppercase();
                 if b.is_ascii_alphanumeric() {
@@ -622,6 +805,9 @@ mod imp {
             v if v == VK_LEFT.0 => "left",
             v if v == VK_RIGHT.0 => "right",
             v if v == VK_PAUSE.0 => "pause",
+            v if v == VK_SNAPSHOT.0 => "printscreen",
+            v if v == VK_SCROLL.0 => "scrolllock",
+            v if v == VK_NUMLOCK.0 => "numlock",
             v if v == VK_CAPITAL.0 => "capslock",
             v if v == VK_F1.0 => "f1",
             v if v == VK_F2.0 => "f2",
@@ -635,6 +821,33 @@ mod imp {
             v if v == VK_F10.0 => "f10",
             v if v == VK_F11.0 => "f11",
             v if v == VK_F12.0 => "f12",
+            v if v == VK_F13.0 => "f13",
+            v if v == VK_F14.0 => "f14",
+            v if v == VK_F15.0 => "f15",
+            v if v == VK_F16.0 => "f16",
+            v if v == VK_F17.0 => "f17",
+            v if v == VK_F18.0 => "f18",
+            v if v == VK_F19.0 => "f19",
+            v if v == VK_F20.0 => "f20",
+            v if v == VK_F21.0 => "f21",
+            v if v == VK_F22.0 => "f22",
+            v if v == VK_F23.0 => "f23",
+            v if v == VK_F24.0 => "f24",
+            v if v == VK_NUMPAD0.0 => "numpad0",
+            v if v == VK_NUMPAD1.0 => "numpad1",
+            v if v == VK_NUMPAD2.0 => "numpad2",
+            v if v == VK_NUMPAD3.0 => "numpad3",
+            v if v == VK_NUMPAD4.0 => "numpad4",
+            v if v == VK_NUMPAD5.0 => "numpad5",
+            v if v == VK_NUMPAD6.0 => "numpad6",
+            v if v == VK_NUMPAD7.0 => "numpad7",
+            v if v == VK_NUMPAD8.0 => "numpad8",
+            v if v == VK_NUMPAD9.0 => "numpad9",
+            v if v == VK_MULTIPLY.0 => "numpad_multiply",
+            v if v == VK_ADD.0 => "numpad_add",
+            v if v == VK_SUBTRACT.0 => "numpad_subtract",
+            v if v == VK_DECIMAL.0 => "numpad_decimal",
+            v if v == VK_DIVIDE.0 => "numpad_divide",
             0xBA => "semicolon",
             0xBB => "equal",
             0xBC => "comma",
@@ -646,12 +859,90 @@ mod imp {
             0xDC => "backslash",
             0xDD => "bracketright",
             0xDE => "quote",
+            v if v == VK_OEM_102.0 => "intlbackslash",
             0x30..=0x39 | 0x41..=0x5A => {
                 return Some((vk as u8 as char).to_ascii_lowercase().to_string());
             }
             _ => return None,
         };
         Some(s.to_string())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn capture_alt_combo_swallows_alt_and_suppresses_menu() {
+            let mut st = HookState::default();
+            st.capture = Some(CaptureTarget::Transcribe);
+
+            let alt_down = st.process_key(VK_LMENU.0, true, false, false);
+            assert!(alt_down.swallow);
+            assert!(alt_down.emit_event.is_none());
+
+            let f_down = st.process_key(b'F' as u16, true, false, false);
+            assert!(f_down.swallow);
+            assert!(f_down.suppress_alt_menu);
+            match f_down.emit_event {
+                Some(HotkeyEvent::Captured {
+                    target: CaptureTarget::Transcribe,
+                    shortcut: Some(ref sc),
+                }) => assert_eq!(sc, "alt+f"),
+                other => panic!("unexpected event: {other:?}"),
+            }
+
+            // Key-ups after capture completes stay swallowed and clear modifier state.
+            let f_up = st.process_key(b'F' as u16, false, true, false);
+            assert!(f_up.swallow);
+            let alt_up = st.process_key(VK_LMENU.0, false, true, false);
+            assert!(alt_up.swallow);
+            assert!(!st.alt());
+        }
+
+        #[test]
+        fn capture_solo_modifier_swallows_press_and_release() {
+            let mut st = HookState::default();
+            st.capture = Some(CaptureTarget::Transcribe);
+
+            let down = st.process_key(VK_RMENU.0, true, false, false);
+            assert!(down.swallow);
+            assert!(down.emit_event.is_none());
+
+            let up = st.process_key(VK_RMENU.0, false, true, false);
+            assert!(up.swallow);
+            match up.emit_event {
+                Some(HotkeyEvent::Captured {
+                    target: CaptureTarget::Transcribe,
+                    shortcut: Some(ref sc),
+                }) => assert_eq!(sc, "alt_right"),
+                other => panic!("unexpected event: {other:?}"),
+            }
+            assert!(!st.alt());
+        }
+
+        #[test]
+        fn capture_multi_modifier_does_not_commit_solo_on_partial_release() {
+            let mut st = HookState::default();
+            st.capture = Some(CaptureTarget::Transcribe);
+
+            let _ = st.process_key(VK_LCONTROL.0, true, false, false);
+            let _ = st.process_key(VK_LSHIFT.0, true, false, false);
+            let shift_up = st.process_key(VK_LSHIFT.0, false, true, false);
+            assert!(shift_up.swallow);
+            assert!(shift_up.emit_event.is_none());
+            assert_eq!(st.capture, Some(CaptureTarget::Transcribe));
+
+            let k_down = st.process_key(b'K' as u16, true, false, false);
+            assert!(k_down.swallow);
+            match k_down.emit_event {
+                Some(HotkeyEvent::Captured {
+                    shortcut: Some(ref sc),
+                    ..
+                }) => assert_eq!(sc, "ctrl+k"),
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
     }
 }
 
@@ -789,7 +1080,6 @@ mod imp {
         }
     }
 
-    #[derive(Default)]
     struct TapState {
         transcribe: Option<ParsedShortcut>,
         cancel: Option<ParsedShortcut>,
@@ -797,13 +1087,57 @@ mod imp {
         capture: Option<CaptureTarget>,
         capture_saw_non_mod: bool,
         capture_pending_solo_mod: Option<u16>,
+        capture_swallowed_kcs: [bool; 256],
         mod_ctrl: bool,
         mod_alt: bool,
         mod_shift: bool,
         mod_cmd: bool,
     }
 
+    impl Default for TapState {
+        fn default() -> Self {
+            Self {
+                transcribe: None,
+                cancel: None,
+                transcribe_active: false,
+                capture: None,
+                capture_saw_non_mod: false,
+                capture_pending_solo_mod: None,
+                capture_swallowed_kcs: [false; 256],
+                mod_ctrl: false,
+                mod_alt: false,
+                mod_shift: false,
+                mod_cmd: false,
+            }
+        }
+    }
+
     impl TapState {
+        fn held_modifier_count(&self) -> u8 {
+            u8::from(self.mod_ctrl)
+                + u8::from(self.mod_alt)
+                + u8::from(self.mod_shift)
+                + u8::from(self.mod_cmd)
+        }
+
+        fn mark_capture_swallowed(&mut self, kc: u16) {
+            if let Some(slot) = self.capture_swallowed_kcs.get_mut(kc as usize) {
+                *slot = true;
+            }
+        }
+
+        fn is_capture_swallowed(&self, kc: u16) -> bool {
+            self.capture_swallowed_kcs
+                .get(kc as usize)
+                .copied()
+                .unwrap_or(false)
+        }
+
+        fn clear_capture_swallowed(&mut self, kc: u16) {
+            if let Some(slot) = self.capture_swallowed_kcs.get_mut(kc as usize) {
+                *slot = false;
+            }
+        }
         fn sync_flags(&mut self, flags: u64) {
             self.mod_ctrl = (flags & K_CG_EVENT_FLAG_MASK_CONTROL) != 0;
             self.mod_alt = (flags & K_CG_EVENT_FLAG_MASK_ALTERNATE) != 0;
@@ -943,6 +1277,7 @@ mod imp {
                 st.capture = Some(target);
                 st.capture_saw_non_mod = false;
                 st.capture_pending_solo_mod = None;
+                st.capture_swallowed_kcs = [false; 256];
             }
         }
 
@@ -1009,6 +1344,8 @@ mod imp {
             match event_type {
                 K_CG_EVENT_KEY_DOWN => {
                     if let Some(target) = st.capture {
+                        swallow = true;
+                        st.mark_capture_swallowed(kc);
                         if kc == 0x35 {
                             st.capture = None;
                             st.capture_saw_non_mod = false;
@@ -1017,7 +1354,6 @@ mod imp {
                                 target,
                                 shortcut: None,
                             });
-                            swallow = true;
                         } else if let Some(formatted) = st.format_capture(kc) {
                             st.capture = None;
                             st.capture_saw_non_mod = true;
@@ -1026,8 +1362,9 @@ mod imp {
                                 target,
                                 shortcut: Some(formatted),
                             });
-                            swallow = true;
                         }
+                    } else if st.is_capture_swallowed(kc) {
+                        swallow = true;
                     } else {
                         if ctx.cancel_armed.load(Ordering::SeqCst)
                             && let Some(cancel) = st.cancel.clone()
@@ -1051,7 +1388,10 @@ mod imp {
                     }
                 }
                 K_CG_EVENT_KEY_UP => {
-                    if st.capture.is_none()
+                    if st.is_capture_swallowed(kc) {
+                        st.clear_capture_swallowed(kc);
+                        swallow = true;
+                    } else if st.capture.is_none()
                         && let Some(sc) = st.transcribe.clone()
                         && !sc.is_solo_modifier
                         && kc == sc.keycode
@@ -1079,8 +1419,12 @@ mod imp {
                     };
 
                     if let Some(target) = st.capture {
-                        if mod_down && solo_mod_kc_to_name(kc).is_some() {
-                            st.capture_pending_solo_mod = Some(kc);
+                        if mod_down {
+                            if st.held_modifier_count() == 1 && solo_mod_kc_to_name(kc).is_some() {
+                                st.capture_pending_solo_mod = Some(kc);
+                            } else {
+                                st.capture_pending_solo_mod = None;
+                            }
                         } else if mod_up
                             && !st.capture_saw_non_mod
                             && st.capture_pending_solo_mod == Some(kc)
@@ -1461,9 +1805,11 @@ mod imp {
                     let mut grabbed_cancel = false;
                     let mut keyboard_grabbed = false;
                     let mut transcribe_down = false;
+                    let mut capture_pending_solo_mod: Option<(u8, &'static str)> = None;
+                    let mut capture_saw_non_mod = false;
 
                     while !shut_c.load(Ordering::Relaxed) {
-                        let (need_rebind, t_raw, c_raw, capture_target) = {
+                        let (need_rebind, t_raw, c_raw, mut capture_target) = {
                             let mut s = st_c.lock().unwrap_or_else(|e| e.into_inner());
                             let dirty = s.dirty;
                             s.dirty = false;
@@ -1471,13 +1817,20 @@ mod imp {
                         };
 
                         if capture_target.is_some() && !keyboard_grabbed {
-                            XGrabKeyboard(display, root, 0, GRAB_MODE_ASYNC, GRAB_MODE_ASYNC, 0);
+                            let status =
+                                XGrabKeyboard(display, root, 0, GRAB_MODE_ASYNC, GRAB_MODE_ASYNC, 0);
                             XSync(display, 0);
-                            keyboard_grabbed = true;
+                            if status == 0 {
+                                keyboard_grabbed = true;
+                                capture_pending_solo_mod = None;
+                                capture_saw_non_mod = false;
+                            }
                         } else if capture_target.is_none() && keyboard_grabbed {
                             XUngrabKeyboard(display, 0);
                             XSync(display, 0);
                             keyboard_grabbed = false;
+                            capture_pending_solo_mod = None;
+                            capture_saw_non_mod = false;
                         }
 
                         if need_rebind {
@@ -1523,17 +1876,27 @@ mod imp {
                             let clean_mods = key.state & (SHIFT_MASK | CONTROL_MASK | MOD1_MASK | MOD4_MASK);
 
                             if let Some(target) = capture_target {
+                                let ks = XKeycodeToKeysym(display, kc, 0);
                                 if ev.event_type == KEY_PRESS {
-                                    let ks = XKeycodeToKeysym(display, kc, 0);
                                     if ks == 0xFF1B {
                                         if let Ok(mut s) = st_c.lock() {
                                             s.capture = None;
                                         }
+                                        capture_target = None;
+                                        capture_pending_solo_mod = None;
                                         on_event(HotkeyEvent::Captured {
                                             target,
                                             shortcut: None,
                                         });
+                                    } else if let Some(solo_name) = solo_mod_keysym_to_name(ks) {
+                                        if clean_mods == 0 && capture_pending_solo_mod.is_none() {
+                                            capture_pending_solo_mod = Some((kc, solo_name));
+                                        } else {
+                                            capture_pending_solo_mod = None;
+                                        }
                                     } else if let Some(tok) = keysym_to_token(ks) {
+                                        capture_saw_non_mod = true;
+                                        capture_pending_solo_mod = None;
                                         let mut parts = Vec::new();
                                         if (clean_mods & CONTROL_MASK) != 0 {
                                             parts.push("ctrl".to_string());
@@ -1551,11 +1914,26 @@ mod imp {
                                         if let Ok(mut s) = st_c.lock() {
                                             s.capture = None;
                                         }
+                                        capture_target = None;
                                         on_event(HotkeyEvent::Captured {
                                             target,
                                             shortcut: Some(parts.join("+")),
                                         });
                                     }
+                                } else if ev.event_type == KEY_RELEASE
+                                    && !capture_saw_non_mod
+                                    && let Some((pending_kc, solo_name)) = capture_pending_solo_mod
+                                    && pending_kc == kc
+                                {
+                                    capture_pending_solo_mod = None;
+                                    if let Ok(mut s) = st_c.lock() {
+                                        s.capture = None;
+                                    }
+                                    capture_target = None;
+                                    on_event(HotkeyEvent::Captured {
+                                        target,
+                                        shortcut: Some(solo_name.to_string()),
+                                    });
                                 }
                                 continue;
                             }
@@ -1753,6 +2131,18 @@ mod imp {
         }
     }
 
+    fn solo_mod_keysym_to_name(ks: KeySym) -> Option<&'static str> {
+        match ks {
+            0xFFE9 => Some("alt_left"),
+            0xFFEA => Some("alt_right"),
+            0xFFE3 => Some("ctrl_left"),
+            0xFFE4 => Some("ctrl_right"),
+            0xFFE1 => Some("shift_left"),
+            0xFFE2 => Some("shift_right"),
+            _ => None,
+        }
+    }
+
     fn keysym_to_token(ks: KeySym) -> Option<String> {
         let s = match ks {
             0x0020 => "space",
@@ -1770,6 +2160,11 @@ mod imp {
             0xFF54 => "down",
             0xFF51 => "left",
             0xFF53 => "right",
+            0xFF13 => "pause",
+            0xFFE5 => "capslock",
+            0xFF61 => "printscreen",
+            0xFF14 => "scrolllock",
+            0xFF7F => "numlock",
             0xFFBE => "f1",
             0xFFBF => "f2",
             0xFFC0 => "f3",
@@ -1782,6 +2177,29 @@ mod imp {
             0xFFC7 => "f10",
             0xFFC8 => "f11",
             0xFFC9 => "f12",
+            0xFFCA => "f13",
+            0xFFCB => "f14",
+            0xFFCC => "f15",
+            0xFFCD => "f16",
+            0xFFCE => "f17",
+            0xFFCF => "f18",
+            0xFFD0 => "f19",
+            0xFFD1 => "f20",
+            0xFFD2 => "f21",
+            0xFFD3 => "f22",
+            0xFFD4 => "f23",
+            0xFFD5 => "f24",
+            0x003B => "semicolon",
+            0x003D => "equal",
+            0x002C => "comma",
+            0x002D => "minus",
+            0x002E => "period",
+            0x002F => "slash",
+            0x0060 => "backquote",
+            0x005B => "bracketleft",
+            0x005C => "backslash",
+            0x005D => "bracketright",
+            0x0027 => "quote",
             0x0030..=0x0039 | 0x0061..=0x007A => {
                 return Some((ks as u8 as char).to_string());
             }

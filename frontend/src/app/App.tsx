@@ -47,6 +47,7 @@ export function App(): React.ReactElement {
   const [snapshot, setSnapshot] = useState<HushSnapshot | null>(null);
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const switcherRef = useRef<HTMLDivElement | null>(null);
+  const captureNonceRef = useRef(0);
   const [capturedShortcut, setCapturedShortcut] = useState<{
     target: "transcribe" | "cancel";
     shortcut: string | null;
@@ -58,10 +59,11 @@ export function App(): React.ReactElement {
       if (msg.type === "snapshot") {
         setSnapshot(msg.payload);
       } else if (msg.type === "shortcutCaptured") {
+        captureNonceRef.current += 1;
         setCapturedShortcut({
           target: msg.target,
           shortcut: msg.shortcut,
-          nonce: Date.now(),
+          nonce: captureNonceRef.current,
         });
       }
     });
