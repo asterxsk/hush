@@ -15,6 +15,7 @@ interface ShortcutRecorderProps {
   value: string;
   defaultValue: string;
   platform?: Platform;
+  // Installation status is advisory; native capture already swallows handled keys.
   nativeCaptureActive?: boolean;
   capturePreview?: { target: "transcribe" | "cancel"; shortcut: string } | null;
   capturedShortcut: { target: "transcribe" | "cancel"; shortcut: string | null; nonce: number } | null;
@@ -196,7 +197,6 @@ export function ShortcutRecorder({
   value,
   defaultValue,
   platform = "windows",
-  nativeCaptureActive = false,
   capturePreview = null,
   capturedShortcut,
   onReset,
@@ -254,13 +254,9 @@ export function ShortcutRecorder({
       e.preventDefault();
       e.stopPropagation();
 
-      // When the native OS keyboard hook is active (always on Windows, and on macOS/Linux
-      // when permissions/X11 are available), let the native hook own shortcut capture so
-      // OS-intercepted chords (Alt+Space, Win+Space, Win+J, Right Alt) never get truncated
-      // by WebView2.
-      if (nativeCaptureActive) {
-        return;
-      }
+      // A working native hook swallows capture keys before they reach the WebView.
+      // If an event gets here, capture it locally even if hook installation succeeded:
+      // Windows can silently remove a timed-out hook without updating its status.
 
       if ((e.key === "Escape" || e.code === "Escape") && chord.length === 0) {
         cancelCapture();
@@ -307,10 +303,6 @@ export function ShortcutRecorder({
       e.preventDefault();
       e.stopPropagation();
 
-      if (nativeCaptureActive) {
-        return;
-      }
-
       const item = eventToChordKey(e, platform);
       if (!item) return;
 
@@ -349,7 +341,7 @@ export function ShortcutRecorder({
       document.removeEventListener("mousedown", onMouseDown, true);
       window.removeEventListener("blur", onBlur);
     };
-  }, [capturing, nativeCaptureActive, platform, cancelCapture, commitCapture]);
+  }, [capturing, platform, cancelCapture, commitCapture]);
 
   useEffect(() => {
     return () => {

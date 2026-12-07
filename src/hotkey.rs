@@ -48,14 +48,16 @@ mod imp {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG,
-        PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-        WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        PeekMessageW, PM_NOREMOVE, PostThreadMessageW, SetWindowsHookExW, TranslateMessage,
+        UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN,
+        WM_SYSKEYUP,
     };
 
     use super::{CaptureTarget, HotkeyEvent, MAX_SHORTCUT_KEYS};
 
     const HUSH_SYNTHETIC_EXTRA_INFO: usize = 0x4855_5348;
     const WM_APP_SUPPRESS_MENU: u32 = WM_APP + 1;
+    const WM_APP_REFRESH_HOOK: u32 = WM_APP + 2;
 
     static CAPTURING_ACTIVE: AtomicBool = AtomicBool::new(false);
     static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -520,17 +522,11 @@ mod imp {
                 .name("hush-hotkey".to_string())
                 .spawn(move || unsafe {
                     tid_clone.store(GetCurrentThreadId(), Ordering::SeqCst);
-                    let hmod = GetModuleHandleW(None).ok().map(HINSTANCE::from);
-                    let hook =
-                        SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), hmod, 0)
-                            .or_else(|_| {
-                                SetWindowsHookExW(
-                                    WH_KEYBOARD_LL,
-                                    Some(keyboard_hook_proc),
-                                    None,
-                                    0,
-                                )
-                            });
+                    // Create the message queue before announcing readiness so capture/quit
+                    // messages cannot race the first GetMessageW call.
+                    let mut msg = MSG::default();
+                    let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+                    let hook = install_keyboard_hook();
                     let Ok(hhook) = hook else {
                         tracing::error!("Failed to install global keyboard hook: {hook:?}");
                         HOOK_ACTIVE.store(false, Ordering::Release);
@@ -541,8 +537,26 @@ mod imp {
                     let _ = ready_tx.send(true);
                     tracing::info!("Global keyboard hook installed");
 
-                    let mut msg = MSG::default();
-                    while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    let mut hhook = Some(hhook);
+                    while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                        if msg.message == WM_APP_REFRESH_HOOK {
+                            // Windows silently removes WH_KEYBOARD_LL hooks that time out.
+                            // Renew on the owning thread before the user records a new chord.
+                            HOOK_ACTIVE.store(false, Ordering::Release);
+                            if let Some(old_hook) = hhook.take() {
+                                let _ = UnhookWindowsHookEx(old_hook);
+                            }
+                            match install_keyboard_hook() {
+                                Ok(hook) => {
+                                    hhook = Some(hook);
+                                    HOOK_ACTIVE.store(true, Ordering::Release);
+                                }
+                                Err(err) => {
+                                    tracing::error!("Failed to renew global keyboard hook: {err}");
+                                }
+                            }
+                            continue;
+                        }
                         if msg.message == WM_APP_SUPPRESS_MENU {
                             send_unassigned_vk_tap();
                             continue;
@@ -552,7 +566,9 @@ mod imp {
                     }
 
                     HOOK_ACTIVE.store(false, Ordering::Release);
-                    let _ = UnhookWindowsHookEx(hhook);
+                    if let Some(hhook) = hhook {
+                        let _ = UnhookWindowsHookEx(hhook);
+                    }
                 })
                 .expect("spawn hush-hotkey thread");
 
@@ -598,6 +614,14 @@ mod imp {
                 st.last_lctrl_down = None;
                 CAPTURING_ACTIVE.store(true, Ordering::Release);
             }
+            let tid = self.thread_id.load(Ordering::SeqCst);
+            if tid != 0 {
+                unsafe {
+                    if let Err(err) = PostThreadMessageW(tid, WM_APP_REFRESH_HOOK, WPARAM(0), LPARAM(0)) {
+                        tracing::warn!("Failed to request keyboard hook renewal: {err}");
+                    }
+                }
+            }
         }
 
         pub fn stop_capture(&self) {
@@ -622,6 +646,14 @@ mod imp {
                 let _ = handle.join();
             }
         }
+    }
+
+    unsafe fn install_keyboard_hook() -> windows::core::Result<HHOOK> {
+        let hmod = unsafe { GetModuleHandleW(None) }.ok().map(HINSTANCE::from);
+        unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), hmod, 0) }
+            .or_else(|_| unsafe {
+                SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), None, 0)
+            })
     }
 
     unsafe extern "system" fn keyboard_hook_proc(

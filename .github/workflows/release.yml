@@ -91,6 +91,12 @@ jobs:
       - name: Fetch Cargo dependencies
         run: cargo fetch
 
+      - name: Test shortcut recorder
+        working-directory: frontend
+        run: |
+          npm ci --no-audit --no-fund
+          npm test
+
       - name: Build Windows Portable & Inno Setup Installer
         shell: pwsh
         run: powershell -ExecutionPolicy Bypass -File .\build.ps1
@@ -99,7 +105,7 @@ jobs:
         shell: pwsh
         run: |
           $toml = Get-Content Cargo.toml -Raw
-          $ver = if ($toml -match '(?m)^version\s*=\s*"([^"]+)"') { $Matches[1] } else { '0.1.7' }
+          $ver = if ($toml -match '(?m)^version\s*=\s*"([^"]+)"') { $Matches[1] } else { '0.1.8' }
           Compress-Archive -Path dist\Hush-Portable\* -DestinationPath "dist\Hush-Portable-$ver-windows-x86_64.zip" -Force
 
       - name: Upload Windows artifacts
