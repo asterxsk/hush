@@ -9,6 +9,7 @@ import type { Platform } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 const MAX_SHORTCUT_KEYS = 3;
+const CAPTURE_SETTLE_MS = 80;
 
 interface ShortcutRecorderProps {
   target: "transcribe" | "cancel";
@@ -31,6 +32,7 @@ interface ChordKey {
   comboToken: string;
   modFamily: "ctrl" | "alt" | "shift" | "win" | null;
   sortRank: number;
+  inferred?: boolean;
 }
 
 function eventToChordKey(e: KeyboardEvent, platform: Platform): ChordKey | null {
@@ -113,6 +115,54 @@ function formatChordKeys(chord: ChordKey[]): string | null {
   return parts.length > 0 ? parts.join("+") : null;
 }
 
+function addChordKey(chord: ChordKey[], item: ChordKey): void {
+  if (item.modFamily) {
+    const familyIndex = chord.findIndex((key) => key.modFamily === item.modFamily);
+    if (item.inferred && familyIndex >= 0) return;
+    const inferredIndex = chord.findIndex((key) => key.modFamily === item.modFamily && key.inferred);
+    if (!item.inferred && inferredIndex >= 0) {
+      chord[inferredIndex] = item;
+      return;
+    }
+  }
+  if (chord.length < MAX_SHORTCUT_KEYS && !chord.some((key) => key.soloToken === item.soloToken)) {
+    chord.push(item);
+  }
+}
+
+// The hook and WebView can each see only part of an OS shortcut. Keep their keys
+// in one chord rather than allowing either source to overwrite the other.
+function mergeNativeChord(chord: ChordKey[], shortcut: string, platform: Platform): void {
+  for (const token of shortcut.split("+")) {
+    const modifier = /^(ctrl|alt|shift|win|super|cmd)(?:_(left|right))?$/.exec(token);
+    if (modifier) {
+      const family = ["win", "super", "cmd"].includes(modifier[1]) ? "win" : modifier[1];
+      if (!modifier[2] && chord.some((key) => key.modFamily === family)) continue;
+      const code = { ctrl: "Control", alt: "Alt", shift: "Shift", win: "Meta" }[family];
+      const item = eventToChordKey({ code: `${code}${modifier[2] === "right" ? "Right" : "Left"}`, key: "" } as KeyboardEvent, platform);
+      if (item) addChordKey(chord, { ...item, inferred: !modifier[2] });
+    } else if (token) {
+      addChordKey(chord, { id: token, soloToken: token, comboToken: token, modFamily: null, sortRank: 4 });
+    }
+  }
+}
+
+function mergeEventModifiers(chord: ChordKey[], e: KeyboardEvent, platform: Platform): void {
+  const current = eventToChordKey(e, platform);
+  const altGr = e.key === "AltGraph" || e.getModifierState("AltGraph");
+  const modifiers = [
+    [e.ctrlKey && !altGr, "ctrl", "ControlLeft"],
+    [e.altKey || altGr, "alt", altGr ? "AltRight" : "AltLeft"],
+    [e.shiftKey, "shift", "ShiftLeft"],
+    [e.metaKey, "win", "MetaLeft"],
+  ] as const;
+  for (const [held, family, code] of modifiers) {
+    if (!held || current?.modFamily === family || chord.some((key) => key.modFamily === family)) continue;
+    const item = eventToChordKey({ code, key: "" } as KeyboardEvent, platform);
+    if (item) addChordKey(chord, { ...item, inferred: true });
+  }
+}
+
 function eventToShortcutToken(e: KeyboardEvent): string | null {
   const { code } = e;
   if (code.startsWith("Key") && code.length === 4) {
@@ -185,6 +235,7 @@ function eventToShortcutToken(e: KeyboardEvent): string | null {
   if (code in codeMap) {
     return codeMap[code];
   }
+  if (e.key === " " || e.key === "Spacebar") return "space";
   const key = e.key.toLowerCase();
   if (key.length === 1 && /^[a-z0-9]$/.test(key)) {
     return key;
@@ -205,12 +256,29 @@ export function ShortcutRecorder({
   const [localPreview, setLocalPreview] = useState<string | null>(null);
   const buttonRef = useRef<HTMLButtonElement | null>(null);
   const capturingRef = useRef(false);
+  const localChordRef = useRef<ChordKey[]>([]);
+  const nativeChordRef = useRef<string | null>(null);
+  const commitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const mergedChord = useCallback(() => {
+    const chord = [...localChordRef.current];
+    if (nativeChordRef.current) mergeNativeChord(chord, nativeChordRef.current, platform);
+    return chord;
+  }, [platform]);
+
+  const clearCommitTimer = useCallback(() => {
+    if (commitTimerRef.current !== null) {
+      clearTimeout(commitTimerRef.current);
+      commitTimerRef.current = null;
+    }
+  }, []);
 
   const stopLocalCapture = useCallback(() => {
+    clearCommitTimer();
     capturingRef.current = false;
     setCapturing(false);
     setLocalPreview(null);
-  }, []);
+  }, [clearCommitTimer]);
 
   const cancelCapture = useCallback(() => {
     if (!capturingRef.current) return;
@@ -233,20 +301,43 @@ export function ShortcutRecorder({
     [cancelCapture, stopLocalCapture, target],
   );
 
+  // Let native IPC and late WebView keyup events join the same chord before
+  // saving. Neither event stream is guaranteed to arrive first.
+  const queueCommit = useCallback(() => {
+    clearCommitTimer();
+    commitTimerRef.current = setTimeout(() => {
+      commitTimerRef.current = null;
+      const shortcut = formatChordKeys(mergedChord());
+      if (shortcut) commitCapture(shortcut);
+    }, CAPTURE_SETTLE_MS);
+  }, [clearCommitTimer, commitCapture, mergedChord]);
+
+  useEffect(() => {
+    if (!capturingRef.current || capturePreview?.target !== target) return;
+    nativeChordRef.current = capturePreview.shortcut;
+    setLocalPreview(formatChordKeys(mergedChord()));
+  }, [capturePreview, mergedChord, target]);
+
   useEffect(() => {
     if (!capturedShortcut) return;
     if (capturedShortcut.target === target && capturingRef.current) {
+      if (capturedShortcut.shortcut) {
+        nativeChordRef.current = capturedShortcut.shortcut;
+        setLocalPreview(formatChordKeys(mergedChord()));
+        queueCommit();
+        return;
+      }
       stopLocalCapture();
       if (activeCaptureCancel === cancelCapture) {
         activeCaptureCancel = null;
       }
     }
-  }, [capturedShortcut, target, stopLocalCapture, cancelCapture]);
+  }, [capturedShortcut, target, mergedChord, stopLocalCapture, cancelCapture, queueCommit]);
 
   useEffect(() => {
     if (!capturing) return;
 
-    const chord: ChordKey[] = [];
+    const chord = localChordRef.current;
     let lastLeftCtrlTs = -1;
     let altGrPairedCtrl = false;
 
@@ -265,6 +356,7 @@ export function ShortcutRecorder({
 
       const item = eventToChordKey(e, platform);
       if (!item) return;
+      mergeEventModifiers(chord, e, platform);
 
       // Strip synthetic ControlLeft emitted by Windows AltGr layouts right before AltRight.
       if (item.id === "ControlLeft" && !chord.some((k) => k.id === "ControlLeft")) {
@@ -281,21 +373,23 @@ export function ShortcutRecorder({
         lastLeftCtrlTs = -1;
       }
 
-      if (chord.some((k) => k.id === item.id)) {
+      if (chord.some((k) => k.soloToken === item.soloToken && !k.inferred)) {
         return;
       }
       if (chord.length >= MAX_SHORTCUT_KEYS) {
         return;
       }
 
-      chord.push(item);
-      const formatted = formatChordKeys(chord);
-      if (chord.length >= MAX_SHORTCUT_KEYS) {
+      addChordKey(chord, item);
+      const combined = mergedChord();
+      const formatted = formatChordKeys(combined);
+      if (combined.length >= MAX_SHORTCUT_KEYS) {
         if (formatted) {
           commitCapture(formatted);
         }
       } else {
         setLocalPreview(formatted);
+        if (commitTimerRef.current !== null && !e.repeat) queueCommit();
       }
     };
 
@@ -305,6 +399,7 @@ export function ShortcutRecorder({
 
       const item = eventToChordKey(e, platform);
       if (!item) return;
+      mergeEventModifiers(chord, e, platform);
 
       if (item.id === "ControlLeft" && altGrPairedCtrl) {
         altGrPairedCtrl = false;
@@ -312,11 +407,13 @@ export function ShortcutRecorder({
         return;
       }
 
-      if (chord.length > 0 && chord.some((k) => k.id === item.id)) {
-        const formatted = formatChordKeys(chord);
-        if (formatted) {
-          commitCapture(formatted);
-        }
+      // Windows can consume Space's keydown but still deliver its keyup.
+      // Recover that key before finalizing a modifier-only partial chord.
+      if (!item.modFamily) addChordKey(chord, item);
+      const combined = mergedChord();
+      if (combined.length > 0 && combined.some((k) => k.soloToken === item.soloToken)) {
+        setLocalPreview(formatChordKeys(combined));
+        queueCommit();
       }
     };
 
@@ -341,10 +438,11 @@ export function ShortcutRecorder({
       document.removeEventListener("mousedown", onMouseDown, true);
       window.removeEventListener("blur", onBlur);
     };
-  }, [capturing, platform, cancelCapture, commitCapture]);
+  }, [capturing, platform, cancelCapture, commitCapture, queueCommit, clearCommitTimer, mergedChord]);
 
   useEffect(() => {
     return () => {
+      clearCommitTimer();
       if (capturingRef.current) {
         capturingRef.current = false;
         if (activeCaptureCancel === cancelCapture) {
@@ -353,7 +451,7 @@ export function ShortcutRecorder({
         postIpc("cancelShortcutCapture");
       }
     };
-  }, [cancelCapture]);
+  }, [cancelCapture, clearCommitTimer]);
 
   const startCapture = () => {
     if (activeCaptureCancel && activeCaptureCancel !== cancelCapture) {
@@ -361,6 +459,8 @@ export function ShortcutRecorder({
     }
     activeCaptureCancel = cancelCapture;
     capturingRef.current = true;
+    localChordRef.current = [];
+    nativeChordRef.current = null;
     setLocalPreview(null);
     setCapturing(true);
     buttonRef.current?.blur();
@@ -368,7 +468,7 @@ export function ShortcutRecorder({
   };
 
   const activePreviewShortcut = capturing
-    ? (capturePreview && capturePreview.target === target ? capturePreview.shortcut : localPreview)
+    ? localPreview
     : null;
   const previewParts = activePreviewShortcut
     ? formatShortcutParts(activePreviewShortcut, platform)

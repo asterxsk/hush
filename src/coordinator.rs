@@ -624,21 +624,9 @@ impl Coordinator {
                 return Some(payload.to_string());
             }
             HotkeyEvent::Captured { target, shortcut } => {
-                if let Some(ref sc) = shortcut {
-                    match target {
-                        CaptureTarget::Transcribe => {
-                            self.settings.transcribe_shortcut = sc.clone();
-                        }
-                        CaptureTarget::Cancel => {
-                            self.settings.cancel_shortcut = sc.clone();
-                        }
-                    }
-                    let _ = self.settings.save(&self.paths.settings_file);
-                    self.hotkey.update_shortcuts(
-                        &self.settings.transcribe_shortcut,
-                        &self.settings.cancel_shortcut,
-                    );
-                }
+                // The recorder merges native keys with WebView events before
+                // commitShortcutCapture saves the completed chord. Persisting here
+                // can save a partial Alt/Win/Space result before the other source arrives.
                 let payload = serde_json::json!({
                     "type": "shortcutCaptured",
                     "target": match target {
