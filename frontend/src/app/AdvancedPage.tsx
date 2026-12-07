@@ -282,7 +282,7 @@ export function AdvancedPage({
           description={
             isMac
               ? "Choose Cmd+V for standard macOS apps, Cmd+Shift+V for plain-text paste, or Direct Type."
-              : "Choose Ctrl+Shift+V for terminals, Ctrl+V for standard apps, or Direct Type."
+              : "Choose Ctrl+V for standard apps (Discord, browsers, editors), Ctrl+Shift+V for terminals, or Direct Type."
           }
         >
           <Select
@@ -314,10 +314,10 @@ export function AdvancedPage({
             </SelectTrigger>
             <SelectPopup>
               {isMac && <SelectItem value="cmd_v">Cmd+V (⌘V)</SelectItem>}
+              {!isMac && <SelectItem value="ctrl_v">Ctrl+V</SelectItem>}
               <SelectItem value="ctrl_shift_v">
                 {isMac ? "Cmd+Shift+V" : "Ctrl+Shift+V"}
               </SelectItem>
-              {!isMac && <SelectItem value="ctrl_v">Ctrl+V</SelectItem>}
               {!isMac && <SelectItem value="shift_insert">Shift+Insert</SelectItem>}
               <SelectItem value="direct">Direct Type (Unicode)</SelectItem>
               <SelectItem value="clipboard_only">Clipboard Only</SelectItem>
@@ -646,7 +646,7 @@ export function AdvancedPage({
             <span className="text-xs text-muted-foreground">/</span>
             <NumericInput
               min={0}
-              max={500}
+              max={1000}
               step={10}
               ariaLabel="Paste delay after"
               value={settings.paste_delay_after_ms}

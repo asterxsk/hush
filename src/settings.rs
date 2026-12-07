@@ -126,9 +126,17 @@ impl LogLevel {
     }
 }
 
+pub const CURRENT_SETTINGS_VERSION: u32 = 2;
+
+fn default_legacy_settings_version() -> u32 {
+    0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    #[serde(default = "default_legacy_settings_version")]
+    pub settings_version: u32,
     pub transcribe_shortcut: String,
     pub cancel_shortcut: String,
     pub shortcut_activation: ShortcutActivation,
@@ -178,6 +186,7 @@ impl Default for Settings {
     fn default() -> Self {
         let paths = AppPaths::resolve();
         Self {
+            settings_version: CURRENT_SETTINGS_VERSION,
             transcribe_shortcut: "alt+space".to_string(),
             cancel_shortcut: "escape".to_string(),
             shortcut_activation: ShortcutActivation::Toggle,
@@ -204,6 +213,8 @@ impl Default for Settings {
             model_unload_timeout: ModelUnloadTimeout::Immediately,
             paste_method: if cfg!(target_os = "macos") {
                 PasteMethod::CmdV
+            } else if cfg!(target_os = "windows") {
+                PasteMethod::CtrlV
             } else {
                 PasteMethod::CtrlShiftV
             },
@@ -222,7 +233,7 @@ impl Default for Settings {
             hold_threshold_ms: 300,
             extra_recording_buffer_ms: 0,
             paste_delay_ms: 60,
-            paste_delay_after_ms: 60,
+            paste_delay_after_ms: 200,
             theme: ThemeMode::Dark,
             log_level: LogLevel::Info,
         }
@@ -237,7 +248,11 @@ impl Settings {
         match fs::read_to_string(&paths.settings_file) {
             Ok(raw) => match serde_json::from_str::<Settings>(&raw) {
                 Ok(mut s) => {
+                    let migrated = s.migrate();
                     s.sanitize();
+                    if migrated {
+                        let _ = s.save(&paths.settings_file);
+                    }
                     (s, None)
                 }
                 Err(err) => (
@@ -266,6 +281,22 @@ impl Settings {
         fs::rename(&tmp, path).map_err(|e| format!("Failed replacing settings file: {e}"))
     }
 
+    pub fn migrate(&mut self) -> bool {
+        if self.settings_version >= CURRENT_SETTINGS_VERSION {
+            return false;
+        }
+        // v0/v1 defaulted Windows to Ctrl+Shift+V (which apps like Discord ignore)
+        // and used a 60ms post-paste delay (which raced with Electron clipboard reads).
+        if cfg!(target_os = "windows") && self.paste_method == PasteMethod::CtrlShiftV {
+            self.paste_method = PasteMethod::CtrlV;
+        }
+        if self.paste_delay_after_ms == 60 {
+            self.paste_delay_after_ms = 200;
+        }
+        self.settings_version = CURRENT_SETTINGS_VERSION;
+        true
+    }
+
     pub fn sanitize(&mut self) {
         if self.transcribe_shortcut.trim().is_empty() {
             self.transcribe_shortcut = "alt+space".to_string();
@@ -286,7 +317,7 @@ impl Settings {
         self.hold_threshold_ms = self.hold_threshold_ms.clamp(100, 1500);
         self.extra_recording_buffer_ms = self.extra_recording_buffer_ms.clamp(0, 1000);
         self.paste_delay_ms = self.paste_delay_ms.clamp(0, 500);
-        self.paste_delay_after_ms = self.paste_delay_after_ms.clamp(0, 500);
+        self.paste_delay_after_ms = self.paste_delay_after_ms.clamp(0, 1000);
     }
 
     pub fn apply_patch(&mut self, patch: &serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
@@ -316,5 +347,26 @@ mod tests {
         assert_eq!(s.overlay_style, OverlayStyle::Minimal);
         assert_eq!(s.model_unload_timeout, ModelUnloadTimeout::Immediately);
         assert_eq!(s.history_limit, 5);
+        assert_eq!(s.paste_delay_after_ms, 200);
+        assert_eq!(s.settings_version, CURRENT_SETTINGS_VERSION);
+        #[cfg(target_os = "windows")]
+        assert_eq!(s.paste_method, PasteMethod::CtrlV);
+    }
+
+    #[test]
+    fn legacy_settings_migrate_windows_paste_method_once() {
+        let legacy = r#"{"paste_method":"ctrl_shift_v","paste_delay_after_ms":60}"#;
+        let mut parsed: Settings = serde_json::from_str(legacy).expect("parse legacy settings");
+        assert_eq!(parsed.settings_version, 0);
+        assert!(parsed.migrate());
+        assert_eq!(parsed.settings_version, CURRENT_SETTINGS_VERSION);
+        assert_eq!(parsed.paste_delay_after_ms, 200);
+        #[cfg(target_os = "windows")]
+        assert_eq!(parsed.paste_method, PasteMethod::CtrlV);
+
+        // Explicit choice on current version is never overwritten.
+        parsed.paste_method = PasteMethod::CtrlShiftV;
+        assert!(!parsed.migrate());
+        assert_eq!(parsed.paste_method, PasteMethod::CtrlShiftV);
     }
 }

@@ -200,6 +200,8 @@ impl Default for Settings {
             model_unload_timeout: ModelUnloadTimeout::Immediately,
             paste_method: if cfg!(target_os = "macos") {
                 PasteMethod::CmdV
+            } else if cfg!(target_os = "windows") {
+                PasteMethod::CtrlV
             } else {
                 PasteMethod::CtrlShiftV
             },
@@ -218,7 +220,7 @@ impl Default for Settings {
             hold_threshold_ms: 300,
             extra_recording_buffer_ms: 0,
             paste_delay_ms: 60,
-            paste_delay_after_ms: 60,
+            paste_delay_after_ms: 200,
             theme: ThemeMode::Dark,
             log_level: LogLevel::Info,
         }

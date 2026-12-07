@@ -27,9 +27,9 @@ mod imp {
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-        KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_INSERT,
-        VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RETURN, VK_RMENU,
-        VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_V,
+        KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput,
+        VIRTUAL_KEY, VK_CONTROL, VK_INSERT, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
+        VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_V,
     };
     use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
@@ -84,7 +84,7 @@ mod imp {
             None
         };
 
-        if let Err(err) = clipboard.set_text(text.to_string()) {
+        if let Err(err) = set_clipboard_with_retry(&mut clipboard, text) {
             return PasteOutcome::Failed(format!("Failed writing transcript to clipboard: {err}"));
         }
 
@@ -93,19 +93,28 @@ mod imp {
         }
 
         let sent = match settings.paste_method {
-            PasteMethod::CtrlShiftV => send_chord(&[VK_CONTROL, VK_SHIFT], VK_V),
-            PasteMethod::CtrlV | PasteMethod::CmdV => send_chord(&[VK_CONTROL], VK_V),
-            PasteMethod::ShiftInsert => send_chord(&[VK_SHIFT], VK_INSERT),
+            PasteMethod::CtrlShiftV => send_chord(&[VK_LCONTROL, VK_LSHIFT], VK_V),
+            PasteMethod::CtrlV | PasteMethod::CmdV => send_chord(&[VK_LCONTROL], VK_V),
+            PasteMethod::ShiftInsert => send_chord(&[VK_LSHIFT], VK_INSERT),
             PasteMethod::Direct | PasteMethod::ClipboardOnly => true,
         };
 
-        if settings.paste_delay_after_ms > 0 {
-            thread::sleep(Duration::from_millis(settings.paste_delay_after_ms));
+        // Electron/Chromium apps (Discord, Slack, VS Code) process paste asynchronously in the
+        // renderer, so keep the transcript on the clipboard long enough before restoring/clearing.
+        let restore_wait_ms = if settings.clipboard_handling == ClipboardHandling::DontModify {
+            settings.paste_delay_after_ms.max(250)
+        } else {
+            settings.paste_delay_after_ms
+        };
+        if restore_wait_ms > 0 {
+            thread::sleep(Duration::from_millis(restore_wait_ms));
         }
 
-        if settings.clipboard_handling == ClipboardHandling::DontModify {
+        if settings.clipboard_handling == ClipboardHandling::DontModify
+            && clipboard.get_text().ok().as_deref() == Some(text)
+        {
             if let Some(prev) = saved_text {
-                let _ = clipboard.set_text(prev);
+                let _ = set_clipboard_with_retry(&mut clipboard, &prev);
             } else {
                 let _ = clipboard.clear();
             }
@@ -149,19 +158,46 @@ mod imp {
         }
     }
 
-    fn send_chord(modifiers: &[VIRTUAL_KEY], key: VIRTUAL_KEY) -> bool {
-        let mut inputs = Vec::with_capacity(modifiers.len() * 2 + 2);
-        for &m in modifiers {
-            inputs.push(vk_input(m, false));
+    fn set_clipboard_with_retry(clipboard: &mut Clipboard, text: &str) -> Result<(), arboard::Error> {
+        let mut last_err = None;
+        for attempt in 0..5 {
+            match clipboard.set_text(text.to_string()) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    last_err = Some(err);
+                    if attempt < 4 {
+                        thread::sleep(Duration::from_millis(15));
+                    }
+                }
+            }
         }
-        inputs.push(vk_input(key, false));
-        inputs.push(vk_input(key, true));
-        for &m in modifiers.iter().rev() {
-            inputs.push(vk_input(m, true));
+        Err(last_err.unwrap())
+    }
+
+    fn send_inputs(inputs: &[INPUT]) -> bool {
+        if inputs.is_empty() {
+            return true;
         }
         let expected = inputs.len() as u32;
-        let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+        let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
         sent == expected
+    }
+
+    fn send_chord(modifiers: &[VIRTUAL_KEY], key: VIRTUAL_KEY) -> bool {
+        if modifiers.is_empty() {
+            return send_inputs(&[vk_input(key, false), vk_input(key, true)]);
+        }
+        let mods_down: Vec<INPUT> = modifiers.iter().map(|&m| vk_input(m, false)).collect();
+        let mods_up: Vec<INPUT> = modifiers.iter().rev().map(|&m| vk_input(m, true)).collect();
+
+        if !send_inputs(&mods_down) {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(12));
+        let key_ok = send_inputs(&[vk_input(key, false), vk_input(key, true)]);
+        thread::sleep(Duration::from_millis(12));
+        let up_ok = send_inputs(&mods_up);
+        key_ok && up_ok
     }
 
     fn send_submit_key(key: AutoSubmitKey) {
@@ -170,10 +206,10 @@ mod imp {
                 let _ = send_chord(&[], VK_RETURN);
             }
             AutoSubmitKey::CtrlEnter => {
-                let _ = send_chord(&[VK_CONTROL], VK_RETURN);
+                let _ = send_chord(&[VK_LCONTROL], VK_RETURN);
             }
             AutoSubmitKey::ShiftEnter => {
-                let _ = send_chord(&[VK_SHIFT], VK_RETURN);
+                let _ = send_chord(&[VK_LSHIFT], VK_RETURN);
             }
         }
     }
@@ -229,12 +265,13 @@ mod imp {
         if vk == VK_INSERT {
             flags |= KEYEVENTF_EXTENDEDKEY;
         }
+        let scan = unsafe { MapVirtualKeyW(u32::from(vk.0), MAPVK_VK_TO_VSC) as u16 };
         INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: vk,
-                    wScan: 0,
+                    wScan: scan,
                     dwFlags: flags,
                     time: 0,
                     dwExtraInfo: 0,
@@ -420,11 +457,18 @@ mod imp {
         };
         post_key(KC_V, flags);
 
-        if settings.paste_delay_after_ms > 0 {
-            thread::sleep(Duration::from_millis(settings.paste_delay_after_ms));
+        let restore_wait_ms = if settings.clipboard_handling == ClipboardHandling::DontModify {
+            settings.paste_delay_after_ms.max(250)
+        } else {
+            settings.paste_delay_after_ms
+        };
+        if restore_wait_ms > 0 {
+            thread::sleep(Duration::from_millis(restore_wait_ms));
         }
 
-        if settings.clipboard_handling == ClipboardHandling::DontModify {
+        if settings.clipboard_handling == ClipboardHandling::DontModify
+            && clipboard.get_text().ok().as_deref() == Some(text)
+        {
             if let Some(prev) = saved_text {
                 let _ = clipboard.set_text(prev);
             } else {
@@ -577,11 +621,19 @@ mod imp {
 
         let sent = send_paste_chord_linux(settings.paste_method);
 
-        if settings.paste_delay_after_ms > 0 {
-            thread::sleep(Duration::from_millis(settings.paste_delay_after_ms));
+        let restore_wait_ms = if settings.clipboard_handling == ClipboardHandling::DontModify {
+            settings.paste_delay_after_ms.max(250)
+        } else {
+            settings.paste_delay_after_ms
+        };
+        if restore_wait_ms > 0 {
+            thread::sleep(Duration::from_millis(restore_wait_ms));
         }
 
-        if settings.clipboard_handling == ClipboardHandling::DontModify && sent {
+        if settings.clipboard_handling == ClipboardHandling::DontModify
+            && sent
+            && clipboard.get_text().ok().as_deref() == Some(text)
+        {
             if let Some(prev) = saved_text {
                 let _ = clipboard.set_text(prev);
             } else {
