@@ -1,0 +1,13 @@
+[package]
+name = "hush-android"
+version = "0.1.0"
+edition = "2024"
+[lib]
+crate-type = ["cdylib"]
+[dependencies]
+hush-core = { path = "../hush-core" }
+jni = "0.21"
+android_logger = "0.15"
+log = "0.4"
+serde_json = "1"
+transcribe_engine = { package = "transcribe-cpp", version = "0.5.2", default-features = false }

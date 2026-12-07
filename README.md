@@ -3,7 +3,7 @@
 
   <h1>Hush</h1>
 
-  <p><strong>Private, local speech-to-text dictation for Windows, macOS, and Linux.</strong></p>
+  <p><strong>Private, local speech-to-text dictation for Windows, macOS, Linux, and Android.</strong></p>
 
   <p>
     <a href="https://github.com/asterxsk/hush/releases/latest">
@@ -15,23 +15,25 @@
     <a href="LICENSE">
       <img src="https://img.shields.io/github/license/asterxsk/hush?style=flat-square&color=2563eb" alt="MIT License" />
     </a>
-    <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-52525b?style=flat-square" alt="Platforms: Windows, macOS, Linux" />
+    <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android-52525b?style=flat-square" alt="Platforms: Windows, macOS, Linux, Android" />
   </p>
 </div>
 
-Hush is a fast, native desktop dictation app built in Rust (`tao` + `wry`), React (Coss UI), and [`transcribe.cpp`](https://github.com/handy-computer/transcribe.cpp) (`ggml`). Every word is transcribed 100% locally on your machine with automatic GPU acceleration (**Vulkan** on Windows/Linux, **Metal** on Apple Silicon) and CPU fallback — no cloud accounts, no telemetry, and no Python runtime required.
+Hush is a fast, native dictation app for desktop and Android, powered by Rust and [`transcribe.cpp`](https://github.com/handy-computer/transcribe.cpp) (`ggml`). The desktop app uses `tao` + `wry` and React (Coss UI). Every word is transcribed 100% locally on your device with automatic GPU acceleration (**Vulkan** on Windows/Linux, **Metal** on Apple Silicon) and CPU fallback, plus **ARM64 NEON** on Android — no cloud accounts, no telemetry, and no Python runtime required.
 
 ---
 
 ## Highlights
 
 - **100% Local & Private**: Runs GGUF and legacy GGML speech models directly via native `transcribe.cpp` (`v0.5.2`) and `ggml`.
-- **Cross-Platform Native**: First-class support for **Windows**, **macOS** (Apple Silicon & Intel), and **Linux** (X11 & Wayland).
+- **Cross-Platform Native**: First-class support for **Windows**, **macOS** (Apple Silicon & Intel), **Linux** (X11 & Wayland), and **Android** (`arm64-v8a`).
+- **Keyboard-Aware Floating Pill**: Android `AccessibilityService` overlay appears only above your existing keyboard — Gboard, Samsung Keyboard, SwiftKey, etc. — without replacing it.
 - **Hardware Acceleration**: Automatic GPU detection via **Vulkan** (Windows/Linux) and **Metal** (macOS Apple Silicon), with multi-ISA CPU fallback.
 - **Global Dictation Shortcut**: `Alt+Space` (`Option+Space` on macOS) by default — supports **Toggle**, **Push to Talk**, and **Auto (Tap / Hold)** modes, plus `Escape` to cancel mid-dictation.
 - **Floating Recording Pill**: Compact, non-activating, click-through overlay pill with live voice waveform bars (Windows & macOS) plus live system tray / menu bar status.
 - **Smart Local Audio Pipeline**: Bundled **Silero VAD v6.2** filters silence locally, long-form chunking handles extended dictations, optional filler-word cleanup and custom vocabulary snapping (empty by default — add only the terms you want).
 - **In-App Onboarding**: Guided first-run setup to download the recommended **Fluid Speech Pro (Q8_0)** model with SHA-256 verification, point to an existing models folder, or import from Handy.
+- **In-App Model Download (No Conversion Required)**: **Fluid Speech Pro (Q8_0)** is hosted pre-converted in GGUF format on [Hugging Face](https://huggingface.co/Straylight-dev/fluid-speech-pro-gguf) and runs directly via `transcribe.cpp` (`parakeet` architecture), with SHA-256 verification — no manual `parakeet.cpp` conversion needed. Android bundles **Silero VAD v6.2** and sound cues; the **705 MB** speech model downloads on first run or can be imported from local storage.
 - **Audio Feedback & History**: Bundled MIT/CC0 sound cues (`marimba`, `pop`, `soft`, `tick`), local dictation history with WAV playback and one-click re-transcription.
 
 ---
@@ -60,6 +62,7 @@ Typical reference estimates for transcribing a **10-second dictation clip** with
 | **Windows** | Average PC (6-core Core i5 / Ryzen 5 + RTX 3060 / RX 6600) | ~6–10× RT (~1.0–1.6 s) | **~25–45× RT (~0.22–0.40 s)** | Vulkan |
 | **Linux** | Average PC (6-core Core i5 / Ryzen 5 + RTX 3060 / RX 6600) | ~6–10× RT (~1.0–1.6 s) | **~25–45× RT (~0.22–0.40 s)** | Vulkan |
 | **macOS** | Apple Silicon M3 (Unified Memory) | ~8–12× RT (~0.8–1.2 s) | **~30–50× RT (~0.20–0.33 s)** | Metal |
+| **Android (`arm64-v8a`)** | Modern ARM64 Phone (Snapdragon 8 Gen 2/3, Tensor, Dimensity) | ~3–6× RT (~1.7–3.3 s) | — (CPU NEON) | ARM64 NEON |
 
 > **Note:** `RT` = Real-Time factor (`audio duration ÷ processing time`; higher is faster). Actual speed varies with clip length, CPU ISA (AVX2/AVX-512/NEON), VRAM/unified memory bandwidth, and whether the model is already warm in memory.
 
@@ -97,13 +100,23 @@ On first use, grant Hush:
   ```
 - **Auto-Paste Utility**: Install `xdotool` (X11) or `wtype` / `ydotool` (Wayland) so Hush can inject paste chords automatically (otherwise transcripts are still copied cleanly to your clipboard).
 
+### Android (`arm64-v8a`, Android 8.0+)
+Download `Hush-<version>-android-arm64.apk` from **[GitHub Releases](https://github.com/asterxsk/hush/releases/latest)** and install it.
+
+#### Android Permissions & Floating Pill Setup
+1. Grant **Microphone** (and **Notifications** on Android 13+) inside Hush Setup.
+2. Enable **Hush keyboard floating pill** under *Settings → Accessibility → Installed apps*. Keep your existing keyboard; the Hush dictation pill floats right above it whenever the keyboard opens.
+3. **Android 13+ sideloading tip**: If Android blocks the Accessibility toggle, open *App Info → ⋮ (top-right) → Allow restricted settings*, then return to Accessibility and enable Hush.
+
+The app downloads the pre-converted **Fluid Speech Pro (Q8_0)** `.gguf` directly from [Hugging Face](https://huggingface.co/Straylight-dev/fluid-speech-pro-gguf), with SHA-256 verification, or lets you import any local `.gguf` voice model.
+
 ---
 
 ## Building from Source
 
-### Prerequisites (All Platforms)
+### Prerequisites
 - [Rust](https://rustup.rs/) (stable toolchain, edition 2024)
-- [Node.js](https://nodejs.org/) 20+ (for the React + Vite frontend)
+- [Node.js](https://nodejs.org/) 20+ (desktop only, for the React + Vite frontend)
 
 ### Windows
 Requires MinGW-w64 UCRT (`gcc`, `g++`, `gendef`, `dlltool`, `windres`) and [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`ISCC.exe`):
@@ -137,6 +150,26 @@ Outputs:
 - `dist/hush-0.1.2-linux-<arch>.tar.gz`
 - `dist/hush_0.1.2_<deb_arch>.deb` (when `dpkg-deb` is available)
 
+### Android (`arm64-v8a`)
+Requires **JDK 21**, **Android SDK (API 35)** with **Build Tools 35.0.0**, **NDK 27+** (CI uses `27.1.12297006`), **CMake/Ninja**, and **Python 3**. Set `ANDROID_HOME` to your SDK directory and `ANDROID_NDK_HOME` to your NDK directory; keep `java`, `cmake`, `ninja`, and Python on `PATH` (`python3` and `curl` for Linux/macOS).
+
+```bash
+rustup target add aarch64-linux-android
+```
+
+Windows:
+```powershell
+.\build-android.ps1
+```
+
+Linux/macOS:
+```bash
+chmod +x build-android.sh android/gradlew
+./build-android.sh
+```
+
+Output: `dist/Hush-<version>-android-arm64.apk`.
+
 ---
 
 ## Data Locations
@@ -146,6 +179,7 @@ Outputs:
 | **Windows** | `%APPDATA%\hush` | `%LOCALAPPDATA%\Hush\logs` |
 | **macOS** | `~/Library/Application Support/hush` | `~/Library/Logs/Hush` |
 | **Linux** | `~/.local/share/hush` | `~/.local/share/hush/logs` |
+| **Android** | App-private storage (`/data/data/com.asterxsk.hush/files`) | Android Logcat (tag: `HushNative`) |
 
 ---
 

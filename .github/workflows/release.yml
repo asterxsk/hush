@@ -137,10 +137,70 @@ jobs:
             dist/hush-*.tar.gz
             dist/hush_*.deb
 
+  build-android:
+    name: Android (arm64-v8a)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK & build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build curl python3
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager --install "ndk;27.1.12297006" "platforms;android-35" "build-tools;35.0.0"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.1.12297006" >> "$GITHUB_ENV"
+
+      - name: Setup Rust (aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Configure optional release signing
+        env:
+          HUSH_KEYSTORE_BASE64: ${{ secrets.HUSH_KEYSTORE_BASE64 }}
+          HUSH_KEYSTORE_PASSWORD: ${{ secrets.HUSH_KEYSTORE_PASSWORD }}
+          HUSH_KEY_ALIAS: ${{ secrets.HUSH_KEY_ALIAS }}
+          HUSH_KEY_PASSWORD: ${{ secrets.HUSH_KEY_PASSWORD }}
+        run: |
+          if [[ -n "$HUSH_KEYSTORE_BASE64" ]]; then
+            keystore_path="$RUNNER_TEMP/hush-release.keystore"
+            umask 077
+            printf '%s' "$HUSH_KEYSTORE_BASE64" | base64 --decode > "$keystore_path"
+            echo "HUSH_KEYSTORE_PATH=$keystore_path" >> "$GITHUB_ENV"
+            for key in HUSH_KEYSTORE_PASSWORD HUSH_KEY_ALIAS HUSH_KEY_PASSWORD; do
+              delimiter="HUSH_$(cat /proc/sys/kernel/random/uuid)"
+              printf '%s<<%s\n%s\n%s\n' "$key" "$delimiter" "${!key}" "$delimiter" >> "$GITHUB_ENV"
+            done
+          fi
+          # Without a release keystore, Gradle uses debug signing for an installable APK.
+
+      - name: Build Android release APK
+        run: chmod +x build-android.sh android/gradlew && ./build-android.sh
+
+      - name: Run Android unit tests
+        working-directory: android
+        run: ./gradlew testDebugUnitTest
+
+      - name: Upload Android artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hush-android-arm64
+          path: dist/Hush-*-android-arm64.apk
+
   publish-release:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-windows, build-macos, build-linux]
+    needs: [build-windows, build-macos, build-linux, build-android]
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
