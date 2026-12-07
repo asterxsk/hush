@@ -100,8 +100,8 @@ On first use, grant Hush:
   ```
 - **Auto-Paste Utility**: Install `xdotool` (X11) or `wtype` / `ydotool` (Wayland) so Hush can inject paste chords automatically (otherwise transcripts are still copied cleanly to your clipboard).
 
-### Android (`arm64-v8a`, Android 8.0+)
-Download `Hush-<version>-android-arm64.apk` from **[GitHub Releases](https://github.com/asterxsk/hush/releases/latest)** and install it.
+### Android (Android 8.0+, 64-bit ARM)
+Download `Hush-<version>-android.apk` from **[GitHub Releases](https://github.com/asterxsk/hush/releases/latest)** and install it.
 
 #### Android Permissions & Floating Pill Setup
 1. Grant **Microphone** (and **Notifications** on Android 13+) inside Hush Setup.
@@ -168,7 +168,7 @@ chmod +x build-android.sh android/gradlew
 ./build-android.sh
 ```
 
-Output: `dist/Hush-<version>-android-arm64.apk`.
+Output: `dist/Hush-<version>-android.apk`.
 
 ---
 

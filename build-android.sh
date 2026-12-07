@@ -205,7 +205,7 @@ if [[ "$NATIVE_ONLY" != "true" || "$ASSEMBLE_RELEASE" == "true" ]]; then
         exit 1
     fi
     mkdir -p "${SCRIPT_DIR}/dist"
-    APK_DST="${SCRIPT_DIR}/dist/Hush-${APP_VERSION}-android-arm64.apk"
+    APK_DST="${SCRIPT_DIR}/dist/Hush-${APP_VERSION}-android.apk"
     cp -f "$APK_SRC" "$APK_DST"
     echo "==> Release APK staged: ${APK_DST}"
 fi

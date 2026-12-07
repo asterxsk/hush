@@ -188,6 +188,31 @@ jobs:
       - name: Build Android release APK
         run: chmod +x build-android.sh android/gradlew && ./build-android.sh
 
+      - name: Verify Android APK signature
+        env:
+          EXPECT_RELEASE_KEY: ${{ secrets.HUSH_KEYSTORE_BASE64 != '' }}
+          EXPECTED_CERT: c3db059adfd523d7b4c6f39180af789c3aeb1ddf60e053cf87e612237f5067f2
+        run: |
+          APK="$(ls dist/Hush-*-android.apk | head -n 1)"
+          test -f "$APK"
+          BUILD_TOOLS="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)"
+          VERIFY="$("$BUILD_TOOLS/apksigner" verify --min-sdk-version 23 -v --print-certs "$APK")"
+          echo "$VERIFY"
+          echo "$VERIFY" | grep -q "Verified using v1 scheme (JAR signing): true" || {
+            echo "::error::APK is missing v1 JAR signature."
+            exit 1
+          }
+          echo "$VERIFY" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true" || {
+            echo "::error::APK is missing v2 APK signature."
+            exit 1
+          }
+          if [[ "$EXPECT_RELEASE_KEY" == "true" ]]; then
+            echo "$VERIFY" | grep -q "SHA-256 digest: $EXPECTED_CERT" || {
+              echo "::error::APK was not signed with the expected Wrong Turn Hush release key."
+              exit 1
+            }
+          fi
+
       - name: Run Android unit tests
         working-directory: android
         run: ./gradlew testDebugUnitTest
@@ -195,8 +220,8 @@ jobs:
       - name: Upload Android artifact
         uses: actions/upload-artifact@v4
         with:
-          name: hush-android-arm64
-          path: dist/Hush-*-android-arm64.apk
+          name: hush-android
+          path: dist/Hush-*-android.apk
 
   publish-release:
     name: Publish GitHub Release

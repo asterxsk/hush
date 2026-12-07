@@ -17,7 +17,11 @@ $names = @(
     'CXXSTDLIB_aarch64_linux_android',
     'TRANSCRIBE_CMAKE_ARGS',
     'CMAKE_GENERATOR',
-    'CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS'
+    'CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS',
+    'HUSH_KEYSTORE_PATH',
+    'HUSH_KEYSTORE_PASSWORD',
+    'HUSH_KEY_ALIAS',
+    'HUSH_KEY_PASSWORD'
 )
 $previous = @{}
 foreach ($name in $names) {
@@ -139,6 +143,17 @@ try {
 
     # 5. Assemble release APK and stage to dist/
     if (-not $NativeOnly -or $AssembleRelease) {
+        if (-not $env:HUSH_KEYSTORE_PATH) {
+            $localKs = 'D:\Apps\Android\hush-release.jks'
+            $localPass = 'D:\Apps\Android\hush-release.pass.txt'
+            if ((Test-Path -LiteralPath $localKs) -and (Test-Path -LiteralPath $localPass)) {
+                $pw = (Get-Content -LiteralPath $localPass -Raw).Trim()
+                $env:HUSH_KEYSTORE_PATH = $localKs
+                $env:HUSH_KEYSTORE_PASSWORD = $pw
+                $env:HUSH_KEY_ALIAS = 'hush'
+                $env:HUSH_KEY_PASSWORD = $pw
+            }
+        }
         Push-Location (Join-Path $PSScriptRoot 'android')
         try {
             & .\gradlew.bat assembleRelease
@@ -154,7 +169,7 @@ try {
             throw 'Release APK output not found after Gradle build.'
         }
         New-Item -ItemType Directory -Force -Path (Join-Path $PSScriptRoot 'dist') | Out-Null
-        $apkDst = Join-Path $PSScriptRoot "dist/Hush-$appVersion-android-arm64.apk"
+        $apkDst = Join-Path $PSScriptRoot "dist/Hush-$appVersion-android.apk"
         Copy-Item -LiteralPath $apkSrc -Destination $apkDst -Force
         Write-Output "Release APK staged: $apkDst"
     }
