@@ -21,8 +21,9 @@ use crate::history::{HistoryEntry, HistoryStore, NewDictation, SAMPLE_RATE_HZ};
 use crate::hotkey::{CaptureTarget, HotkeyEvent, HotkeyManager};
 use crate::models::{
     ComputeDeviceInfo, DiscoveredModel, DownloadProgress, RECOMMENDED_MODEL_BYTES,
-    RECOMMENDED_MODEL_DISPLAY, copy_handy_model, detect_handy_fluid_model,
-    download_recommended_model, list_compute_devices, pick_default_model, scan_models_dir,
+    RECOMMENDED_MODEL_DISPLAY, RECOMMENDED_MODEL_FILENAME, copy_handy_model,
+    detect_handy_fluid_model, download_recommended_model, list_compute_devices, pick_default_model,
+    scan_models_dir,
 };
 use crate::overlay::{OverlayController, OverlayMode};
 use crate::paste::{PasteOutcome, deliver_transcript};
@@ -180,6 +181,7 @@ pub struct Coordinator {
     active_cancel: Option<CancelToken>,
     active_request_id: u64,
     recording_session_id: u64,
+    recording_preload_session: u64,
     recording_started_at: Option<Instant>,
     stopping_tail_pending: bool,
     retranscribing_id: Option<String>,
@@ -298,6 +300,7 @@ impl Coordinator {
             active_cancel: None,
             active_request_id: 0,
             recording_session_id: 0,
+            recording_preload_session: 0,
             recording_started_at: None,
             stopping_tail_pending: false,
             retranscribing_id: None,
@@ -372,11 +375,29 @@ impl Coordinator {
     }
 
     fn selected_model_path(&self) -> Option<PathBuf> {
-        let name = self.settings.selected_model.as_deref()?;
-        self.models
-            .iter()
-            .find(|m| m.filename.eq_ignore_ascii_case(name))
-            .map(|m| m.path.clone())
+        if let Some(name) = self.settings.selected_model.as_deref() {
+            if let Some(found) = self
+                .models
+                .iter()
+                .find(|m| m.filename.eq_ignore_ascii_case(name))
+            {
+                return Some(found.path.clone());
+            }
+            // During startup discovery (before `self.models` is populated), resolve the saved model
+            // directly on disk so pressing the hotkey immediately starts recording + loading.
+            let direct = self.settings.models_dir.join(name);
+            if direct.is_file() {
+                return Some(direct);
+            }
+            return None;
+        }
+        if self.models.is_empty() {
+            let recommended = self.settings.models_dir.join(RECOMMENDED_MODEL_FILENAME);
+            if recommended.is_file() {
+                return Some(recommended);
+            }
+        }
+        None
     }
 
     pub fn poll_background(&mut self) -> bool {
@@ -1261,12 +1282,30 @@ impl Coordinator {
             return;
         };
 
+        // Kick off model loading on the background engine thread BEFORE opening the microphone
+        // stream so audio device setup and model load overlap from the instant the hotkey fires.
+        let prev_model_state = self.model_state.clone();
+        let preload_session = self
+            .engine
+            .start_recording_preload(model_path.clone(), self.settings.compute_device.clone());
+        if self.model_state.status != "ready" {
+            self.model_state.status = "loading".to_string();
+            self.model_state.filename = model_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(String::from)
+                .or_else(|| self.settings.selected_model.clone());
+            self.model_state.error = None;
+        }
+
         self.player.stop();
         if let Err(err) = self.audio.start(
             self.settings.selected_microphone.as_deref(),
             self.settings.selected_channel,
             self.settings.mute_while_recording,
         ) {
+            self.engine.cancel_recording(preload_session);
+            self.model_state = prev_model_state;
             self.notice = Some(NoticeSnapshot {
                 kind: "error".to_string(),
                 message: err,
@@ -1274,13 +1313,8 @@ impl Coordinator {
             return;
         }
 
-        // Pre-warm/load model concurrently while the user speaks.
-        self.engine.send(EngineCmd::EnsureLoadedForRecording {
-            path: model_path,
-            compute_device: self.settings.compute_device.clone(),
-        });
-
         self.recording_session_id = self.recording_session_id.wrapping_add(1);
+        self.recording_preload_session = preload_session;
         self.recording_started_at = Some(Instant::now());
         self.stopping_tail_pending = false;
         self.dictation_stage = DictationStage::Recording;
@@ -1327,13 +1361,15 @@ impl Coordinator {
 
         let duration_ms = ((pcm_16k.len() as u128 * 1000) / SAMPLE_RATE_HZ as u128) as u64;
         if pcm_16k.len() < (SAMPLE_RATE_HZ as usize / 8) {
-            self.engine.send(EngineCmd::RecordingCancelled);
+            self.engine.cancel_recording(self.recording_preload_session);
+            self.recording_preload_session = 0;
             self.dictation_stage = DictationStage::Idle;
             self.hotkey.set_cancel_armed(false);
             self.sync_overlay();
             self.sync_tray();
             return;
         }
+        self.recording_preload_session = 0;
 
         self.active_request_id = self.active_request_id.wrapping_add(1);
         let cancel = CancelToken::new();
@@ -1403,7 +1439,8 @@ impl Coordinator {
         self.retranscribing_id = None;
         if self.dictation_stage == DictationStage::Recording {
             self.audio.abort(self.settings.always_on_microphone);
-            self.engine.send(EngineCmd::RecordingCancelled);
+            self.engine.cancel_recording(self.recording_preload_session);
+            self.recording_preload_session = 0;
         }
         if let Some(cancel) = self.active_cancel.take() {
             cancel.cancel();

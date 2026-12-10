@@ -105,7 +105,7 @@ jobs:
         shell: pwsh
         run: |
           $toml = Get-Content Cargo.toml -Raw
-          $ver = if ($toml -match '(?m)^version\s*=\s*"([^"]+)"') { $Matches[1] } else { '0.1.9' }
+          $ver = if ($toml -match '(?m)^version\s*=\s*"([^"]+)"') { $Matches[1] } else { '0.2.0' }
           Compress-Archive -Path dist\Hush-Portable\* -DestinationPath "dist\Hush-Portable-$ver-windows-x86_64.zip" -Force
 
       - name: Upload Windows artifacts

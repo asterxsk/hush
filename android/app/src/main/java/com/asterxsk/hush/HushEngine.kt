@@ -166,6 +166,7 @@ object HushEngineController {
     val models = MutableStateFlow<List<File>>(emptyList())
     val recorder = HushAudioRecorder()
     private var unloadJob: Job? = null
+    private var preloadJob: Job? = null
     private var busyJob: Job? = null
     private var errorResetJob: Job? = null
     @Volatile private var loadedPath = ""
@@ -327,12 +328,24 @@ object HushEngineController {
             fail(IllegalStateException("Allow microphone access in Hush first"))
             return
         }
-        if (!HushNative.isLoaded || selectedModel() == null) {
+        val model = selectedModel()
+        if (!HushNative.isLoaded || model == null) {
             state.value = EngineState("No Model", "Download or import a voice model in Hush")
             return
         }
         unloadJob?.cancel()
         errorResetJob?.cancel()
+        // Preload the voice model concurrently while the user speaks so transcription starts
+        // immediately when recording stops.
+        if (loadedPath != model.path && preloadJob?.isActive != true) {
+            val targetPath = model.path
+            preloadJob = scope.launch(Dispatchers.IO) {
+                runCatching {
+                    parse(HushNative.loadModel(targetPath, "cpu"))
+                    loadedPath = targetPath
+                }
+            }
+        }
         runCatching {
             runCatching { HushRecordingService.start(context, true) }
             recorder.start(context)
@@ -340,6 +353,7 @@ object HushEngineController {
             state.value = EngineState("Recording")
         }.onFailure {
             HushRecordingService.stop(context)
+            scheduleUnload()
             fail(it)
         }
     }
@@ -401,6 +415,11 @@ object HushEngineController {
         busyJob = scope.launch(Dispatchers.IO) {
             try {
                 require(pcm.isNotEmpty()) { "No audio captured" }
+                val activePreload = preloadJob
+                if (activePreload?.isActive == true) {
+                    state.value = EngineState("Loading")
+                    activePreload.join()
+                }
                 if (loadedPath != model.path) {
                     state.value = EngineState("Loading")
                     parse(HushNative.loadModel(model.path, "cpu"))
@@ -462,6 +481,8 @@ object HushEngineController {
         if (minutes < 0) return
         unloadJob = scope.launch(Dispatchers.IO) {
             if (minutes > 0) delay(minutes * 60_000L)
+            preloadJob?.join()
+            if (state.value.stage in listOf("Recording", "Loading", "Transcribing")) return@launch
             if (HushNative.isLoaded && loadedPath.isNotBlank()) {
                 HushNative.unloadModel()
                 loadedPath = ""

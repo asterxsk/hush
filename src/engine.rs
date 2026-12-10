@@ -1,4 +1,6 @@
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -46,10 +48,13 @@ pub enum EngineCmd {
         compute_device: String,
     },
     EnsureLoadedForRecording {
+        session_id: u64,
         path: PathBuf,
         compute_device: String,
     },
-    RecordingCancelled,
+    RecordingCancelled {
+        session_id: u64,
+    },
     UnloadModel,
     UpdateUnloadTimeout(ModelUnloadTimeout),
     Transcribe {
@@ -95,6 +100,8 @@ pub enum EngineEvent {
 
 pub struct EngineHandle {
     tx: Sender<EngineCmd>,
+    latest_recording_session: Arc<AtomicU64>,
+    cancelled_recording_session: Arc<AtomicU64>,
     pub has_silero_vad: bool,
 }
 
@@ -106,6 +113,10 @@ impl EngineHandle {
         wake: impl Fn() + Send + 'static,
     ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCmd>();
+        let latest_recording_session = Arc::new(AtomicU64::new(0));
+        let cancelled_recording_session = Arc::new(AtomicU64::new(0));
+        let worker_latest = Arc::clone(&latest_recording_session);
+        let worker_cancelled = Arc::clone(&cancelled_recording_session);
         let has_silero_vad = vad_model_path.as_ref().is_some_and(|p| p.is_file());
 
         thread::Builder::new()
@@ -149,7 +160,15 @@ impl EngineHandle {
                                 wake();
                             }
                         }
-                        Ok(EngineCmd::RecordingCancelled) => {
+                        Ok(EngineCmd::RecordingCancelled { session_id }) => {
+                            // If a newer recording already started, keep the model hot for it
+                            // instead of unloading and forcing a second full model load.
+                            if !should_process_recording_cancel(
+                                session_id,
+                                worker_latest.load(Ordering::SeqCst),
+                            ) {
+                                continue;
+                            }
                             recording_active = false;
                             if unload_timeout == ModelUnloadTimeout::Immediately
                                 && loaded_asr.take().is_some()
@@ -206,9 +225,17 @@ impl EngineHandle {
                             wake();
                         }
                         Ok(EngineCmd::EnsureLoadedForRecording {
+                            session_id,
                             path,
                             compute_device,
                         }) => {
+                            // Skip loading if this recording was already cancelled or superseded
+                            // before the worker picked it up.
+                            let latest = worker_latest.load(Ordering::SeqCst);
+                            let cancelled = worker_cancelled.load(Ordering::SeqCst);
+                            if should_skip_preload(session_id, latest, cancelled) {
+                                continue;
+                            }
                             recording_active = true;
                             let already = loaded_asr
                                 .as_ref()
@@ -395,12 +422,33 @@ impl EngineHandle {
 
         Self {
             tx: cmd_tx,
+            latest_recording_session,
+            cancelled_recording_session,
             has_silero_vad,
         }
     }
 
     pub fn send(&self, cmd: EngineCmd) {
         let _ = self.tx.send(cmd);
+    }
+
+    pub fn start_recording_preload(&self, path: PathBuf, compute_device: String) -> u64 {
+        let session_id = self.latest_recording_session.fetch_add(1, Ordering::SeqCst) + 1;
+        self.send(EngineCmd::EnsureLoadedForRecording {
+            session_id,
+            path,
+            compute_device,
+        });
+        session_id
+    }
+
+    pub fn cancel_recording(&self, session_id: u64) {
+        if session_id == 0 {
+            return;
+        }
+        self.cancelled_recording_session
+            .store(session_id, Ordering::SeqCst);
+        self.send(EngineCmd::RecordingCancelled { session_id });
     }
 }
 
@@ -641,4 +689,31 @@ fn split_long_audio(pcm: &[f32], max_ms: u64, target_ms: u64) -> Vec<(usize, usi
         cursor = best_f.max(cursor + 1);
     }
     chunks
+}
+
+fn should_skip_preload(session_id: u64, latest_session: u64, cancelled_session: u64) -> bool {
+    session_id < latest_session || cancelled_session == session_id
+}
+
+fn should_process_recording_cancel(session_id: u64, latest_session: u64) -> bool {
+    session_id == latest_session
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preload_skips_when_superseded_or_already_cancelled() {
+        assert!(!should_skip_preload(2, 2, 0));
+        assert!(!should_skip_preload(2, 2, 1));
+        assert!(should_skip_preload(1, 2, 0));
+        assert!(should_skip_preload(2, 2, 2));
+    }
+
+    #[test]
+    fn stale_cancel_does_not_unload_newer_recording() {
+        assert!(should_process_recording_cancel(2, 2));
+        assert!(!should_process_recording_cancel(1, 2));
+    }
 }

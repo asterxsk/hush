@@ -368,10 +368,12 @@ impl AudioCapture {
             self.stream = Some(active);
         }
 
+        // Arm capture before muting system output so slow OS mute calls (osascript / wpctl / COM)
+        // never drop the first syllables after pressing the hotkey.
+        self.shared.recording.store(true, Ordering::SeqCst);
         if mute_system {
             self.mute_guard = Some(SystemMuteGuard::engage());
         }
-        self.shared.recording.store(true, Ordering::SeqCst);
         Ok(())
     }
 

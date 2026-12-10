@@ -73,12 +73,12 @@ Typical reference estimates for transcribing a **10-second dictation clip** with
 Download the latest release for your platform from **[GitHub Releases](https://github.com/asterxsk/hush/releases/latest)**:
 
 ### Windows (`x86_64`)
-- **Installer (Recommended)**: Run `Hush-Setup-0.1.9.exe` (Inno Setup 6 per-user wizard — no admin rights required).
-- **Portable**: Extract `Hush-Portable-0.1.9-windows-x86_64.zip` and run `hush.exe`.
+- **Installer (Recommended)**: Run `Hush-Setup-0.2.0.exe` (Inno Setup 6 per-user wizard — no admin rights required).
+- **Portable**: Extract `Hush-Portable-0.2.0-windows-x86_64.zip` and run `hush.exe`.
 
 ### macOS (`arm64` Apple Silicon & `x86_64` Intel)
-- **Guided Installer (Recommended)**: Open `Hush-Installer-0.1.9-macos-arm64.pkg` (or `x86_64.pkg`) — native Apple Installer wizard (`pkgbuild` + `productbuild`) that closes any running instance, installs `Hush.app` to `/Applications`, and launches first-run setup.
-- **Disk Image**: Open `Hush-0.1.9-macos-arm64.dmg` (or `x86_64.dmg`) and drag **Hush** into **Applications**.
+- **Guided Installer (Recommended)**: Open `Hush-Installer-0.2.0-macos-arm64.pkg` (or `x86_64.pkg`) — native Apple Installer wizard (`pkgbuild` + `productbuild`) that closes any running instance, installs `Hush.app` to `/Applications`, and launches first-run setup.
+- **Disk Image**: Open `Hush-0.2.0-macos-arm64.dmg` (or `x86_64.dmg`) and drag **Hush** into **Applications**.
 - **Uninstall**: Drag `Hush.app` to the Trash, or run `/Applications/Hush.app/Contents/Resources/uninstall.sh` to also clean up Login Items and optionally remove models/settings.
 
 #### macOS Permissions
@@ -90,12 +90,12 @@ On first use, grant Hush:
 ### Linux (`x86_64` / `aarch64`)
 - **Debian / Ubuntu**:
   ```bash
-  sudo apt install ./hush_0.1.9_amd64.deb
+  sudo apt install ./hush_0.2.0_amd64.deb
   ```
 - **Portable Tarball**:
   ```bash
-  tar -xzf hush-0.1.9-linux-x86_64.tar.gz
-  cd hush-0.1.9-linux-x86_64
+  tar -xzf hush-0.2.0-linux-x86_64.tar.gz
+  cd hush-0.2.0-linux-x86_64
   ./install.sh
   ```
 - **Auto-Paste Utility**: Install `xdotool` (X11) or `wtype` / `ydotool` (Wayland) so Hush can inject paste chords automatically (otherwise transcripts are still copied cleanly to your clipboard).
@@ -125,7 +125,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
 Outputs:
 - `dist\Hush-Portable\hush.exe`
-- `dist\Hush-Setup-0.1.9.exe`
+- `dist\Hush-Setup-0.2.0.exe`
 
 ### macOS
 Requires Xcode Command Line Tools (`clang`, `pkgbuild`, `productbuild`, `sips`, `iconutil`), `cmake`, and optionally `create-dmg` (`brew install cmake create-dmg`):
@@ -136,8 +136,8 @@ Requires Xcode Command Line Tools (`clang`, `pkgbuild`, `productbuild`, `sips`, 
 ```
 Outputs:
 - `dist/Hush.app`
-- `dist/Hush-Installer-0.1.9-macos-<arch>.pkg`
-- `dist/Hush-0.1.9-macos-<arch>.dmg`
+- `dist/Hush-Installer-0.2.0-macos-<arch>.pkg`
+- `dist/Hush-0.2.0-macos-<arch>.dmg`
 
 ### Linux
 Install system development libraries (Ubuntu/Debian):
@@ -147,8 +147,8 @@ sudo apt-get install -y build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.
 ./build-linux.sh
 ```
 Outputs:
-- `dist/hush-0.1.9-linux-<arch>.tar.gz`
-- `dist/hush_0.1.9_<deb_arch>.deb` (when `dpkg-deb` is available)
+- `dist/hush-0.2.0-linux-<arch>.tar.gz`
+- `dist/hush_0.2.0_<deb_arch>.deb` (when `dpkg-deb` is available)
 
 ### Android (`arm64-v8a`)
 Requires **JDK 21**, **Android SDK (API 35)** with **Build Tools 35.0.0**, **NDK 27+** (CI uses `27.1.12297006`), **CMake/Ninja**, and **Python 3**. Set `ANDROID_HOME` to your SDK directory and `ANDROID_NDK_HOME` to your NDK directory; keep `java`, `cmake`, `ninja`, and Python on `PATH` (`python3` and `curl` for Linux/macOS).
