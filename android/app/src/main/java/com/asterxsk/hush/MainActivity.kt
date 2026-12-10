@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.*
 import androidx.activity.result.contract.ActivityResultContracts
@@ -41,6 +42,16 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent { HushApp() }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (!HushAccessibilityService.enabled.value &&
+            SensitiveAppWatchService.pausedForApp.value != null &&
+            AccessibilityAutoToggle.hasWriteSecureSettings(this)
+        ) {
+            AccessibilityAutoToggle.enableService(this, forceToggleIfStale = true)
+        }
     }
 }
 
@@ -79,8 +90,13 @@ private val LocalBorder = staticCompositionLocalOf { Color(0xFF262629) }
 private val LocalMuted = staticCompositionLocalOf { Color(0xFF8A8A93) }
 
 private fun openAccessibilitySettings(context: Context) {
+    if (AccessibilityAutoToggle.hasWriteSecureSettings(context) &&
+        AccessibilityAutoToggle.enableService(context, forceToggleIfStale = true)
+    ) {
+        return
+    }
     HushAccessibilityService.requestReturnToApp(context)
-    context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+    context.startActivity(AccessibilityAutoToggle.accessibilitySettingsIntent(context))
 }
 
 @Composable
@@ -272,7 +288,7 @@ fun HushApp() {
                             0 -> Page {
                                 Heading("General", "Local dictation, exactly how you like it.")
                                 ModelSection { import.launch(arrayOf("*/*")) }
-                                PillStatus()
+                                PillStatus(onOpenAutoPauseSetup = { tab = 2 })
                                 Section("Dictation") {
                                     Choice("Activation Mode", "activation", listOf("Auto (Tap / Hold)", "Toggle", "Push to Talk"), "Auto (Tap / Hold)")
                                     LanguageChoice()
@@ -854,18 +870,49 @@ private fun Sandbox() {
 }
 
 @Composable
-private fun PillStatus() {
+private fun PillStatus(onOpenAutoPauseSetup: () -> Unit) {
     val enabled by HushAccessibilityService.enabled.collectAsState()
+    val pausedApp by SensitiveAppWatchService.pausedForApp.collectAsState()
     val context = LocalContext.current
+    var refresh by remember { mutableIntStateOf(0) }
+    val lifecycle = LocalLifecycleOwner.current
+    DisposableEffect(lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) refresh++
+        }
+        lifecycle.lifecycle.addObserver(observer)
+        onDispose { lifecycle.lifecycle.removeObserver(observer) }
+    }
+    val autoPauseOn = prefs.bool(HushAccessibilityService.PREF_AUTO_PAUSE, true)
+    val fullAutoReady = remember(refresh) { AccessibilityAutoToggle.isFullAutoReady(context) }
+
     Section("Keyboard Floating Button") {
         SettingRow(
-            if (enabled) "Floating button enabled" else "Enable your floating button",
-            "Keep your keyboard. Add your voice.",
+            when {
+                enabled -> "Floating button enabled"
+                pausedApp != null -> "Paused for $pausedApp"
+                else -> "Enable your floating button"
+            },
+            if (!enabled && pausedApp != null) {
+                "Auto-paused while a banking or UPI app was open"
+            } else {
+                "Keep your keyboard. Add your voice."
+            },
         ) {
             if (enabled) {
                 Badge("Enabled")
             } else {
-                TextButton(onClick = { openAccessibilitySettings(context) }) { Text("Enable") }
+                TextButton(onClick = { openAccessibilitySettings(context) }) {
+                    Text(if (pausedApp != null) "Resume" else "Enable")
+                }
+            }
+        }
+        if (autoPauseOn && !fullAutoReady) {
+            SettingRow(
+                "Banking & UPI Auto-Resume",
+                "Set up one-time permission so Hush turns back on automatically after payments",
+            ) {
+                TextButton(onClick = onOpenAutoPauseSetup) { Text("Setup") }
             }
         }
     }
@@ -913,10 +960,10 @@ private fun PermissionsSection() {
             }
         }
         Toggle(
-            "Turn Off in Banking & UPI Apps",
+            "Auto-Pause in Banking & UPI Apps",
             HushAccessibilityService.PREF_AUTO_PAUSE,
             true,
-            "Banking and UPI apps block payments while accessibility is on, so Hush turns itself off when one opens. Turn it back on from the notification.",
+            "Turns Hush off when banking or UPI apps open and back on when you leave (configure Auto-Resume in Advanced).",
         )
         var tip by remember { mutableStateOf(false) }
         TextButton(onClick = { tip = !tip }) {
@@ -991,6 +1038,7 @@ private fun AdvancedPage() {
                 ) { Text("Reset") }
             }
         }
+        BankingAutoPauseSection()
         Section("Text Insertion") {
             Choice("Insertion Mode", "insertion", listOf("Smart Insert", "Paste Only", "Clipboard Only"), "Smart Insert")
             Toggle("Append Trailing Space", "trailing_space", true)
@@ -1053,6 +1101,168 @@ private fun AdvancedPage() {
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun BankingAutoPauseSection() {
+    val context = LocalContext.current
+    var refresh by remember { mutableIntStateOf(0) }
+    val lifecycle = LocalLifecycleOwner.current
+    DisposableEffect(lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) refresh++
+        }
+        lifecycle.lifecycle.addObserver(observer)
+        onDispose { lifecycle.lifecycle.removeObserver(observer) }
+    }
+    val hasUsage = remember(refresh) { AccessibilityAutoToggle.hasUsageAccess(context) }
+    val hasSecure = remember(refresh) { AccessibilityAutoToggle.hasWriteSecureSettings(context) }
+    val fullAuto = hasUsage && hasSecure
+    val autoPauseOn = prefs.bool(HushAccessibilityService.PREF_AUTO_PAUSE, true)
+    var showAdbGuide by rememberSaveable { mutableStateOf(!hasSecure) }
+    var showCustomApps by rememberSaveable { mutableStateOf(false) }
+
+    Section("Banking & UPI Auto-Pause") {
+        Toggle(
+            "Auto-Pause in Banking & UPI Apps",
+            HushAccessibilityService.PREF_AUTO_PAUSE,
+            true,
+            when {
+                fullAuto -> "Turns Hush off when banking, UPI, or security apps open, and automatically turns it right back on when you leave."
+                hasUsage -> "Turns Hush off when a banking or UPI app opens and prompts you once you leave. Grant Auto-Resume below for hands-free resume."
+                else -> "Turns Hush off when a banking or UPI app opens. Complete the one-time setup below so Hush detects app exit and turns itself back on."
+            },
+        )
+        if (autoPauseOn) {
+            SettingRow("Resume Mode", if (fullAuto) "Turns off on open, back on automatically when closed" else "Needs permissions below for automatic resume") {
+                Badge(if (fullAuto) "Full Auto" else "Manual")
+            }
+            SettingRow("Usage Access", "Detects when a banking or UPI app closes") {
+                if (hasUsage) {
+                    Badge("Allowed")
+                } else {
+                    TextButton(onClick = { context.startActivity(AccessibilityAutoToggle.usageAccessSettingsIntent(context)) }) {
+                        Text("Allow")
+                    }
+                }
+            }
+            SettingRow("Auto-Resume Permission", "Allows Hush to re-enable Accessibility automatically") {
+                if (hasSecure) {
+                    Badge("Ready")
+                } else {
+                    TextButton(onClick = { showAdbGuide = !showAdbGuide }) {
+                        Text(if (showAdbGuide) "Hide" else "Setup")
+                    }
+                }
+            }
+            AnimatedVisibility(visible = !hasSecure && showAdbGuide) {
+                Column(
+                    Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        "Android requires a one-time ADB grant so an app can turn its own Accessibility service back on. It survives reboots and updates — turn USB Debugging & Developer Options right back off afterward (banking apps often check for Developer Options).",
+                        fontSize = 11.sp,
+                        color = LocalMuted.current,
+                        lineHeight = 17.sp,
+                    )
+                    Box(
+                        Modifier.fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(MaterialTheme.colorScheme.background)
+                            .border(1.dp, LocalBorder.current, RoundedCornerShape(8.dp))
+                            .padding(10.dp),
+                    ) {
+                        Text(
+                            AccessibilityAutoToggle.ADB_SETUP_COMMAND,
+                            style = mono.copy(fontSize = 10.sp, lineHeight = 15.sp),
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(
+                            onClick = {
+                                copyText(context, AccessibilityAutoToggle.ADB_SETUP_COMMAND)
+                                Toast.makeText(context, "ADB command copied", Toast.LENGTH_SHORT).show()
+                            },
+                        ) { Text("Copy Command") }
+                        TextButton(
+                            onClick = {
+                                refresh++
+                                val ready = AccessibilityAutoToggle.isFullAutoReady(context)
+                                Toast.makeText(
+                                    context,
+                                    if (ready) "Auto-Resume is ready!" else "Permission not granted yet",
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            },
+                        ) { Text("Check Status") }
+                    }
+                }
+            }
+            SettingRow(
+                "Protected App List",
+                "Covers super.money, PhonePe, Paytm, GPay, BHIM, major banks & authenticators",
+            ) {
+                TextButton(onClick = { showCustomApps = !showCustomApps }) {
+                    Text(if (showCustomApps) "Hide" else "Customize")
+                }
+            }
+            AnimatedVisibility(visible = showCustomApps) {
+                Column {
+                    PackageChipEditor(
+                        title = "Extra protected packages",
+                        placeholder = "e.g. com.mybank.mobile",
+                        prefKey = SensitiveApps.PREF_EXTRA_PACKAGES,
+                    )
+                    PackageChipEditor(
+                        title = "Excluded packages (stay active)",
+                        placeholder = "e.g. com.google.android.apps.nbu.paisa.user",
+                        prefKey = SensitiveApps.PREF_EXCLUDED_PACKAGES,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PackageChipEditor(title: String, placeholder: String, prefKey: String) {
+    var pkg by remember { mutableStateOf("") }
+    val items = prefs.string(prefKey).split(',').map { it.trim() }.filter { it.isNotBlank() }
+    Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(title, fontSize = 12.sp, color = LocalMuted.current)
+        if (items.isNotEmpty()) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                items.forEach { item ->
+                    InputChip(
+                        selected = false,
+                        onClick = { prefs.set(prefKey, items.filter { it != item }.joinToString(",")) },
+                        label = { Text(item, style = mono.copy(fontSize = 10.sp)) },
+                        trailingIcon = { Icon(Icons.Outlined.Close, "Remove $item", Modifier.size(12.dp)) },
+                    )
+                }
+            }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                pkg,
+                { pkg = it },
+                Modifier.weight(1f),
+                placeholder = { Text(placeholder, fontSize = 11.sp) },
+                singleLine = true,
+            )
+            TextButton(
+                onClick = {
+                    val value = pkg.trim().replace(",", "")
+                    if (value.isNotEmpty() && items.none { it.equals(value, true) }) {
+                        prefs.set(prefKey, (items + value).joinToString(","))
+                    }
+                    pkg = ""
+                },
+            ) { Text("Add") }
         }
     }
 }

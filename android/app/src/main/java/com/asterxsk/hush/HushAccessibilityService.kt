@@ -4,15 +4,10 @@ import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.accessibilityservice.AccessibilityService
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.PendingIntent
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.provider.Settings
 import android.graphics.*
+import java.lang.ref.WeakReference
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -57,11 +52,15 @@ class HushAccessibilityService : AccessibilityService() {
     private var params = WindowManager.LayoutParams()
     private var pendingClipboardClear: Runnable? = null
     private var pausing = false
+    private var connectedAtElapsedMs = 0L
 
     override fun onServiceConnected() {
+        activeInstance = WeakReference(this)
         enabled.value = true
         pausing = false
-        runCatching { getSystemService(NotificationManager::class.java).cancel(PAUSE_NOTIFICATION_ID) }
+        connectedAtElapsedMs = SystemClock.elapsedRealtime()
+        SensitiveAppWatchService.stop(this)
+        HushTileService.requestListeningState(this)
         wm = getSystemService(WindowManager::class.java)
         HushEngineController.onTranscript = { insert(it) }
         circleSize = dp(52)
@@ -126,62 +125,35 @@ class HushAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Banking and UPI apps (super.money, many bank apps) block payments while any third-party
-     * accessibility service is on. When one of them comes to the front, Hush turns its own
-     * accessibility service off with [disableSelf] and posts a notification to turn it back on.
+     * Banking, UPI, and high-security apps (such as super.money) block payments while any
+     * third-party accessibility service is on. When one of them comes to the front:
+     * 1. Launch [SensitiveAppWatchService] FIRST while this service is still system-bound so
+     *    Android 14/15 permits starting the temporary foreground watcher.
+     * 2. Immediately call [disableSelf] so the banking app sees no active accessibility service.
+     * 3. Once the user leaves the banking app, [SensitiveAppWatchService] automatically turns Hush
+     *    right back on via [AccessibilityAutoToggle].
      */
     private fun maybePauseForSensitiveApp(event: AccessibilityEvent, root: AccessibilityNodeInfo?): Boolean {
         if (!settings.bool(PREF_AUTO_PAUSE, true)) return false
         val foreground = when (event.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> event.packageName
-            AccessibilityEvent.TYPE_WINDOWS_CHANGED -> root?.packageName
+            AccessibilityEvent.TYPE_WINDOWS_CHANGED -> {
+                // Ignore stale transition window events during the first 400 ms after reconnecting.
+                if (SystemClock.elapsedRealtime() - connectedAtElapsedMs < RECONNECT_GRACE_MS) return false
+                root?.packageName
+            }
             else -> null
         } ?: return false
-        if (!SensitiveApps.isSensitive(foreground, packageName)) return false
+        val extras = SensitiveApps.parsePackageList(settings.string(SensitiveApps.PREF_EXTRA_PACKAGES))
+        val excluded = SensitiveApps.parsePackageList(settings.string(SensitiveApps.PREF_EXCLUDED_PACKAGES))
+        if (!SensitiveApps.isSensitive(foreground, packageName, extras, excluded)) return false
+
         pausing = true
         val pkg = foreground.toString()
         if (HushEngineController.state.value.stage in ACTIVE_STAGES) HushEngineController.cancel()
-        val label = appLabel(pkg) ?: "a banking or payment app"
-        notifyPaused(label)
-        Toast.makeText(this, "Hush turned off for $label", Toast.LENGTH_SHORT).show()
+        SensitiveAppWatchService.start(this, pkg)
         disableSelf()
         return true
-    }
-
-    private fun appLabel(pkg: String): String? = runCatching {
-        packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
-    }.getOrNull()?.takeIf { it.isNotBlank() }
-
-    private fun notifyPaused(label: String) {
-        runCatching {
-            val nm = getSystemService(NotificationManager::class.java)
-            nm.createNotificationChannel(
-                NotificationChannel(PAUSE_CHANNEL_ID, "Paused for banking apps", NotificationManager.IMPORTANCE_DEFAULT).apply {
-                    description = "Shown when Hush turns itself off for a banking or UPI app"
-                    setSound(null, null)
-                },
-            )
-            val open = PendingIntent.getActivity(
-                this,
-                0,
-                reenableIntent(this),
-                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-            )
-            val notification = Notification.Builder(this, PAUSE_CHANNEL_ID)
-                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-                .setContentTitle("Hush turned off for $label")
-                .setContentText("Tap to turn Hush back on when you're done")
-                .setStyle(
-                    Notification.BigTextStyle().bigText(
-                        "Banking and UPI apps block payments while accessibility services are on, so Hush turned " +
-                            "itself off. Tap here to turn it back on when you're done.",
-                    ),
-                )
-                .setContentIntent(open)
-                .setAutoCancel(true)
-                .build()
-            nm.notify(PAUSE_NOTIFICATION_ID, notification)
-        }
     }
 
     private fun dp(n: Int) = (n * resources.displayMetrics.density).roundToInt()
@@ -427,7 +399,9 @@ class HushAccessibilityService : AccessibilityService() {
             it.run()
         }
         pendingClipboardClear = null
+        if (activeInstance?.get() === this) activeInstance = null
         enabled.value = false
+        HushTileService.requestListeningState(this)
         HushEngineController.onTranscript = null
         pill?.cancelAnimations()
         if (attached) runCatching { wm.removeView(pill) }
@@ -441,26 +415,20 @@ class HushAccessibilityService : AccessibilityService() {
 
     companion object {
         val enabled = MutableStateFlow(false)
+        @Volatile private var activeInstance: WeakReference<HushAccessibilityService>? = null
         private val ACTIVE_STAGES = setOf("Recording", "Loading", "Transcribing", "Cancelling")
         private const val PREF_RETURN_TO_APP_AT = "accessibility_return_requested_at"
         private const val RETURN_TO_APP_WINDOW_MS = 5 * 60 * 1000L
         private const val CLIPBOARD_CLEAR_DELAY_MS = 20_000L
+        private const val RECONNECT_GRACE_MS = 400L
         const val PREF_AUTO_PAUSE = "auto_pause_sensitive"
-        private const val PAUSE_CHANNEL_ID = "hush_paused"
-        private const val PAUSE_NOTIFICATION_ID = 4201
 
-        /** Opens Hush's own accessibility page when Android allows it, else the accessibility list. */
-        fun reenableIntent(context: Context): Intent {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val details = Intent("android.settings.ACCESSIBILITY_DETAILS_SETTINGS")
-                    .putExtra(
-                        Intent.EXTRA_COMPONENT_NAME,
-                        ComponentName(context, HushAccessibilityService::class.java).flattenToString(),
-                    )
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                if (details.resolveActivity(context.packageManager) != null) return details
-            }
-            return Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        fun disableIfRunning(): Boolean {
+            val service = activeInstance?.get() ?: return false
+            return runCatching {
+                service.disableSelf()
+                true
+            }.getOrDefault(false)
         }
 
         fun requestReturnToApp(context: Context) {
