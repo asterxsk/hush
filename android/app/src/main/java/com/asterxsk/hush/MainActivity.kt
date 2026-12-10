@@ -912,6 +912,12 @@ private fun PermissionsSection() {
                 TextButton(onClick = { openAccessibilitySettings(context) }) { Text("Enable") }
             }
         }
+        Toggle(
+            "Turn Off in Banking & UPI Apps",
+            HushAccessibilityService.PREF_AUTO_PAUSE,
+            true,
+            "Banking and UPI apps block payments while accessibility is on, so Hush turns itself off when one opens. Turn it back on from the notification.",
+        )
         var tip by remember { mutableStateOf(false) }
         TextButton(onClick = { tip = !tip }) {
             Text(if (tip) "Hide sideloading tip" else "Android 13+ sideloading tip", fontSize = 12.sp)
@@ -988,7 +994,7 @@ private fun AdvancedPage() {
         Section("Text Insertion") {
             Choice("Insertion Mode", "insertion", listOf("Smart Insert", "Paste Only", "Clipboard Only"), "Smart Insert")
             Toggle("Append Trailing Space", "trailing_space", true)
-            Toggle("Restore Clipboard", "restore_clipboard", true, "After successful paste, restore your previous clipboard")
+            Toggle("Clear Clipboard After Paste", "restore_clipboard", true, "After a successful paste, remove the dictation from your clipboard after 20 seconds")
         }
         Section("Model Lifecycle") {
             var open by remember { mutableStateOf(false) }

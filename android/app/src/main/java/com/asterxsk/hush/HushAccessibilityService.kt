@@ -4,8 +4,14 @@ import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.accessibilityservice.AccessibilityService
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.provider.Settings
 import android.graphics.*
 import android.os.Build
 import android.os.Bundle
@@ -49,9 +55,13 @@ class HushAccessibilityService : AccessibilityService() {
     private val settings get() = HushEngineController.settings
     private val handler = Handler(Looper.getMainLooper())
     private var params = WindowManager.LayoutParams()
+    private var pendingClipboardClear: Runnable? = null
+    private var pausing = false
 
     override fun onServiceConnected() {
         enabled.value = true
+        pausing = false
+        runCatching { getSystemService(NotificationManager::class.java).cancel(PAUSE_NOTIFICATION_ID) }
         wm = getSystemService(WindowManager::class.java)
         HushEngineController.onTranscript = { insert(it) }
         circleSize = dp(52)
@@ -99,8 +109,11 @@ class HushAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (pausing) return
         if (event?.packageName == packageName && event.className == DictationCircle::class.java.name) return
-        val node = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        val root = rootInActiveWindow
+        if (event != null && maybePauseForSensitiveApp(event, root)) return
+        val node = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
         if (node?.isEditable == true) {
             focused?.recycle()
             focused = AccessibilityNodeInfo.obtain(node)
@@ -110,6 +123,65 @@ class HushAccessibilityService : AccessibilityService() {
             .firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
             ?.let { Rect().apply { it.getBoundsInScreen(this) }.top }
         update()
+    }
+
+    /**
+     * Banking and UPI apps (super.money, many bank apps) block payments while any third-party
+     * accessibility service is on. When one of them comes to the front, Hush turns its own
+     * accessibility service off with [disableSelf] and posts a notification to turn it back on.
+     */
+    private fun maybePauseForSensitiveApp(event: AccessibilityEvent, root: AccessibilityNodeInfo?): Boolean {
+        if (!settings.bool(PREF_AUTO_PAUSE, true)) return false
+        val foreground = when (event.eventType) {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> event.packageName
+            AccessibilityEvent.TYPE_WINDOWS_CHANGED -> root?.packageName
+            else -> null
+        } ?: return false
+        if (!SensitiveApps.isSensitive(foreground, packageName)) return false
+        pausing = true
+        val pkg = foreground.toString()
+        if (HushEngineController.state.value.stage in ACTIVE_STAGES) HushEngineController.cancel()
+        val label = appLabel(pkg) ?: "a banking or payment app"
+        notifyPaused(label)
+        Toast.makeText(this, "Hush turned off for $label", Toast.LENGTH_SHORT).show()
+        disableSelf()
+        return true
+    }
+
+    private fun appLabel(pkg: String): String? = runCatching {
+        packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
+    }.getOrNull()?.takeIf { it.isNotBlank() }
+
+    private fun notifyPaused(label: String) {
+        runCatching {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.createNotificationChannel(
+                NotificationChannel(PAUSE_CHANNEL_ID, "Paused for banking apps", NotificationManager.IMPORTANCE_DEFAULT).apply {
+                    description = "Shown when Hush turns itself off for a banking or UPI app"
+                    setSound(null, null)
+                },
+            )
+            val open = PendingIntent.getActivity(
+                this,
+                0,
+                reenableIntent(this),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            val notification = Notification.Builder(this, PAUSE_CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                .setContentTitle("Hush turned off for $label")
+                .setContentText("Tap to turn Hush back on when you're done")
+                .setStyle(
+                    Notification.BigTextStyle().bigText(
+                        "Banking and UPI apps block payments while accessibility services are on, so Hush turned " +
+                            "itself off. Tap here to turn it back on when you're done.",
+                    ),
+                )
+                .setContentIntent(open)
+                .setAutoCancel(true)
+                .build()
+            nm.notify(PAUSE_NOTIFICATION_ID, notification)
+        }
     }
 
     private fun dp(n: Int) = (n * resources.displayMetrics.density).roundToInt()
@@ -210,6 +282,8 @@ class HushAccessibilityService : AccessibilityService() {
         try {
             val mode = settings.string("insertion", "Smart Insert")
             if (mode == "Clipboard Only" || node == null) {
+                // The user will paste this one by hand, so don't let an earlier timer wipe it.
+                cancelPendingClipboardClear()
                 copyText(this, text)
                 Toast.makeText(this, "Dictation copied to clipboard", Toast.LENGTH_SHORT).show()
                 return
@@ -284,14 +358,48 @@ class HushAccessibilityService : AccessibilityService() {
         return runCatching { clipboard.primaryClip }.getOrNull()
     }
 
+    /**
+     * Removes the dictation from the clipboard, restoring the previous clip when we managed to
+     * snapshot it.
+     *
+     * Since Android 10, a background app (including an accessibility service) usually cannot read
+     * the clipboard, so `primaryClip` returns null. The old logic only cleaned up when it could read
+     * the clipboard back and match it against the dictation, so the text was never removed. Writing
+     * and clearing are still allowed, so: if the clipboard is readable and the user has since copied
+     * something else, leave it alone; otherwise clear the dictation (or restore the snapshot).
+     */
     private fun restoreClipboardNow(expectedText: String, previous: android.content.ClipData?) {
         if (!settings.bool("restore_clipboard", true)) return
         val clipboard = getSystemService(android.content.ClipboardManager::class.java)
         val current = runCatching { clipboard.primaryClip?.getItemAt(0)?.text?.toString() }.getOrNull()
-        if (current == expectedText) {
-            if (previous != null) clipboard.setPrimaryClip(previous)
-            else if (Build.VERSION.SDK_INT >= 28) clipboard.clearPrimaryClip()
+        if (current != null && current != expectedText) return
+        runCatching {
+            if (previous != null) {
+                clipboard.setPrimaryClip(previous)
+            } else if (Build.VERSION.SDK_INT >= 28) {
+                clipboard.clearPrimaryClip()
+            } else {
+                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("", ""))
+            }
         }
+    }
+
+    private fun cancelPendingClipboardClear() {
+        pendingClipboardClear?.let { handler.removeCallbacks(it) }
+        pendingClipboardClear = null
+    }
+
+    private fun scheduleClipboardClear(text: String, previous: android.content.ClipData?) {
+        cancelPendingClipboardClear()
+        if (!settings.bool("restore_clipboard", true)) return
+        val task = object : Runnable {
+            override fun run() {
+                if (pendingClipboardClear === this) pendingClipboardClear = null
+                restoreClipboardNow(text, previous)
+            }
+        }
+        pendingClipboardClear = task
+        handler.postDelayed(task, CLIPBOARD_CLEAR_DELAY_MS)
     }
 
     private fun pasteWithClipboard(
@@ -299,11 +407,11 @@ class HushAccessibilityService : AccessibilityService() {
         text: String,
         previous: android.content.ClipData?,
     ): Boolean {
+        // A new dictation replaces the clipboard, so the earlier pending clear is no longer needed.
+        cancelPendingClipboardClear()
         copyText(this, text)
         val pasted = node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
-        if (pasted && settings.bool("restore_clipboard", true)) {
-            handler.postDelayed({ restoreClipboardNow(text, previous) }, 1200)
-        }
+        if (pasted) scheduleClipboardClear(text, previous)
         return pasted
     }
 
@@ -312,6 +420,13 @@ class HushAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        // If the service is being turned off, clean up the clipboard now; the delayed task would
+        // otherwise be dropped and leave the dictation behind.
+        pendingClipboardClear?.let {
+            handler.removeCallbacks(it)
+            it.run()
+        }
+        pendingClipboardClear = null
         enabled.value = false
         HushEngineController.onTranscript = null
         pill?.cancelAnimations()
@@ -329,6 +444,24 @@ class HushAccessibilityService : AccessibilityService() {
         private val ACTIVE_STAGES = setOf("Recording", "Loading", "Transcribing", "Cancelling")
         private const val PREF_RETURN_TO_APP_AT = "accessibility_return_requested_at"
         private const val RETURN_TO_APP_WINDOW_MS = 5 * 60 * 1000L
+        private const val CLIPBOARD_CLEAR_DELAY_MS = 20_000L
+        const val PREF_AUTO_PAUSE = "auto_pause_sensitive"
+        private const val PAUSE_CHANNEL_ID = "hush_paused"
+        private const val PAUSE_NOTIFICATION_ID = 4201
+
+        /** Opens Hush's own accessibility page when Android allows it, else the accessibility list. */
+        fun reenableIntent(context: Context): Intent {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val details = Intent("android.settings.ACCESSIBILITY_DETAILS_SETTINGS")
+                    .putExtra(
+                        Intent.EXTRA_COMPONENT_NAME,
+                        ComponentName(context, HushAccessibilityService::class.java).flattenToString(),
+                    )
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (details.resolveActivity(context.packageManager) != null) return details
+            }
+            return Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
 
         fun requestReturnToApp(context: Context) {
             context.applicationContext
