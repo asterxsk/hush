@@ -8,7 +8,6 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
-import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.*
 import androidx.activity.result.contract.ActivityResultContracts
@@ -42,16 +41,6 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent { HushApp() }
-    }
-
-    override fun onResume() {
-        super.onResume()
-        if (!HushAccessibilityService.enabled.value &&
-            SensitiveAppWatchService.pausedForApp.value != null &&
-            AccessibilityAutoToggle.hasWriteSecureSettings(this)
-        ) {
-            AccessibilityAutoToggle.enableService(this, forceToggleIfStale = true)
-        }
     }
 }
 
@@ -90,13 +79,8 @@ private val LocalBorder = staticCompositionLocalOf { Color(0xFF262629) }
 private val LocalMuted = staticCompositionLocalOf { Color(0xFF8A8A93) }
 
 private fun openAccessibilitySettings(context: Context) {
-    if (AccessibilityAutoToggle.hasWriteSecureSettings(context) &&
-        AccessibilityAutoToggle.enableService(context, forceToggleIfStale = true)
-    ) {
-        return
-    }
     HushAccessibilityService.requestReturnToApp(context)
-    context.startActivity(AccessibilityAutoToggle.accessibilitySettingsIntent(context))
+    context.startActivity(HushAccessibilityService.accessibilitySettingsIntent(context))
 }
 
 @Composable
@@ -251,7 +235,7 @@ fun HushApp() {
                     } else if (setup) {
                         Page {
                             Text(
-                                "${step + 1} / 2  ·  ${if (step == 0) "Voice Model" else "Permissions & Floating Button"}",
+                                "${step + 1} / 2  ·  ${if (step == 0) "Voice Model" else "Permissions & Voice Input"}",
                                 style = mono,
                                 color = LocalMuted.current,
                             )
@@ -267,7 +251,7 @@ fun HushApp() {
                             } else {
                                 Heading(
                                     "Dictate wherever you type.",
-                                    "Hush floats above your existing keyboard. Enable the permissions below, then give it a try.",
+                                    "Enable Hush Voice Keyboard below — works with every app including banking & UPI apps, with no Accessibility permission needed.",
                                 )
                                 PermissionsSection()
                                 Sandbox()
@@ -288,7 +272,7 @@ fun HushApp() {
                             0 -> Page {
                                 Heading("General", "Local dictation, exactly how you like it.")
                                 ModelSection { import.launch(arrayOf("*/*")) }
-                                PillStatus(onOpenAutoPauseSetup = { tab = 2 })
+                                PillStatus()
                                 Section("Dictation") {
                                     Choice("Activation Mode", "activation", listOf("Auto (Tap / Hold)", "Toggle", "Push to Talk"), "Auto (Tap / Hold)")
                                     LanguageChoice()
@@ -850,11 +834,12 @@ private fun ModelSection(onImport: () -> Unit) {
 
 @Composable
 private fun Sandbox() {
+    val context = LocalContext.current
     var text by rememberSaveable { mutableStateOf("") }
     Section("Quick Dictation Sandbox") {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
             Text(
-                "Tap below to open your keyboard. Tap the Hush circle to dictate, or drag it anywhere on screen.",
+                "Tap below, then switch to Hush Voice (bottom-right keyboard button or hold Spacebar on Gboard) — or tap the floating Hush circle if enabled.",
                 fontSize = 12.sp,
                 color = LocalMuted.current,
             )
@@ -865,14 +850,18 @@ private fun Sandbox() {
                 modifier = Modifier.fillMaxWidth().heightIn(min = 110.dp),
                 shape = RoundedCornerShape(9.dp),
             )
+            if (HushInputMethodService.isEnabled(context)) {
+                TextButton(onClick = { HushInputMethodService.showPicker(context) }) {
+                    Text("Switch to Hush Voice", fontSize = 12.sp)
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun PillStatus(onOpenAutoPauseSetup: () -> Unit) {
-    val enabled by HushAccessibilityService.enabled.collectAsState()
-    val pausedApp by SensitiveAppWatchService.pausedForApp.collectAsState()
+private fun PillStatus() {
+    val pillEnabled by HushAccessibilityService.enabled.collectAsState()
     val context = LocalContext.current
     var refresh by remember { mutableIntStateOf(0) }
     val lifecycle = LocalLifecycleOwner.current
@@ -883,36 +872,35 @@ private fun PillStatus(onOpenAutoPauseSetup: () -> Unit) {
         lifecycle.lifecycle.addObserver(observer)
         onDispose { lifecycle.lifecycle.removeObserver(observer) }
     }
-    val autoPauseOn = prefs.bool(HushAccessibilityService.PREF_AUTO_PAUSE, true)
-    val fullAutoReady = remember(refresh) { AccessibilityAutoToggle.isFullAutoReady(context) }
+    val voiceKeyboardEnabled = remember(refresh) { HushInputMethodService.isEnabled(context) }
 
-    Section("Keyboard Floating Button") {
+    Section("Dictation Input") {
         SettingRow(
-            when {
-                enabled -> "Floating button enabled"
-                pausedApp != null -> "Paused for $pausedApp"
-                else -> "Enable your floating button"
-            },
-            if (!enabled && pausedApp != null) {
-                "Auto-paused while a banking or UPI app was open"
+            "Hush Voice Keyboard (Recommended)",
+            if (voiceKeyboardEnabled) {
+                "Keep Gboard. Tap the keyboard switch button (or hold Spacebar) to dictate — zero banking or UPI blocks, zero clipboard residue."
             } else {
-                "Keep your keyboard. Add your voice."
+                "Works in all apps including super.money & banking apps — no Accessibility permission needed."
             },
         ) {
-            if (enabled) {
+            if (voiceKeyboardEnabled) {
                 Badge("Enabled")
             } else {
-                TextButton(onClick = { openAccessibilitySettings(context) }) {
-                    Text(if (pausedApp != null) "Resume" else "Enable")
-                }
+                TextButton(onClick = { HushInputMethodService.openSettings(context) }) { Text("Enable") }
             }
         }
-        if (autoPauseOn && !fullAutoReady) {
-            SettingRow(
-                "Banking & UPI Auto-Resume",
-                "Set up one-time permission so Hush turns back on automatically after payments",
-            ) {
-                TextButton(onClick = onOpenAutoPauseSetup) { Text("Setup") }
+        SettingRow(
+            "Floating Button (Accessibility)",
+            if (pillEnabled) {
+                "Active above your keyboard. If a UPI app blocks payments, turn this off and use Hush Voice Keyboard instead."
+            } else {
+                "Optional floating circle above your keyboard (some UPI apps like super.money block Accessibility)."
+            },
+        ) {
+            if (pillEnabled) {
+                TextButton(onClick = { HushAccessibilityService.disableIfRunning() }) { Text("Turn Off") }
+            } else {
+                TextButton(onClick = { openAccessibilitySettings(context) }) { Text("Enable") }
             }
         }
     }
@@ -936,7 +924,8 @@ private fun PermissionsSection() {
     }
     val notifications = Build.VERSION.SDK_INT < 33 ||
         context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
-    val enabled by HushAccessibilityService.enabled.collectAsState()
+    val voiceKeyboardEnabled = remember(refresh) { HushInputMethodService.isEnabled(context) }
+    val pillEnabled by HushAccessibilityService.enabled.collectAsState()
     Section("Permissions") {
         SettingRow("Microphone", "Records only when you activate dictation") {
             if (mic) Badge("Allowed") else TextButton(onClick = { request.launch(Manifest.permission.RECORD_AUDIO) }) {
@@ -952,30 +941,40 @@ private fun PermissionsSection() {
                 }
             }
         }
-        SettingRow("Keyboard Floating Button", "Enable Hush under Accessibility → Installed apps") {
-            if (enabled) {
+        SettingRow(
+            "Hush Voice Keyboard (Recommended)",
+            "Enable Hush Voice under On-screen keyboard. Zero Accessibility needed; never conflicts with banking or UPI apps.",
+        ) {
+            if (voiceKeyboardEnabled) {
                 Badge("Enabled")
             } else {
-                TextButton(onClick = { openAccessibilitySettings(context) }) { Text("Enable") }
+                TextButton(onClick = { HushInputMethodService.openSettings(context) }) { Text("Enable") }
             }
         }
-        Toggle(
-            "Auto-Pause in Banking & UPI Apps",
-            HushAccessibilityService.PREF_AUTO_PAUSE,
-            true,
-            "Turns Hush off when banking or UPI apps open and back on when you leave (configure Auto-Resume in Advanced).",
-        )
-        var tip by remember { mutableStateOf(false) }
-        TextButton(onClick = { tip = !tip }) {
-            Text(if (tip) "Hide sideloading tip" else "Android 13+ sideloading tip", fontSize = 12.sp)
-        }
-        if (tip) {
+        var showFloatingOption by remember { mutableStateOf(pillEnabled) }
+        TextButton(onClick = { showFloatingOption = !showFloatingOption }) {
             Text(
-                "For a sideloaded APK, Android may block accessibility. Open App Info → ⋮ → Allow restricted settings, then return to Accessibility and enable Hush.",
-                Modifier.padding(horizontal = 14.dp),
+                if (showFloatingOption) "Hide optional Floating Button (Accessibility)" else "Prefer a Floating Button instead? (Accessibility)",
                 fontSize = 12.sp,
+            )
+        }
+        if (showFloatingOption) {
+            SettingRow(
+                "Keyboard Floating Button",
+                "Requires Accessibility. Note: UPI apps like super.money may block payments while Accessibility is active.",
+            ) {
+                if (pillEnabled) {
+                    Badge("Enabled")
+                } else {
+                    TextButton(onClick = { openAccessibilitySettings(context) }) { Text("Enable") }
+                }
+            }
+            Text(
+                "For a sideloaded APK on Android 13+, Android may block accessibility until you open App Info → ⋮ → Allow restricted settings. Tip: Enable the Hush Accessibility Shortcut (Volume keys) to toggle it off/on before UPI payments.",
+                Modifier.padding(horizontal = 14.dp),
+                fontSize = 11.sp,
                 color = LocalMuted.current,
-                lineHeight = 19.sp,
+                lineHeight = 18.sp,
             )
             TextButton(
                 onClick = {
@@ -991,7 +990,21 @@ private fun PermissionsSection() {
 @Composable
 private fun AdvancedPage() {
     Page {
-        Heading("Advanced", "Fine-tune your floating button and transcription.")
+        Heading("Advanced", "Fine-tune your voice keyboard, floating button, and transcription.")
+        Section("Voice Keyboard") {
+            Toggle(
+                "Auto-Start Listening",
+                HushInputMethodService.PREF_IME_AUTO_START,
+                true,
+                "Start recording immediately when you switch to Hush Voice",
+            )
+            Toggle(
+                "Return to Previous Keyboard",
+                HushInputMethodService.PREF_IME_AUTO_SWITCH_BACK,
+                true,
+                "Switch straight back to Gboard or your default keyboard after inserting text",
+            )
+        }
         Section("Floating Button") {
             val values = listOf("When Keyboard Is Open", "Always", "Hidden")
             var menu by remember { mutableStateOf(false) }
@@ -1038,7 +1051,6 @@ private fun AdvancedPage() {
                 ) { Text("Reset") }
             }
         }
-        BankingAutoPauseSection()
         Section("Text Insertion") {
             Choice("Insertion Mode", "insertion", listOf("Smart Insert", "Paste Only", "Clipboard Only"), "Smart Insert")
             Toggle("Append Trailing Space", "trailing_space", true)
@@ -1101,168 +1113,6 @@ private fun AdvancedPage() {
                     }
                 }
             }
-        }
-    }
-}
-
-@Composable
-private fun BankingAutoPauseSection() {
-    val context = LocalContext.current
-    var refresh by remember { mutableIntStateOf(0) }
-    val lifecycle = LocalLifecycleOwner.current
-    DisposableEffect(lifecycle) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) refresh++
-        }
-        lifecycle.lifecycle.addObserver(observer)
-        onDispose { lifecycle.lifecycle.removeObserver(observer) }
-    }
-    val hasUsage = remember(refresh) { AccessibilityAutoToggle.hasUsageAccess(context) }
-    val hasSecure = remember(refresh) { AccessibilityAutoToggle.hasWriteSecureSettings(context) }
-    val fullAuto = hasUsage && hasSecure
-    val autoPauseOn = prefs.bool(HushAccessibilityService.PREF_AUTO_PAUSE, true)
-    var showAdbGuide by rememberSaveable { mutableStateOf(!hasSecure) }
-    var showCustomApps by rememberSaveable { mutableStateOf(false) }
-
-    Section("Banking & UPI Auto-Pause") {
-        Toggle(
-            "Auto-Pause in Banking & UPI Apps",
-            HushAccessibilityService.PREF_AUTO_PAUSE,
-            true,
-            when {
-                fullAuto -> "Turns Hush off when banking, UPI, or security apps open, and automatically turns it right back on when you leave."
-                hasUsage -> "Turns Hush off when a banking or UPI app opens and prompts you once you leave. Grant Auto-Resume below for hands-free resume."
-                else -> "Turns Hush off when a banking or UPI app opens. Complete the one-time setup below so Hush detects app exit and turns itself back on."
-            },
-        )
-        if (autoPauseOn) {
-            SettingRow("Resume Mode", if (fullAuto) "Turns off on open, back on automatically when closed" else "Needs permissions below for automatic resume") {
-                Badge(if (fullAuto) "Full Auto" else "Manual")
-            }
-            SettingRow("Usage Access", "Detects when a banking or UPI app closes") {
-                if (hasUsage) {
-                    Badge("Allowed")
-                } else {
-                    TextButton(onClick = { context.startActivity(AccessibilityAutoToggle.usageAccessSettingsIntent(context)) }) {
-                        Text("Allow")
-                    }
-                }
-            }
-            SettingRow("Auto-Resume Permission", "Allows Hush to re-enable Accessibility automatically") {
-                if (hasSecure) {
-                    Badge("Ready")
-                } else {
-                    TextButton(onClick = { showAdbGuide = !showAdbGuide }) {
-                        Text(if (showAdbGuide) "Hide" else "Setup")
-                    }
-                }
-            }
-            AnimatedVisibility(visible = !hasSecure && showAdbGuide) {
-                Column(
-                    Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        "Android requires a one-time ADB grant so an app can turn its own Accessibility service back on. It survives reboots and updates — turn USB Debugging & Developer Options right back off afterward (banking apps often check for Developer Options).",
-                        fontSize = 11.sp,
-                        color = LocalMuted.current,
-                        lineHeight = 17.sp,
-                    )
-                    Box(
-                        Modifier.fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(MaterialTheme.colorScheme.background)
-                            .border(1.dp, LocalBorder.current, RoundedCornerShape(8.dp))
-                            .padding(10.dp),
-                    ) {
-                        Text(
-                            AccessibilityAutoToggle.ADB_SETUP_COMMAND,
-                            style = mono.copy(fontSize = 10.sp, lineHeight = 15.sp),
-                        )
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TextButton(
-                            onClick = {
-                                copyText(context, AccessibilityAutoToggle.ADB_SETUP_COMMAND)
-                                Toast.makeText(context, "ADB command copied", Toast.LENGTH_SHORT).show()
-                            },
-                        ) { Text("Copy Command") }
-                        TextButton(
-                            onClick = {
-                                refresh++
-                                val ready = AccessibilityAutoToggle.isFullAutoReady(context)
-                                Toast.makeText(
-                                    context,
-                                    if (ready) "Auto-Resume is ready!" else "Permission not granted yet",
-                                    Toast.LENGTH_SHORT,
-                                ).show()
-                            },
-                        ) { Text("Check Status") }
-                    }
-                }
-            }
-            SettingRow(
-                "Protected App List",
-                "Covers super.money, PhonePe, Paytm, GPay, BHIM, major banks & authenticators",
-            ) {
-                TextButton(onClick = { showCustomApps = !showCustomApps }) {
-                    Text(if (showCustomApps) "Hide" else "Customize")
-                }
-            }
-            AnimatedVisibility(visible = showCustomApps) {
-                Column {
-                    PackageChipEditor(
-                        title = "Extra protected packages",
-                        placeholder = "e.g. com.mybank.mobile",
-                        prefKey = SensitiveApps.PREF_EXTRA_PACKAGES,
-                    )
-                    PackageChipEditor(
-                        title = "Excluded packages (stay active)",
-                        placeholder = "e.g. com.google.android.apps.nbu.paisa.user",
-                        prefKey = SensitiveApps.PREF_EXCLUDED_PACKAGES,
-                    )
-                }
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun PackageChipEditor(title: String, placeholder: String, prefKey: String) {
-    var pkg by remember { mutableStateOf("") }
-    val items = prefs.string(prefKey).split(',').map { it.trim() }.filter { it.isNotBlank() }
-    Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(title, fontSize = 12.sp, color = LocalMuted.current)
-        if (items.isNotEmpty()) {
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                items.forEach { item ->
-                    InputChip(
-                        selected = false,
-                        onClick = { prefs.set(prefKey, items.filter { it != item }.joinToString(",")) },
-                        label = { Text(item, style = mono.copy(fontSize = 10.sp)) },
-                        trailingIcon = { Icon(Icons.Outlined.Close, "Remove $item", Modifier.size(12.dp)) },
-                    )
-                }
-            }
-        }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            OutlinedTextField(
-                pkg,
-                { pkg = it },
-                Modifier.weight(1f),
-                placeholder = { Text(placeholder, fontSize = 11.sp) },
-                singleLine = true,
-            )
-            TextButton(
-                onClick = {
-                    val value = pkg.trim().replace(",", "")
-                    if (value.isNotEmpty() && items.none { it.equals(value, true) }) {
-                        prefs.set(prefKey, (items + value).joinToString(","))
-                    }
-                    pkg = ""
-                },
-            ) { Text("Add") }
         }
     }
 }

@@ -169,6 +169,7 @@ object HushEngineController {
     private var busyJob: Job? = null
     private var errorResetJob: Job? = null
     @Volatile private var loadedPath = ""
+    var onImeTranscript: ((String) -> Boolean)? = null
     var onTranscript: ((String) -> Unit)? = null
     val modelsDir get() = File(context.filesDir, "models").apply { mkdirs() }
 
@@ -333,7 +334,7 @@ object HushEngineController {
         unloadJob?.cancel()
         errorResetJob?.cancel()
         runCatching {
-            HushRecordingService.start(context, true)
+            runCatching { HushRecordingService.start(context, true) }
             recorder.start(context)
             HushSoundPlayer.play(context, true)
             state.value = EngineState("Recording")
@@ -437,7 +438,12 @@ object HushEngineController {
                 }
                 history.update(kept)
                 withContext(Dispatchers.Main) {
-                    if (insert) onTranscript?.invoke(cleaned) ?: copyText(context, cleaned)
+                    if (insert) {
+                        val handledByIme = onImeTranscript?.invoke(cleaned) == true
+                        if (!handledByIme) {
+                            onTranscript?.invoke(cleaned) ?: copyText(context, cleaned)
+                        }
+                    }
                 }
                 state.value = EngineState("Ready")
             } catch (t: Throwable) {

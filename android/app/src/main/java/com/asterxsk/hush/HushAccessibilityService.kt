@@ -4,9 +4,11 @@ import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.accessibilityservice.AccessibilityService
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.graphics.*
+import android.provider.Settings
 import java.lang.ref.WeakReference
 import android.os.Build
 import android.os.Bundle
@@ -51,15 +53,10 @@ class HushAccessibilityService : AccessibilityService() {
     private val handler = Handler(Looper.getMainLooper())
     private var params = WindowManager.LayoutParams()
     private var pendingClipboardClear: Runnable? = null
-    private var pausing = false
-    private var connectedAtElapsedMs = 0L
 
     override fun onServiceConnected() {
         activeInstance = WeakReference(this)
         enabled.value = true
-        pausing = false
-        connectedAtElapsedMs = SystemClock.elapsedRealtime()
-        SensitiveAppWatchService.stop(this)
         HushTileService.requestListeningState(this)
         wm = getSystemService(WindowManager::class.java)
         HushEngineController.onTranscript = { insert(it) }
@@ -108,11 +105,8 @@ class HushAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (pausing) return
         if (event?.packageName == packageName && event.className == DictationCircle::class.java.name) return
-        val root = rootInActiveWindow
-        if (event != null && maybePauseForSensitiveApp(event, root)) return
-        val node = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        val node = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
         if (node?.isEditable == true) {
             focused?.recycle()
             focused = AccessibilityNodeInfo.obtain(node)
@@ -122,38 +116,6 @@ class HushAccessibilityService : AccessibilityService() {
             .firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
             ?.let { Rect().apply { it.getBoundsInScreen(this) }.top }
         update()
-    }
-
-    /**
-     * Banking, UPI, and high-security apps (such as super.money) block payments while any
-     * third-party accessibility service is on. When one of them comes to the front:
-     * 1. Launch [SensitiveAppWatchService] FIRST while this service is still system-bound so
-     *    Android 14/15 permits starting the temporary foreground watcher.
-     * 2. Immediately call [disableSelf] so the banking app sees no active accessibility service.
-     * 3. Once the user leaves the banking app, [SensitiveAppWatchService] automatically turns Hush
-     *    right back on via [AccessibilityAutoToggle].
-     */
-    private fun maybePauseForSensitiveApp(event: AccessibilityEvent, root: AccessibilityNodeInfo?): Boolean {
-        if (!settings.bool(PREF_AUTO_PAUSE, true)) return false
-        val foreground = when (event.eventType) {
-            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> event.packageName
-            AccessibilityEvent.TYPE_WINDOWS_CHANGED -> {
-                // Ignore stale transition window events during the first 400 ms after reconnecting.
-                if (SystemClock.elapsedRealtime() - connectedAtElapsedMs < RECONNECT_GRACE_MS) return false
-                root?.packageName
-            }
-            else -> null
-        } ?: return false
-        val extras = SensitiveApps.parsePackageList(settings.string(SensitiveApps.PREF_EXTRA_PACKAGES))
-        val excluded = SensitiveApps.parsePackageList(settings.string(SensitiveApps.PREF_EXCLUDED_PACKAGES))
-        if (!SensitiveApps.isSensitive(foreground, packageName, extras, excluded)) return false
-
-        pausing = true
-        val pkg = foreground.toString()
-        if (HushEngineController.state.value.stage in ACTIVE_STAGES) HushEngineController.cancel()
-        SensitiveAppWatchService.start(this, pkg)
-        disableSelf()
-        return true
     }
 
     private fun dp(n: Int) = (n * resources.displayMetrics.density).roundToInt()
@@ -420,8 +382,6 @@ class HushAccessibilityService : AccessibilityService() {
         private const val PREF_RETURN_TO_APP_AT = "accessibility_return_requested_at"
         private const val RETURN_TO_APP_WINDOW_MS = 5 * 60 * 1000L
         private const val CLIPBOARD_CLEAR_DELAY_MS = 20_000L
-        private const val RECONNECT_GRACE_MS = 400L
-        const val PREF_AUTO_PAUSE = "auto_pause_sensitive"
 
         fun disableIfRunning(): Boolean {
             val service = activeInstance?.get() ?: return false
@@ -429,6 +389,15 @@ class HushAccessibilityService : AccessibilityService() {
                 service.disableSelf()
                 true
             }.getOrDefault(false)
+        }
+
+        fun accessibilitySettingsIntent(context: Context): Intent {
+            val component = ComponentName(context.packageName, HushAccessibilityService::class.java.name).flattenToString()
+            val args = Bundle().apply { putString(":settings:fragment_args_key", component) }
+            return Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                .putExtra(":settings:fragment_args_key", component)
+                .putExtra(":settings:show_fragment_args", args)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
 
         fun requestReturnToApp(context: Context) {
