@@ -16,8 +16,10 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -397,7 +399,31 @@ class HushAccessibilityService : AccessibilityService() {
             return Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
                 .putExtra(":settings:fragment_args_key", component)
                 .putExtra(":settings:show_fragment_args", args)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }
+
+        /**
+         * Opens Hush's Accessibility settings page directly when the device allows it,
+         * falling back to Android's Accessibility settings list highlighted on Hush.
+         */
+        fun openAccessibilityPage(context: Context) {
+            val openedDetails = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val component = ComponentName(context.packageName, HushAccessibilityService::class.java.name).flattenToString()
+                val details = Intent("android.settings.ACCESSIBILITY_DETAILS_SETTINGS")
+                    .putExtra(Intent.EXTRA_COMPONENT_NAME, component)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                runCatching {
+                    context.startActivity(details)
+                    true
+                }.getOrDefault(false)
+            } else {
+                false
+            }
+            if (!openedDetails) {
+                runCatching {
+                    context.startActivity(accessibilitySettingsIntent(context))
+                }
+            }
         }
 
         fun requestReturnToApp(context: Context) {
@@ -421,22 +447,27 @@ class HushAccessibilityService : AccessibilityService() {
         private var startVisX = 0
         private var startVisY = 0
         private var dragging = false
-        private var held = false
+        private var longPressed = false
         private var wasRecording = false
         private var wasBusy = false
-        private val hold = Runnable {
-            if (!dragging && settings.string("activation", "Auto (Tap / Hold)") != "Toggle") {
-                held = true
-                HushEngineController.startRecording()
+        private val holdToOpenAccessibility = Runnable {
+            if (!dragging) {
+                longPressed = true
+                performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                if (HushEngineController.state.value.stage in ACTIVE_STAGES) {
+                    HushEngineController.cancel()
+                }
+                openAccessibilityPage(this@HushAccessibilityService)
             }
         }
 
         init {
-            contentDescription = "Hush dictation. Tap to record, drag to move."
+            contentDescription = "Hush dictation. Tap to record, drag to move, hold to open Accessibility settings."
             isClickable = true
         }
 
         fun cancelAnimations() {
+            handler.removeCallbacks(holdToOpenAccessibility)
             visibilityAnimator?.cancel()
             visibilityAnimator = null
         }
@@ -669,26 +700,21 @@ class HushAccessibilityService : AccessibilityService() {
                     startVisX = params.x + animMargin
                     startVisY = params.y + animMargin
                     dragging = false
-                    held = false
+                    longPressed = false
                     val stage = HushEngineController.state.value.stage
                     wasRecording = stage == "Recording"
                     wasBusy = stage in listOf("Loading", "Transcribing", "Cancelling")
-                    if (!wasRecording && !wasBusy && HushEngineController.selectedModel() != null) {
-                        val activation = settings.string("activation", "Auto (Tap / Hold)")
-                        if (activation == "Push to Talk") {
-                            handler.postDelayed(hold, 140)
-                        } else if (activation == "Auto (Tap / Hold)") {
-                            handler.postDelayed(hold, 320)
-                        }
-                    }
+                    val timeoutMs = ViewConfiguration.getLongPressTimeout().toLong().coerceAtLeast(500L)
+                    handler.removeCallbacks(holdToOpenAccessibility)
+                    handler.postDelayed(holdToOpenAccessibility, timeoutMs)
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = event.rawX - downX
                     val dy = event.rawY - downY
-                    if (!dragging && !held && hypot(dx, dy) > dp(8)) {
+                    if (!dragging && !longPressed && hypot(dx, dy) > dp(8)) {
                         dragging = true
                         isDragging = true
-                        handler.removeCallbacks(hold)
+                        handler.removeCallbacks(holdToOpenAccessibility)
                     }
                     if (dragging) {
                         val (screenW, screenH) = screenBounds()
@@ -703,7 +729,7 @@ class HushAccessibilityService : AccessibilityService() {
                     }
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    handler.removeCallbacks(hold)
+                    handler.removeCallbacks(holdToOpenAccessibility)
                     if (dragging) {
                         dragging = false
                         isDragging = false
@@ -712,9 +738,8 @@ class HushAccessibilityService : AccessibilityService() {
                             "pill_pos_x" to (params.x + animMargin),
                             "pill_pos_y" to (params.y + animMargin),
                         )
-                    } else if (held) {
-                        held = false
-                        HushEngineController.stopRecording()
+                    } else if (longPressed) {
+                        longPressed = false
                     } else if (event.actionMasked == MotionEvent.ACTION_UP) {
                         performClick()
                         when {

@@ -80,7 +80,7 @@ private val LocalMuted = staticCompositionLocalOf { Color(0xFF8A8A93) }
 
 private fun openAccessibilitySettings(context: Context) {
     HushAccessibilityService.requestReturnToApp(context)
-    context.startActivity(HushAccessibilityService.accessibilitySettingsIntent(context))
+    HushAccessibilityService.openAccessibilityPage(context)
 }
 
 @Composable
@@ -130,7 +130,31 @@ fun HushApp() {
             var setup by rememberSaveable { mutableStateOf(!prefs.bool("onboarded")) }
             var step by rememberSaveable { mutableIntStateOf(0) }
             var showUpdates by rememberSaveable { mutableStateOf(false) }
+            var dismissedUpdateVersion by rememberSaveable { mutableStateOf<String?>(null) }
             BackHandler(enabled = showUpdates) { showUpdates = false }
+            val availableUpdate = updateState.latest?.takeIf {
+                updateState.hasUpdate &&
+                    !showUpdates &&
+                    dismissedUpdateVersion != it.version
+            }
+            if (availableUpdate != null) {
+                UpdateAvailableDialog(
+                    release = availableUpdate,
+                    installed = updateState.installed,
+                    alreadyDownloaded = updateState.downloadedPath != null &&
+                        updateState.downloadedVersion == availableUpdate.version,
+                    onUpdate = {
+                        dismissedUpdateVersion = availableUpdate.version
+                        showUpdates = true
+                        if (updateState.downloadedPath != null && updateState.downloadedVersion == availableUpdate.version) {
+                            HushUpdater.install(appContext)
+                        } else if (!updateState.downloading && availableUpdate.hasApk) {
+                            HushUpdater.download(appContext, availableUpdate)
+                        }
+                    },
+                    onDismiss = { dismissedUpdateVersion = availableUpdate.version },
+                )
+            }
             val import = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) {
                 it?.let(engine::importModel)
             }
@@ -251,7 +275,7 @@ fun HushApp() {
                             } else {
                                 Heading(
                                     "Dictate wherever you type.",
-                                    "Enable Hush Voice Keyboard below — works with every app including banking & UPI apps, with no Accessibility permission needed.",
+                                    "Enable the floating pill below to dictate above your existing keyboard in any app.",
                                 )
                                 PermissionsSection()
                                 Sandbox()
@@ -274,7 +298,6 @@ fun HushApp() {
                                 ModelSection { import.launch(arrayOf("*/*")) }
                                 PillStatus()
                                 Section("Dictation") {
-                                    Choice("Activation Mode", "activation", listOf("Auto (Tap / Hold)", "Toggle", "Push to Talk"), "Auto (Tap / Hold)")
                                     LanguageChoice()
                                     Toggle("Audio Feedback", "audio_feedback", true)
                                     Choice("Sound Theme", "sound", listOf("marimba", "pop", "soft", "tick"), "marimba")
@@ -383,6 +406,58 @@ private fun HushMark() {
             )
         }
     }
+}
+
+@Composable
+private fun UpdateAvailableDialog(
+    release: AppRelease,
+    installed: String,
+    alreadyDownloaded: Boolean,
+    onUpdate: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val meta = buildList {
+        formatReleaseDate(release.publishedAt)?.let { add(it) }
+        if (release.apkBytes > 0L) {
+            add("${"%.1f".format(release.apkBytes / (1024.0 * 1024.0))} MB")
+        }
+    }.joinToString(" · ")
+    val notes = shortReleaseNotes(release.notes)
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Update available") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "Hush v${release.version} is available (you are on v$installed).",
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp,
+                )
+                if (meta.isNotEmpty()) {
+                    Text(meta, style = mono, color = LocalMuted.current)
+                }
+                if (notes.isNotBlank()) {
+                    Text(
+                        notes,
+                        fontSize = 12.sp,
+                        color = LocalMuted.current,
+                        lineHeight = 18.sp,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = onUpdate) {
+                Text(if (alreadyDownloaded) "Install v${release.version}" else "Update")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Later")
+            }
+        },
+    )
 }
 
 @Composable
@@ -834,12 +909,11 @@ private fun ModelSection(onImport: () -> Unit) {
 
 @Composable
 private fun Sandbox() {
-    val context = LocalContext.current
     var text by rememberSaveable { mutableStateOf("") }
     Section("Quick Dictation Sandbox") {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
             Text(
-                "Tap below, then switch to Hush Voice (bottom-right keyboard button or hold Spacebar on Gboard) — or tap the floating Hush circle if enabled.",
+                "Tap below to open your keyboard. Tap the floating Hush pill to dictate, drag to move it, or hold it down to open Hush Accessibility settings.",
                 fontSize = 12.sp,
                 color = LocalMuted.current,
             )
@@ -850,11 +924,6 @@ private fun Sandbox() {
                 modifier = Modifier.fillMaxWidth().heightIn(min = 110.dp),
                 shape = RoundedCornerShape(9.dp),
             )
-            if (HushInputMethodService.isEnabled(context)) {
-                TextButton(onClick = { HushInputMethodService.showPicker(context) }) {
-                    Text("Switch to Hush Voice", fontSize = 12.sp)
-                }
-            }
         }
     }
 }
@@ -863,38 +932,14 @@ private fun Sandbox() {
 private fun PillStatus() {
     val pillEnabled by HushAccessibilityService.enabled.collectAsState()
     val context = LocalContext.current
-    var refresh by remember { mutableIntStateOf(0) }
-    val lifecycle = LocalLifecycleOwner.current
-    DisposableEffect(lifecycle) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) refresh++
-        }
-        lifecycle.lifecycle.addObserver(observer)
-        onDispose { lifecycle.lifecycle.removeObserver(observer) }
-    }
-    val voiceKeyboardEnabled = remember(refresh) { HushInputMethodService.isEnabled(context) }
 
-    Section("Dictation Input") {
+    Section("Keyboard Floating Pill") {
         SettingRow(
-            "Hush Voice Keyboard (Recommended)",
-            if (voiceKeyboardEnabled) {
-                "Keep Gboard. Tap the keyboard switch button (or hold Spacebar) to dictate — zero banking or UPI blocks, zero clipboard residue."
-            } else {
-                "Works in all apps including super.money & banking apps — no Accessibility permission needed."
-            },
-        ) {
-            if (voiceKeyboardEnabled) {
-                Badge("Enabled")
-            } else {
-                TextButton(onClick = { HushInputMethodService.openSettings(context) }) { Text("Enable") }
-            }
-        }
-        SettingRow(
-            "Floating Button (Accessibility)",
+            if (pillEnabled) "Floating pill enabled" else "Enable your floating pill",
             if (pillEnabled) {
-                "Active above your keyboard. If a UPI app blocks payments, turn this off and use Hush Voice Keyboard instead."
+                "Tap the pill to dictate, drag to move, or hold it down to open Hush Accessibility settings."
             } else {
-                "Optional floating circle above your keyboard (some UPI apps like super.money block Accessibility)."
+                "Keep your keyboard. Add your voice."
             },
         ) {
             if (pillEnabled) {
@@ -924,7 +969,6 @@ private fun PermissionsSection() {
     }
     val notifications = Build.VERSION.SDK_INT < 33 ||
         context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
-    val voiceKeyboardEnabled = remember(refresh) { HushInputMethodService.isEnabled(context) }
     val pillEnabled by HushAccessibilityService.enabled.collectAsState()
     Section("Permissions") {
         SettingRow("Microphone", "Records only when you activate dictation") {
@@ -941,40 +985,24 @@ private fun PermissionsSection() {
                 }
             }
         }
-        SettingRow(
-            "Hush Voice Keyboard (Recommended)",
-            "Enable Hush Voice under On-screen keyboard. Zero Accessibility needed; never conflicts with banking or UPI apps.",
-        ) {
-            if (voiceKeyboardEnabled) {
+        SettingRow("Keyboard Floating Pill", "Enable Hush under Accessibility → Installed apps") {
+            if (pillEnabled) {
                 Badge("Enabled")
             } else {
-                TextButton(onClick = { HushInputMethodService.openSettings(context) }) { Text("Enable") }
+                TextButton(onClick = { openAccessibilitySettings(context) }) { Text("Enable") }
             }
         }
-        var showFloatingOption by remember { mutableStateOf(pillEnabled) }
-        TextButton(onClick = { showFloatingOption = !showFloatingOption }) {
-            Text(
-                if (showFloatingOption) "Hide optional Floating Button (Accessibility)" else "Prefer a Floating Button instead? (Accessibility)",
-                fontSize = 12.sp,
-            )
+        var tip by remember { mutableStateOf(false) }
+        TextButton(onClick = { tip = !tip }) {
+            Text(if (tip) "Hide sideloading tip" else "Android 13+ sideloading tip", fontSize = 12.sp)
         }
-        if (showFloatingOption) {
-            SettingRow(
-                "Keyboard Floating Button",
-                "Requires Accessibility. Note: UPI apps like super.money may block payments while Accessibility is active.",
-            ) {
-                if (pillEnabled) {
-                    Badge("Enabled")
-                } else {
-                    TextButton(onClick = { openAccessibilitySettings(context) }) { Text("Enable") }
-                }
-            }
+        if (tip) {
             Text(
-                "For a sideloaded APK on Android 13+, Android may block accessibility until you open App Info → ⋮ → Allow restricted settings. Tip: Enable the Hush Accessibility Shortcut (Volume keys) to toggle it off/on before UPI payments.",
+                "For a sideloaded APK, Android may block accessibility. Open App Info → ⋮ → Allow restricted settings, then return to Accessibility and enable Hush.",
                 Modifier.padding(horizontal = 14.dp),
-                fontSize = 11.sp,
+                fontSize = 12.sp,
                 color = LocalMuted.current,
-                lineHeight = 18.sp,
+                lineHeight = 19.sp,
             )
             TextButton(
                 onClick = {
@@ -990,22 +1018,8 @@ private fun PermissionsSection() {
 @Composable
 private fun AdvancedPage() {
     Page {
-        Heading("Advanced", "Fine-tune your voice keyboard, floating button, and transcription.")
-        Section("Voice Keyboard") {
-            Toggle(
-                "Auto-Start Listening",
-                HushInputMethodService.PREF_IME_AUTO_START,
-                true,
-                "Start recording immediately when you switch to Hush Voice",
-            )
-            Toggle(
-                "Return to Previous Keyboard",
-                HushInputMethodService.PREF_IME_AUTO_SWITCH_BACK,
-                true,
-                "Switch straight back to Gboard or your default keyboard after inserting text",
-            )
-        }
-        Section("Floating Button") {
+        Heading("Advanced", "Fine-tune your floating pill and transcription.")
+        Section("Floating Pill") {
             val values = listOf("When Keyboard Is Open", "Always", "Hidden")
             var menu by remember { mutableStateOf(false) }
             SettingRow("Visibility") {

@@ -170,7 +170,6 @@ object HushEngineController {
     private var busyJob: Job? = null
     private var errorResetJob: Job? = null
     @Volatile private var loadedPath = ""
-    var onImeTranscript: ((String) -> Boolean)? = null
     var onTranscript: ((String) -> Unit)? = null
     val modelsDir get() = File(context.filesDir, "models").apply { mkdirs() }
 
@@ -457,12 +456,7 @@ object HushEngineController {
                 }
                 history.update(kept)
                 withContext(Dispatchers.Main) {
-                    if (insert) {
-                        val handledByIme = onImeTranscript?.invoke(cleaned) == true
-                        if (!handledByIme) {
-                            onTranscript?.invoke(cleaned) ?: copyText(context, cleaned)
-                        }
-                    }
+                    if (insert) onTranscript?.invoke(cleaned) ?: copyText(context, cleaned)
                 }
                 state.value = EngineState("Ready")
             } catch (t: Throwable) {

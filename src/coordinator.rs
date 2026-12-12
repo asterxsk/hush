@@ -1596,7 +1596,7 @@ impl Coordinator {
             });
     }
 
-    pub fn on_update_check_done(&mut self, result: UpdateCheckResult) {
+    pub fn on_update_check_done(&mut self, result: UpdateCheckResult) -> bool {
         match result {
             UpdateCheckResult::Ok {
                 releases,
@@ -1634,6 +1634,7 @@ impl Coordinator {
                 } else {
                     Some("No updates. You are on the latest build.".to_string())
                 };
+                silent_if_current && has_update
             }
             UpdateCheckResult::Err {
                 message,
@@ -1645,6 +1646,7 @@ impl Coordinator {
                     self.update.phase = UpdatePhase::Failed;
                     self.update.message = Some(message);
                 }
+                false
             }
         }
     }

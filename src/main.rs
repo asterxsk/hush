@@ -221,7 +221,9 @@ fn main() {
                 need_snapshot = true;
             }
             Event::UserEvent(UserEvent::UpdateCheckDone(result)) => {
-                coordinator.on_update_check_done(result);
+                if coordinator.on_update_check_done(result) {
+                    show_and_focus(&window);
+                }
                 need_snapshot = true;
             }
             Event::UserEvent(UserEvent::Wake) => {}

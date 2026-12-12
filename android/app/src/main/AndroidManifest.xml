@@ -11,10 +11,6 @@
             <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
         </activity>
         <service android:name=".HushRecordingService" android:exported="false" android:foregroundServiceType="microphone|dataSync" />
-        <service android:name=".HushInputMethodService" android:exported="true" android:label="Hush Voice" android:permission="android.permission.BIND_INPUT_METHOD">
-            <intent-filter><action android:name="android.view.InputMethod" /></intent-filter>
-            <meta-data android:name="android.view.im" android:resource="@xml/hush_input_method" />
-        </service>
         <service android:name=".HushAccessibilityService" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE" android:exported="true" android:label="Hush keyboard floating pill">
             <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
             <meta-data android:name="android.accessibilityservice" android:resource="@xml/hush_accessibility_service"/>

@@ -6,6 +6,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { TitleBar } from "@/components/HushBrand";
+import { UpdatePromptModal } from "@/components/UpdatePromptModal";
 import { postIpc, subscribeHushMessages } from "@/lib/ipc";
 import { formatBytes } from "@/lib/languages";
 import type {
@@ -45,6 +46,7 @@ function applyTheme(theme: ThemeMode): void {
 export function App(): React.ReactElement {
   const [tab, setTab] = useState<NavTab>("general");
   const [snapshot, setSnapshot] = useState<HushSnapshot | null>(null);
+  const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(null);
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const switcherRef = useRef<HTMLDivElement | null>(null);
   const captureNonceRef = useRef(0);
@@ -162,14 +164,37 @@ export function App(): React.ReactElement {
     return "No model selected";
   })();
 
+  const latestUpdate = snapshot?.update?.has_update ? snapshot.update.latest : null;
+  const updatePromptModal =
+    snapshot?.update &&
+    latestUpdate &&
+    dismissedUpdateVersion !== latestUpdate.version ? (
+      <UpdatePromptModal
+        update={snapshot.update}
+        platform={snapshot.platform}
+        onDismiss={() => setDismissedUpdateVersion(latestUpdate.version)}
+        onViewReleases={
+          snapshot.settings.onboarding_completed
+            ? () => {
+                setDismissedUpdateVersion(latestUpdate.version);
+                setTab("about");
+              }
+            : undefined
+        }
+      />
+    ) : null;
+
   if (snapshot && !snapshot.settings.onboarding_completed) {
     return (
-      <OnboardingView
-        snapshot={snapshot}
-        capturePreview={capturePreview}
-        capturedShortcut={capturedShortcut}
-        onPatchSettings={patchSettings}
-      />
+      <>
+        <OnboardingView
+          snapshot={snapshot}
+          capturePreview={capturePreview}
+          capturedShortcut={capturedShortcut}
+          onPatchSettings={patchSettings}
+        />
+        {updatePromptModal}
+      </>
     );
   }
 
@@ -367,6 +392,7 @@ export function App(): React.ReactElement {
           </ScrollArea>
         </main>
       </div>
+      {updatePromptModal}
     </div>
   );
 }

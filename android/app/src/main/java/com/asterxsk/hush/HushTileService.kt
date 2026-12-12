@@ -8,10 +8,9 @@ import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 
 /**
- * Quick Settings tile for Hush's optional Floating Button (Accessibility Service).
+ * Quick Settings tile for Hush's Floating Pill (Accessibility Service).
  *
- * - Tapping while ON disables the Accessibility Service immediately (useful before opening strict
- *   UPI/banking apps like super.money if you prefer Floating Button over Voice Keyboard).
+ * - Tapping while ON disables the Accessibility Service immediately.
  * - Tapping while OFF opens Android's Accessibility Settings cleanly so you can turn it back on.
  */
 class HushTileService : TileService() {
