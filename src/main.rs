@@ -192,6 +192,16 @@ fn main() {
                 coordinator.handle_delayed_stop(sid);
                 need_snapshot = true;
             }
+            Event::UserEvent(UserEvent::AudioInputReady {
+                session_id,
+                from_timeout,
+            }) => {
+                coordinator.on_audio_input_ready(session_id, from_timeout);
+                need_snapshot = true;
+            }
+            Event::UserEvent(UserEvent::ChimeFinished { session_id }) => {
+                coordinator.on_chime_finished(session_id);
+            }
             Event::UserEvent(UserEvent::PlaybackEnded(id, generation)) => {
                 coordinator.on_playback_ended(&id, generation);
                 need_snapshot = true;

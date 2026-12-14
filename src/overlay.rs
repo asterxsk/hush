@@ -3,6 +3,7 @@ use crate::settings::{OverlayPosition, OverlayStyle};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayMode {
     Hidden,
+    Preparing,
     LoadingModel,
     Recording,
     Transcribing,
@@ -1190,7 +1191,7 @@ fn render_pill_bgra(buf: &mut [u8], f: &PillFrame) {
                 );
             }
         }
-        OverlayMode::Transcribing | OverlayMode::LoadingModel => {
+        OverlayMode::Transcribing | OverlayMode::LoadingModel | OverlayMode::Preparing => {
             let count = if f.st.style == OverlayStyle::Minimal {
                 3
             } else {
@@ -1199,10 +1200,10 @@ fn render_pill_bgra(buf: &mut [u8], f: &PillFrame) {
             let step = 7.2 * s;
             let x0 = cx - ((count - 1) as f32 * 0.5) * step;
             let dot_hw = 1.15 * s;
-            let speed = if f.st.mode == OverlayMode::Transcribing {
-                0.14
-            } else {
-                0.08
+            let speed = match f.st.mode {
+                OverlayMode::Transcribing => 0.14,
+                OverlayMode::Preparing => 0.11,
+                _ => 0.08,
             };
 
             for pos in 0..count {

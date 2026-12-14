@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -12,8 +12,8 @@ use transcribe_engine::CancelToken;
 use tray_icon::menu::MenuId;
 
 use crate::audio::{
-    AudioCapture, HistoryAudioPlayer, InputDeviceInfo, OutputDeviceInfo, list_input_devices,
-    list_output_devices, play_feedback_chime,
+    AudioCapture, AudioStartState, HistoryAudioPlayer, InputDeviceInfo, OutputDeviceInfo,
+    list_input_devices, list_output_devices, play_feedback_chime, play_feedback_chime_with_done,
 };
 use crate::autostart::set_autostart;
 use crate::engine::{EngineCmd, EngineEvent, EngineHandle, ModelLoadState};
@@ -53,6 +53,13 @@ pub enum UserEvent {
     TrayClick,
     TrayMenu(MenuId),
     FinishDelayedStop(u64),
+    AudioInputReady {
+        session_id: u64,
+        from_timeout: bool,
+    },
+    ChimeFinished {
+        session_id: u64,
+    },
     PlaybackEnded(String, u64),
     StartupDiscoveryDone(StartupDiscoveryData),
     ModelsDirPicked(Option<PathBuf>),
@@ -182,6 +189,10 @@ pub struct Coordinator {
     active_request_id: u64,
     recording_session_id: u64,
     recording_preload_session: u64,
+    recording_audio_ready: bool,
+    recording_model_path: Option<PathBuf>,
+    mic_ready_cancel_tx: Option<Sender<()>>,
+    startup_warmup_done: bool,
     recording_started_at: Option<Instant>,
     stopping_tail_pending: bool,
     retranscribing_id: Option<String>,
@@ -301,6 +312,10 @@ impl Coordinator {
             active_request_id: 0,
             recording_session_id: 0,
             recording_preload_session: 0,
+            recording_audio_ready: false,
+            recording_model_path: None,
+            mic_ready_cancel_tx: None,
+            startup_warmup_done: false,
             recording_started_at: None,
             stopping_tail_pending: false,
             retranscribing_id: None,
@@ -350,6 +365,16 @@ impl Coordinator {
             self.trigger_initial_model_load();
         } else {
             self.sync_tray();
+        }
+
+        if !self.startup_warmup_done {
+            self.startup_warmup_done = true;
+            if !self.settings.always_on_microphone && self.dictation_stage == DictationStage::Idle {
+                self.audio.spawn_startup_warmup(
+                    self.settings.selected_microphone.clone(),
+                    self.settings.selected_channel,
+                );
+            }
         }
     }
 
@@ -1167,6 +1192,16 @@ impl Coordinator {
                 self.settings.selected_microphone.as_deref(),
                 self.settings.selected_channel,
             );
+            if !self.settings.always_on_microphone
+                && self.dictation_stage == DictationStage::Idle
+                && (self.settings.selected_microphone != prev.selected_microphone
+                    || self.settings.selected_channel != prev.selected_channel)
+            {
+                self.audio.spawn_startup_warmup(
+                    self.settings.selected_microphone.clone(),
+                    self.settings.selected_channel,
+                );
+            }
         }
 
         if self.settings.history_limit != prev.history_limit
@@ -1282,60 +1317,152 @@ impl Coordinator {
             return;
         };
 
-        // Kick off model loading on the background engine thread BEFORE opening the microphone
-        // stream so audio device setup and model load overlap from the instant the hotkey fires.
-        let prev_model_state = self.model_state.clone();
-        let preload_session = self
-            .engine
-            .start_recording_preload(model_path.clone(), self.settings.compute_device.clone());
-        if self.model_state.status != "ready" {
-            self.model_state.status = "loading".to_string();
-            self.model_state.filename = model_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(String::from)
-                .or_else(|| self.settings.selected_model.clone());
-            self.model_state.error = None;
-        }
-
         self.player.stop();
-        if let Err(err) = self.audio.start(
+        self.mic_ready_cancel_tx = None;
+        self.recording_session_id = self.recording_session_id.wrapping_add(1);
+        let session_id = self.recording_session_id;
+
+        // Open/arm the microphone BEFORE starting heavy GPU model loading so virtual/AI mics
+        // (such as NVIDIA Broadcast) and cold drivers don't stall for 5-10s contending for the GPU.
+        let ready_proxy = self.proxy.clone();
+        let start_state = match self.audio.start(
             self.settings.selected_microphone.as_deref(),
             self.settings.selected_channel,
-            self.settings.mute_while_recording,
+            move || {
+                let _ = ready_proxy.send_event(UserEvent::AudioInputReady {
+                    session_id,
+                    from_timeout: false,
+                });
+            },
         ) {
-            self.engine.cancel_recording(preload_session);
-            self.model_state = prev_model_state;
-            self.notice = Some(NoticeSnapshot {
-                kind: "error".to_string(),
-                message: err,
-            });
-            return;
-        }
+            Ok(state) => state,
+            Err(err) => {
+                self.notice = Some(NoticeSnapshot {
+                    kind: "error".to_string(),
+                    message: err,
+                });
+                return;
+            }
+        };
 
-        self.recording_session_id = self.recording_session_id.wrapping_add(1);
-        self.recording_preload_session = preload_session;
+        self.recording_preload_session = 0;
+        self.recording_model_path = Some(model_path);
         self.recording_started_at = Some(Instant::now());
         self.stopping_tail_pending = false;
         self.dictation_stage = DictationStage::Recording;
         self.hotkey.set_cancel_armed(true);
 
+        match start_state {
+            AudioStartState::Ready => {
+                self.recording_audio_ready = false;
+                self.activate_recording_ready(session_id, false);
+            }
+            AudioStartState::Warming { fallback_timeout } => {
+                self.recording_audio_ready = false;
+                let (cancel_tx, cancel_rx) = mpsc::channel::<()>();
+                self.mic_ready_cancel_tx = Some(cancel_tx);
+                let timeout_proxy = self.proxy.clone();
+                let _ = thread::Builder::new()
+                    .name("hush-mic-ready-timeout".to_string())
+                    .spawn(move || {
+                        if matches!(
+                            cancel_rx.recv_timeout(fallback_timeout),
+                            Err(RecvTimeoutError::Timeout)
+                        ) {
+                            let _ = timeout_proxy.send_event(UserEvent::AudioInputReady {
+                                session_id,
+                                from_timeout: true,
+                            });
+                        }
+                    });
+                self.sync_overlay();
+                self.sync_tray();
+            }
+        }
+    }
+
+    pub fn on_audio_input_ready(&mut self, session_id: u64, from_timeout: bool) {
+        if session_id != self.recording_session_id
+            || self.dictation_stage != DictationStage::Recording
+            || self.recording_audio_ready
+        {
+            return;
+        }
+        self.activate_recording_ready(session_id, from_timeout);
+    }
+
+    fn activate_recording_ready(&mut self, session_id: u64, from_timeout: bool) {
+        self.mic_ready_cancel_tx = None;
+        if from_timeout {
+            tracing::warn!(
+                "Microphone did not produce non-zero audio before readiness timeout; continuing capture"
+            );
+            self.audio.mark_ready_fallback();
+        }
+        self.recording_audio_ready = true;
+
+        // Kick off background ASR model loading now that live audio is flowing from the mic.
+        if self.recording_preload_session == 0
+            && let Some(model_path) = self.recording_model_path.clone()
+        {
+            let preload_session = self
+                .engine
+                .start_recording_preload(model_path.clone(), self.settings.compute_device.clone());
+            self.recording_preload_session = preload_session;
+            if self.model_state.status != "ready" {
+                self.model_state.status = "loading".to_string();
+                self.model_state.filename = model_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(String::from)
+                    .or_else(|| self.settings.selected_model.clone());
+                self.model_state.error = None;
+            }
+        }
+
+        // If system mute is enabled and the start chime uses the default output device,
+        // wait until the start chime finishes before muting so the cue remains audible.
+        let defer_mute_for_chime = self.settings.mute_while_recording
+            && self.settings.audio_feedback
+            && self.settings.audio_feedback_volume > 0.001
+            && self.settings.selected_output_device.is_none();
+
         if self.settings.audio_feedback {
-            play_feedback_chime(
+            let mute_proxy = defer_mute_for_chime.then(|| self.proxy.clone());
+            play_feedback_chime_with_done(
                 self.settings.sound_theme,
                 true,
                 self.settings.audio_feedback_volume,
                 self.settings.selected_output_device.clone(),
+                move || {
+                    if let Some(proxy) = mute_proxy {
+                        let _ = proxy.send_event(UserEvent::ChimeFinished { session_id });
+                    }
+                },
             );
+        }
+
+        if self.settings.mute_while_recording && !defer_mute_for_chime {
+            self.audio.engage_system_mute();
         }
 
         self.sync_overlay();
         self.sync_tray();
     }
 
+    pub fn on_chime_finished(&mut self, session_id: u64) {
+        if session_id == self.recording_session_id
+            && self.dictation_stage == DictationStage::Recording
+            && !self.stopping_tail_pending
+            && self.settings.mute_while_recording
+        {
+            self.audio.engage_system_mute();
+        }
+    }
+
     fn begin_stop_recording(&mut self) {
         let tail_ms = self.settings.extra_recording_buffer_ms;
-        if tail_ms > 0 {
+        if tail_ms > 0 && self.recording_audio_ready {
             self.stopping_tail_pending = true;
             let sid = self.recording_session_id;
             let proxy = self.proxy.clone();
@@ -1349,8 +1476,15 @@ impl Coordinator {
     }
 
     fn finalize_recording_to_transcribe(&mut self) {
+        self.mic_ready_cancel_tx = None;
+        let was_ready = self.recording_audio_ready;
+        self.recording_audio_ready = false;
+        self.recording_model_path = None;
+        self.recording_session_id = self.recording_session_id.wrapping_add(1);
+
         let pcm_16k = self.audio.stop(self.settings.always_on_microphone);
-        if self.settings.audio_feedback {
+        let has_usable_audio = pcm_16k.len() >= (SAMPLE_RATE_HZ as usize / 8);
+        if self.settings.audio_feedback && (was_ready || has_usable_audio) {
             play_feedback_chime(
                 self.settings.sound_theme,
                 false,
@@ -1360,7 +1494,7 @@ impl Coordinator {
         }
 
         let duration_ms = ((pcm_16k.len() as u128 * 1000) / SAMPLE_RATE_HZ as u128) as u64;
-        if pcm_16k.len() < (SAMPLE_RATE_HZ as usize / 8) {
+        if !has_usable_audio {
             self.engine.cancel_recording(self.recording_preload_session);
             self.recording_preload_session = 0;
             self.dictation_stage = DictationStage::Idle;
@@ -1436,8 +1570,12 @@ impl Coordinator {
 
     fn cancel_active_dictation(&mut self) {
         self.stopping_tail_pending = false;
+        self.mic_ready_cancel_tx = None;
+        self.recording_audio_ready = false;
+        self.recording_model_path = None;
         self.retranscribing_id = None;
         if self.dictation_stage == DictationStage::Recording {
+            self.recording_session_id = self.recording_session_id.wrapping_add(1);
             self.audio.abort(self.settings.always_on_microphone);
             self.engine.cancel_recording(self.recording_preload_session);
             self.recording_preload_session = 0;
@@ -1453,7 +1591,13 @@ impl Coordinator {
 
     fn sync_overlay(&self) {
         let mode = match self.dictation_stage {
-            DictationStage::Recording => OverlayMode::Recording,
+            DictationStage::Recording => {
+                if self.recording_audio_ready {
+                    OverlayMode::Recording
+                } else {
+                    OverlayMode::Preparing
+                }
+            }
             DictationStage::Transcribing | DictationStage::Pasting => {
                 if self.model_state.status == "loading" {
                     OverlayMode::LoadingModel
@@ -1696,6 +1840,7 @@ impl Coordinator {
 
     pub fn shutdown(&mut self) {
         self.cancel_active_dictation();
+        self.audio.cancel_startup_warmup();
         if let Some(cancel) = &self.download_cancel {
             cancel.store(true, Ordering::Relaxed);
         }

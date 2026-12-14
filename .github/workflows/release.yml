@@ -105,7 +105,7 @@ jobs:
         shell: pwsh
         run: |
           $toml = Get-Content Cargo.toml -Raw
-          $ver = if ($toml -match '(?m)^version\s*=\s*"([^"]+)"') { $Matches[1] } else { '0.2.1' }
+          $ver = if ($toml -match '(?m)^version\s*=\s*"([^"]+)"') { $Matches[1] } else { '0.2.2' }
           Compress-Archive -Path dist\Hush-Portable\* -DestinationPath "dist\Hush-Portable-$ver-windows-x86_64.zip" -Force
 
       - name: Upload Windows artifacts
@@ -301,7 +301,37 @@ jobs:
           path: release-assets
           merge-multiple: true
 
+      - name: Link latest Android APK when Android build is skipped
+        id: android-link
+        if: needs.build-android.result == 'skipped'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          info="$(gh api "repos/${{ github.repository }}/releases?per_page=30" --jq '
+            [.[] | select(.draft == false and .prerelease == false)
+              | {tag: .tag_name, url: .html_url, apk: (.assets[] | select(.name | endswith(".apk")))}]
+            | first
+            | if . then "\(.tag)\t\(.url)\t\(.apk.name)\t\(.apk.browser_download_url)" else "" end
+          ' || true)"
+          if [[ -n "$info" ]]; then
+            IFS=$'\t' read -r apk_tag apk_rel_url apk_name apk_url <<< "$info"
+            printf '### Android\nAndroid is unchanged in this release — download the latest signed APK (**%s**):\n- [`%s`](%s) ([%s release](%s))\n\n*(Android users on %s are already up to date; no APK asset is duplicated on desktop-only releases so the in-app updater does not prompt to reinstall %s.)*\n' \
+              "$apk_tag" "$apk_name" "$apk_url" "$apk_tag" "$apk_rel_url" "$apk_tag" "$apk_tag" > release-body.md
+            echo "has_body=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_body=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create GitHub Release (with Android link)
+        if: steps.android-link.outputs.has_body == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          body_path: release-body.md
+          generate_release_notes: true
+          files: release-assets/*
+
       - name: Create GitHub Release
+        if: steps.android-link.outputs.has_body != 'true'
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
