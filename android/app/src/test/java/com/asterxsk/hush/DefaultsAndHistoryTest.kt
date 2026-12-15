@@ -30,4 +30,13 @@ class DefaultsAndHistoryTest {
         assertEquals("Standby", resolveIdleStage(hasModels = true, hasLoadedModel = false))
         assertEquals("Ready", resolveIdleStage(hasModels = true, hasLoadedModel = true))
     }
+
+    @Test fun apiKeyMaskingAndRawTextJsonRoundTrip() {
+        assertEquals("gsk_••••cdef", HushSecureStore.maskApiKey("gsk_1234567890abcdef"))
+        assertEquals("••••••••", HushSecureStore.maskApiKey("tiny"))
+        val entry = HistoryEntry("1", "Meet on Wednesday at 5.", 1, 1000, "m", "en", rawText = "um meet at Tuesday no sorry Wednesday at five")
+        val json = entry.json()
+        assertEquals("Meet on Wednesday at 5.", json.getString("text"))
+        assertEquals("um meet at Tuesday no sorry Wednesday at five", json.getString("raw_text"))
+    }
 }

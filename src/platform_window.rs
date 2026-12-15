@@ -9,16 +9,20 @@ mod imp {
 
     use tao::platform::windows::WindowExtWindows;
     use tao::window::Window;
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
     use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallWindowProcW, GWLP_WNDPROC, HTCAPTION, PostMessageW, SC_KEYMENU, SW_RESTORE, SW_SHOW,
-        SW_SHOWNORMAL, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, WM_NCLBUTTONDOWN,
-        WM_SYSCOMMAND, WNDPROC,
+        CallWindowProcW, GWLP_WNDPROC, GetForegroundWindow, GetWindowThreadProcessId, HTCAPTION,
+        PostMessageW, SC_KEYMENU, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SetForegroundWindow,
+        SetWindowLongPtrW, ShowWindow, WM_NCLBUTTONDOWN, WM_SYSCOMMAND, WNDPROC,
     };
-    use windows::core::PCWSTR;
+    use windows::core::{PCWSTR, PWSTR};
 
     static PREV_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 
@@ -121,6 +125,54 @@ mod imp {
             );
         }
     }
+
+    pub fn open_url(url: &str) {
+        let wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+        let verb: Vec<u16> = "open\0".encode_utf16().collect();
+        unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR(verb.as_ptr()),
+                PCWSTR(wide.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+
+    pub fn foreground_app_name() -> Option<String> {
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.0.is_null() {
+                return None;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 {
+                return None;
+            }
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let mut buf = vec![0u16; 512];
+            let mut size = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut size,
+            )
+            .is_ok();
+            let _ = CloseHandle(handle);
+            if !ok || size == 0 {
+                return None;
+            }
+            let full = String::from_utf16_lossy(&buf[..size as usize]);
+            std::path::Path::new(&full)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_string())
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -179,6 +231,14 @@ mod imp {
         let _ = std::fs::create_dir_all(dir);
         let _ = Command::new("open").arg(dir).spawn();
     }
+
+    pub fn open_url(url: &str) {
+        let _ = Command::new("open").arg(url).spawn();
+    }
+
+    pub fn foreground_app_name() -> Option<String> {
+        None
+    }
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -208,6 +268,14 @@ mod imp {
         let _ = std::fs::create_dir_all(dir);
         let _ = Command::new("xdg-open").arg(dir).spawn();
     }
+
+    pub fn open_url(url: &str) {
+        let _ = Command::new("xdg-open").arg(url).spawn();
+    }
+
+    pub fn foreground_app_name() -> Option<String> {
+        None
+    }
 }
 
 pub fn apply_dark_mode(window: &Window, dark: bool) {
@@ -228,4 +296,14 @@ pub fn show_and_focus(window: &Window) {
 
 pub fn open_folder(dir: &Path) {
     imp::open_folder(dir);
+}
+
+pub fn open_url(url: &str) {
+    if url.starts_with("https://") {
+        imp::open_url(url);
+    }
+}
+
+pub fn foreground_app_name() -> Option<String> {
+    imp::foreground_app_name()
 }

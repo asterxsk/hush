@@ -1,9 +1,21 @@
 use hush_core::{
+    cleanup::{
+        CleanupError, CleanupInput, CleanupProvider, CleanupProviderId, CleanupService,
+        CleanupTone, OpenAiCompatProvider, fetch_provider_models, test_cleanup_provider,
+    },
+    cleanup_models::{
+        RECOMMENDED_CLEANUP_MODEL_BYTES, RECOMMENDED_CLEANUP_MODEL_DISPLAY,
+        RECOMMENDED_CLEANUP_MODEL_FILENAME, RECOMMENDED_CLEANUP_MODEL_LICENSE,
+        RECOMMENDED_CLEANUP_MODEL_PUBLISHER, RECOMMENDED_CLEANUP_MODEL_SHA256,
+        RECOMMENDED_CLEANUP_MODEL_URL, build_scribekey_prompt, download_recommended_cleanup_model,
+        sanitize_local_cleanup_output, supports_scribekey_language,
+    },
     engine::{self, InferErr, ModelLoadState},
     history,
     models::{self, DownloadProgress, LoadedModel},
     settings::{ModelUnloadTimeout, Settings},
-    text_cleanup::clean_transcript,
+    stt::transcribe_cloud,
+    text_cleanup::{apply_post_cleanup, clean_transcript, run_rules_cleanup},
 };
 use jni::{
     JNIEnv,
@@ -35,6 +47,12 @@ static RUNTIME: OnceLock<Mutex<Runtime>> = OnceLock::new();
 static ACTIVE: Mutex<Option<CancelToken>> = Mutex::new(None);
 static DOWNLOAD: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 static DOWNLOAD_BUSY: AtomicBool = AtomicBool::new(false);
+static CLEANUP_DOWNLOAD: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+static CLEANUP_DOWNLOAD_BUSY: AtomicBool = AtomicBool::new(false);
+static CLEANUP_SERVICE: OnceLock<CleanupService> = OnceLock::new();
+fn cleanup_service() -> &'static CleanupService {
+    CLEANUP_SERVICE.get_or_init(CleanupService::new)
+}
 fn runtime() -> &'static Mutex<Runtime> {
     RUNTIME.get_or_init(|| Mutex::new(Runtime::default()))
 }
@@ -134,6 +152,9 @@ text_jni!(Java_com_asterxsk_hush_nativebridge_HushNative_initRuntime(env, app: J
 text_jni!(Java_com_asterxsk_hush_nativebridge_HushNative_getRecommendedModelInfo(env) {
     Ok(json!({"filename":models::RECOMMENDED_MODEL_FILENAME,"display_name":models::RECOMMENDED_MODEL_DISPLAY,"url":models::RECOMMENDED_MODEL_URL,"size_bytes":models::RECOMMENDED_MODEL_BYTES,"sha256":models::RECOMMENDED_MODEL_SHA256}).to_string())
 });
+text_jni!(Java_com_asterxsk_hush_nativebridge_HushNative_getRecommendedCleanupModelInfo(env) {
+    Ok(json!({"filename":RECOMMENDED_CLEANUP_MODEL_FILENAME,"display_name":RECOMMENDED_CLEANUP_MODEL_DISPLAY,"publisher":RECOMMENDED_CLEANUP_MODEL_PUBLISHER,"license":RECOMMENDED_CLEANUP_MODEL_LICENSE,"url":RECOMMENDED_CLEANUP_MODEL_URL,"size_bytes":RECOMMENDED_CLEANUP_MODEL_BYTES,"sha256":RECOMMENDED_CLEANUP_MODEL_SHA256}).to_string())
+});
 text_jni!(Java_com_asterxsk_hush_nativebridge_HushNative_scanModels(env, dir:JString) {
     Ok(serde_json::to_string(&models::scan_models_dir(&PathBuf::from(string(&mut env,dir)?))).map_err(|e|e.to_string())?)
 });
@@ -148,6 +169,128 @@ text_jni!(Java_com_asterxsk_hush_nativebridge_HushNative_getModelState(env) {
 });
 text_jni!(Java_com_asterxsk_hush_nativebridge_HushNative_cleanTranscript(env, raw:JString, config:JString) {
     Ok(clean_transcript(&string(&mut env,raw)?, &settings(&string(&mut env,config)?)?))
+});
+text_jni!(Java_com_asterxsk_hush_nativebridge_HushNative_runRulesCleanup(env, raw:JString, config:JString) {
+    Ok(run_rules_cleanup(&string(&mut env,raw)?, &settings(&string(&mut env,config)?)?))
+});
+text_jni!(Java_com_asterxsk_hush_nativebridge_HushNative_buildLocalCleanupPrompt(env, raw:JString, lang:JString, app:JString, tone:JString) {
+    let raw_s = string(&mut env, raw)?;
+    let lang_s = if lang.is_null() { None } else { Some(string(&mut env, lang)?).filter(|s| !s.trim().is_empty()) };
+    let app_s = if app.is_null() { None } else { Some(string(&mut env, app)?).filter(|s| !s.trim().is_empty()) };
+    let tone_s = string(&mut env, tone)?;
+    let parsed_tone = match tone_s.trim().to_ascii_lowercase().as_str() {
+        "casual" => CleanupTone::Casual,
+        "formal" => CleanupTone::Formal,
+        _ => CleanupTone::Neutral,
+    };
+    if !supports_scribekey_language(lang_s.as_deref(), &raw_s) {
+        return Ok(json!({"ok":true,"supported":false,"prompt":""}).to_string());
+    }
+    let input = CleanupInput {
+        transcript: raw_s,
+        app_name: app_s,
+        field_text: None,
+        language: lang_s,
+        tone: parsed_tone,
+    };
+    Ok(json!({"ok":true,"supported":true,"prompt":build_scribekey_prompt(&input)}).to_string())
+});
+text_jni!(Java_com_asterxsk_hush_nativebridge_HushNative_sanitizeLocalCleanup(env, raw_output:JString, config:JString) {
+    let sanitized = sanitize_local_cleanup_output(&string(&mut env, raw_output)?);
+    let cfg = settings(&string(&mut env, config)?)?;
+    Ok(apply_post_cleanup(&sanitized, &cfg))
+});
+text_jni!(Java_com_asterxsk_hush_nativebridge_HushNative_cleanWithCloud(env, raw:JString, lang:JString, app:JString, config:JString, keys:JString) {
+    let raw_s = string(&mut env, raw)?;
+    let lang_s = if lang.is_null() { None } else { Some(string(&mut env, lang)?).filter(|s| !s.trim().is_empty()) };
+    let app_s = if app.is_null() { None } else { Some(string(&mut env, app)?).filter(|s| !s.trim().is_empty()) };
+    let cfg = settings(&string(&mut env, config)?)?;
+    let keys_map: std::collections::HashMap<String, String> = serde_json::from_str(&string(&mut env, keys)?).unwrap_or_default();
+    let cancel = CancelToken::new();
+    {
+        let mut active = ACTIVE.lock().map_err(|e| e.to_string())?;
+        *active = Some(cancel.clone());
+    }
+    let _guard = ActiveGuard;
+    let providers: Vec<Box<dyn CleanupProvider>> = cfg
+        .cleanup
+        .providers
+        .iter()
+        .filter(|p| p.enabled)
+        .filter_map(|p| {
+            let key = keys_map.get(p.id.secret_key_name())?.trim().to_string();
+            if key.is_empty() { return None; }
+            Some(Box::new(OpenAiCompatProvider::new(p.id, key, p.model.clone())) as Box<dyn CleanupProvider>)
+        })
+        .collect();
+    let input = CleanupInput {
+        transcript: raw_s,
+        app_name: app_s,
+        field_text: None,
+        language: lang_s,
+        tone: cfg.cleanup.tone,
+    };
+    let timeout = std::time::Duration::from_millis(cfg.cleanup.timeout_ms.clamp(500, 30_000));
+    match cleanup_service().run_cloud_with_providers(&input, &providers, timeout, &cancel, cfg.filler_word_removal_enabled) {
+        Ok(outcome) => {
+            let final_text = apply_post_cleanup(&outcome.text, &cfg);
+            Ok(json!({"ok":true,"text":final_text,"used_provider":outcome.used_provider,"notice":outcome.notice}).to_string())
+        }
+        Err(CleanupError::Cancelled) => Ok(json!({"ok":false,"cancelled":true,"error":"Cleanup cancelled"}).to_string()),
+        Err(err) => Ok(json!({"ok":false,"cancelled":false,"error":err.display_message()}).to_string()),
+    }
+});
+text_jni!(Java_com_asterxsk_hush_nativebridge_HushNative_fetchProviderModels(env, provider:JString, api_key:JString) {
+    let provider_s = string(&mut env, provider)?;
+    let key_s = string(&mut env, api_key)?;
+    let pid = CleanupProviderId::parse(&provider_s).ok_or_else(|| "Unsupported provider".to_string())?;
+    match fetch_provider_models(pid, &key_s) {
+        Ok(models) => Ok(json!({"ok":true,"models":models}).to_string()),
+        Err(err) => Ok(json!({"ok":false,"error":err}).to_string()),
+    }
+});
+text_jni!(Java_com_asterxsk_hush_nativebridge_HushNative_testCleanupProvider(env, provider:JString, api_key:JString, model:JString, timeout_ms:jlong) {
+    let provider_s = string(&mut env, provider)?;
+    let key_s = string(&mut env, api_key)?;
+    let model_s = string(&mut env, model)?;
+    let pid = CleanupProviderId::parse(&provider_s).ok_or_else(|| "Unsupported provider".to_string())?;
+    let res = test_cleanup_provider(pid, key_s, model_s, timeout_ms.max(1000) as u64);
+    Ok(serde_json::to_string(&res).map_err(|e| e.to_string())?)
+});
+text_jni!(Java_com_asterxsk_hush_nativebridge_HushNative_transcribeCloudPcm(env, audio:JFloatArray, config:JString, api_key:JString) {
+    let audio = pcm(&env, &audio)?;
+    if audio.iter().any(|v| !v.is_finite()) { return Err("PCM contains non-finite samples".into()); }
+    let cfg = settings(&string(&mut env, config)?)?;
+    let key = string(&mut env, api_key)?;
+    let cancel = CancelToken::new();
+    {
+        let mut active = ACTIVE.lock().map_err(|e| e.to_string())?;
+        if active.is_some() { return Err("Transcription already active".into()); }
+        *active = Some(cancel.clone());
+    }
+    let _guard = ActiveGuard;
+    let filtered = {
+        let rt = runtime().lock().map_err(|e| e.to_string())?;
+        if cfg.vad_enabled {
+            engine::extract_speech_pcm(&audio, rt.vad.as_ref(), &cancel)
+        } else {
+            Some(audio)
+        }
+    };
+    if cancel.is_cancelled() {
+        return Ok(json!({"ok":false,"cancelled":true,"error":"Transcription cancelled"}).to_string());
+    }
+    let Some(speech) = filtered else {
+        return Ok(json!({"ok":true,"raw_text":"","cleaned_text":"","model_name":cfg.stt_provider.model_label(),"language":serde_json::Value::Null}).to_string());
+    };
+    match transcribe_cloud(cfg.stt_provider, &key, &speech, &cfg.selected_language, cfg.translate_to_english, &cfg.custom_words, &cancel) {
+        Ok((raw, language, model_name)) => {
+            let cleaned = run_rules_cleanup(&raw, &cfg);
+            Ok(json!({"ok":true,"raw_text":raw,"cleaned_text":cleaned,"model_name":model_name,"language":language}).to_string())
+        }
+        Err(CleanupError::Cancelled) => Ok(json!({"ok":false,"cancelled":true,"error":"Transcription cancelled"}).to_string()),
+        Err(err) => Ok(json!({"ok":false,"cancelled":false,"error":err.display_message()}).to_string()),
+    }
 });
 struct ActiveGuard;
 impl Drop for ActiveGuard {
@@ -222,6 +365,44 @@ macro_rules! bool_jni {
         }
     }
 }
+struct CleanupDownloadGuard;
+impl Drop for CleanupDownloadGuard {
+    fn drop(&mut self) {
+        CLEANUP_DOWNLOAD_BUSY.store(false, Ordering::Release);
+    }
+}
+text_jni!(Java_com_asterxsk_hush_nativebridge_HushNative_downloadCleanupModel(env, dir:JString, listener:JObject) {
+    let dir=PathBuf::from(string(&mut env,dir)?);
+    if CLEANUP_DOWNLOAD_BUSY.swap(true,Ordering::AcqRel) { return Err("Cleanup download already active".into()); }
+    let _guard=CleanupDownloadGuard;
+    let cancel=CLEANUP_DOWNLOAD.get_or_init(||Arc::new(AtomicBool::new(false))).clone(); cancel.store(false,Ordering::Relaxed);
+    let mut result=Err("Download did not finish".to_string());
+    download_recommended_cleanup_model(dir,cancel.clone(),|progress|match progress {
+        DownloadProgress::Done(r)=>result=r,
+        DownloadProgress::Tick{received,total,bytes_per_sec,stage}=>{
+            if !listener.is_null() {
+                let call=env.with_local_frame(4,|env| {
+                    let stage=JObject::from(env.new_string(stage)?);
+                    env.call_method(&listener,"onProgress","(JJJLjava/lang/String;)V",
+                        &[JValue::Long(received as i64),JValue::Long(total as i64),JValue::Long(bytes_per_sec as i64),JValue::Object(&stage)])?;
+                    Ok::<(),jni::errors::Error>(())
+                });
+                if call.is_err() { let _=env.exception_clear(); cancel.store(true,Ordering::Relaxed); }
+            }
+        }
+    });
+    Ok(match result { Ok(path)=>json!({"ok":true,"path":path,"filename":RECOMMENDED_CLEANUP_MODEL_FILENAME}),
+        Err(e)=>json!({"ok":false,"cancelled":cancel.load(Ordering::Relaxed),"error":e}) }.to_string())
+});
+bool_jni!(Java_com_asterxsk_hush_nativebridge_HushNative_cancelCleanupDownload(env) {
+    CLEANUP_DOWNLOAD.get_or_init(||Arc::new(AtomicBool::new(false))).store(true,Ordering::Relaxed); Ok(())
+});
+bool_jni!(Java_com_asterxsk_hush_nativebridge_HushNative_resetCleanupProviderState(env, provider:JString) {
+    if let Some(pid) = CleanupProviderId::parse(&string(&mut env, provider)?) {
+        cleanup_service().reset_provider_state(pid);
+    }
+    Ok(())
+});
 bool_jni!(Java_com_asterxsk_hush_nativebridge_HushNative_unloadModel(env) {
     unload(&mut *runtime().lock().map_err(|e|e.to_string())?); Ok(())
 });

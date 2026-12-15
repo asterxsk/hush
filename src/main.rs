@@ -7,11 +7,13 @@ mod coordinator;
 mod engine;
 mod history;
 mod hotkey;
+mod local_cleanup;
 mod models;
 mod overlay;
 mod paste;
 mod paths;
 mod platform_window;
+mod secrets;
 mod settings;
 mod single_instance;
 mod text_cleanup;
@@ -228,6 +230,22 @@ fn main() {
             }
             Event::UserEvent(UserEvent::PasteFinished(outcome)) => {
                 coordinator.on_paste_finished(outcome);
+                need_snapshot = true;
+            }
+            Event::UserEvent(UserEvent::CleanupDone(done)) => {
+                coordinator.on_cleanup_done(done);
+                need_snapshot = true;
+            }
+            Event::UserEvent(UserEvent::CleanupCancelled { request_id }) => {
+                coordinator.on_cleanup_cancelled(request_id);
+                need_snapshot = true;
+            }
+            Event::UserEvent(UserEvent::ProviderModelsFetched { provider, result }) => {
+                coordinator.on_provider_models_fetched(provider, result);
+                need_snapshot = true;
+            }
+            Event::UserEvent(UserEvent::CleanupTestDone(result)) => {
+                coordinator.on_cleanup_test_done(result);
                 need_snapshot = true;
             }
             Event::UserEvent(UserEvent::UpdateCheckDone(result)) => {

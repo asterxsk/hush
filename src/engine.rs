@@ -11,6 +11,9 @@ use transcribe_engine::{
     SessionOptions, Task, TimestampKind, VadOptions, VadSessionOptions,
 };
 
+use hush_core::cleanup::CleanupError;
+use hush_core::stt::{SttProvider, transcribe_cloud};
+
 use crate::history::SAMPLE_RATE_HZ;
 use crate::models::{LoadedModel, load_model_sync};
 use crate::settings::{ModelUnloadTimeout, Settings};
@@ -64,6 +67,7 @@ pub enum EngineCmd {
         duration_ms: u64,
         settings: Box<Settings>,
         model_path: Option<PathBuf>,
+        stt_api_key: Option<String>,
         cancel: CancelToken,
     },
     Shutdown,
@@ -277,11 +281,72 @@ impl EngineHandle {
                             duration_ms,
                             settings,
                             model_path,
+                            stt_api_key,
                             cancel,
                         }) => {
                             recording_active = false;
                             if cancel.is_cancelled() {
                                 let _ = event_tx.send(EngineEvent::TranscribeCancelled { request_id });
+                                wake();
+                                continue;
+                            }
+
+                            if settings.stt_provider != SttProvider::Local {
+                                let speech_pcm = if settings.vad_enabled {
+                                    extract_speech_pcm(&pcm_16k, vad_model.as_ref(), &cancel)
+                                } else {
+                                    Some(pcm_16k.clone())
+                                };
+                                if cancel.is_cancelled() {
+                                    let _ = event_tx.send(EngineEvent::TranscribeCancelled { request_id });
+                                    wake();
+                                    continue;
+                                }
+                                let Some(filtered_pcm) = speech_pcm else {
+                                    let _ = event_tx.send(EngineEvent::TranscribeDone {
+                                        request_id,
+                                        retranscribe_history_id,
+                                        pcm_16k,
+                                        duration_ms,
+                                        model_name: settings.stt_provider.model_label().to_string(),
+                                        language: None,
+                                        raw_text: String::new(),
+                                    });
+                                    wake();
+                                    continue;
+                                };
+                                let api_key = stt_api_key.unwrap_or_default();
+                                match transcribe_cloud(
+                                    settings.stt_provider,
+                                    &api_key,
+                                    &filtered_pcm,
+                                    &settings.selected_language,
+                                    settings.translate_to_english,
+                                    &settings.custom_words,
+                                    &cancel,
+                                ) {
+                                    Ok((raw_text, language, model_name)) => {
+                                        let _ = event_tx.send(EngineEvent::TranscribeDone {
+                                            request_id,
+                                            retranscribe_history_id,
+                                            pcm_16k,
+                                            duration_ms,
+                                            model_name,
+                                            language,
+                                            raw_text,
+                                        });
+                                    }
+                                    Err(CleanupError::Cancelled) => {
+                                        let _ = event_tx.send(EngineEvent::TranscribeCancelled { request_id });
+                                    }
+                                    Err(err) => {
+                                        let _ = event_tx.send(EngineEvent::TranscribeFailed {
+                                            request_id,
+                                            retranscribe_history_id,
+                                            error: err.display_message(),
+                                        });
+                                    }
+                                }
                                 wake();
                                 continue;
                             }

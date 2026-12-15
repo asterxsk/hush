@@ -154,7 +154,32 @@ try {
         return
     }
 
-    # 6. Build Hush release executable
+    # 6. Build stripped local llama.cpp cleanup worker (hush-cleanup.exe)
+    $llamaCommit = '4c1a0af40d88c7fbb3b15c85bf2e8016d1d5b64c'
+    $llamaNativeDir = Join-Path $PSScriptRoot 'target\native'
+    New-Item -ItemType Directory -Force $llamaNativeDir | Out-Null
+    $llamaTar = Join-Path $llamaNativeDir "llama-$llamaCommit.tar.gz"
+    $llamaSrc = Join-Path $llamaNativeDir "llama.cpp-$llamaCommit"
+    if (-not (Test-Path -LiteralPath $llamaSrc)) {
+        if (-not (Test-Path -LiteralPath $llamaTar)) {
+            Write-Output 'Downloading pinned llama.cpp source for hush-cleanup...'
+            Invoke-WebRequest "https://github.com/ggml-org/llama.cpp/archive/$llamaCommit.tar.gz" -OutFile $llamaTar
+        }
+        & tar -xzf $llamaTar -C $llamaNativeDir
+        if ($LASTEXITCODE -ne 0) { throw 'Failed extracting llama.cpp archive.' }
+    }
+    $cleanupBuildDir = Join-Path $llamaNativeDir 'cleanup-win-build'
+    $cleanupExe = Join-Path $cleanupBuildDir 'hush-cleanup.exe'
+    & cmake -S (Join-Path $PSScriptRoot 'native\hush-cleanup') -B $cleanupBuildDir -G Ninja `
+        -DCMAKE_BUILD_TYPE=Release `
+        "-DLLAMA_SRC_DIR=$llamaSrc" `
+        -DCMAKE_C_COMPILER=gcc `
+        -DCMAKE_CXX_COMPILER=g++
+    if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed for hush-cleanup.' }
+    & cmake --build $cleanupBuildDir --parallel 4
+    if ($LASTEXITCODE -ne 0) { throw 'Build failed for hush-cleanup.' }
+
+    # 7. Build Hush release executable
     & cargo +stable-x86_64-pc-windows-gnu build --release --features dynamic-backends -p hush
     if ($LASTEXITCODE -ne 0) { throw "hush build failed ($LASTEXITCODE)" }
 
@@ -165,6 +190,7 @@ try {
     New-Item -ItemType Directory -Force $portableDir, (Join-Path $portableDir 'models'), (Join-Path $portableDir 'licenses') | Out-Null
 
     Copy-Item (Join-Path $PSScriptRoot 'target\release\hush.exe') -Destination $portableDir -Force
+    Copy-Item -LiteralPath $cleanupExe -Destination $portableDir -Force
     Copy-Item (Join-Path $vkPrefix 'bin\*.dll') -Destination $portableDir -Force
     Copy-Item -LiteralPath $wv2Loader.FullName -Destination (Join-Path $portableDir 'WebView2Loader.dll') -Force
     Copy-Item -LiteralPath $vadPath -Destination (Join-Path $portableDir 'models\silero-vad-v6.2-F32.gguf') -Force
@@ -173,6 +199,7 @@ try {
     }
 
     # Also stage runtime DLLs next to target\release\hush.exe for direct local inspection
+    Copy-Item -LiteralPath $cleanupExe -Destination (Join-Path $PSScriptRoot 'target\release') -Force
     Copy-Item (Join-Path $vkPrefix 'bin\*.dll') -Destination (Join-Path $PSScriptRoot 'target\release') -Force
     Copy-Item -LiteralPath $wv2Loader.FullName -Destination (Join-Path $PSScriptRoot 'target\release\WebView2Loader.dll') -Force
 

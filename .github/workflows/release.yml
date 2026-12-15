@@ -52,7 +52,7 @@ jobs:
             exit 0
           fi
 
-          changed="$(git diff --name-only "$prev_tag" HEAD -- android/ crates/hush-android/ crates/hush-core/ build-android.sh || true)"
+          changed="$(git diff --name-only "$prev_tag" HEAD -- android/ crates/hush-android/ crates/hush-core/ native/hush-cleanup/ build-android.sh || true)"
           if [[ -n "$changed" ]]; then
             echo "Android-relevant changes detected since $prev_tag:"
             echo "$changed"
@@ -105,7 +105,7 @@ jobs:
         shell: pwsh
         run: |
           $toml = Get-Content Cargo.toml -Raw
-          $ver = if ($toml -match '(?m)^version\s*=\s*"([^"]+)"') { $Matches[1] } else { '0.2.2' }
+          $ver = if ($toml -match '(?m)^version\s*=\s*"([^"]+)"') { $Matches[1] } else { '0.2.3' }
           Compress-Archive -Path dist\Hush-Portable\* -DestinationPath "dist\Hush-Portable-$ver-windows-x86_64.zip" -Force
 
       - name: Upload Windows artifacts
@@ -177,7 +177,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            build-essential pkg-config \
+            build-essential cmake pkg-config \
             libgtk-3-dev libwebkit2gtk-4.1-dev \
             libayatana-appindicator3-dev \
             libasound2-dev libx11-dev curl tar

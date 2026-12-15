@@ -2,6 +2,9 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::cleanup::CleanupSettings;
+use crate::stt::SttProvider;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ShortcutActivation {
@@ -169,6 +172,8 @@ pub struct Settings {
     pub paste_delay_after_ms: u64,
     pub theme: ThemeMode,
     pub log_level: LogLevel,
+    pub stt_provider: SttProvider,
+    pub cleanup: CleanupSettings,
 }
 
 impl Default for Settings {
@@ -223,6 +228,8 @@ impl Default for Settings {
             paste_delay_after_ms: 200,
             theme: ThemeMode::Dark,
             log_level: LogLevel::Info,
+            stt_provider: SttProvider::Local,
+            cleanup: CleanupSettings::default(),
         }
     }
 }

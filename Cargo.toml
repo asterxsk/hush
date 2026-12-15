@@ -1,6 +1,6 @@
 [package]
 name = "hush"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 description = "Private local speech-to-text dictation app powered by ggml and transcribe.cpp"
 license = "MIT"
@@ -21,6 +21,8 @@ chrono = { version = "0.4", features = ["serde"] }
 cpal = "0.18"
 directories = "6.0"
 hound = "3.5"
+hush-core = { path = "crates/hush-core" }
+keyring = "4.2.0"
 num_cpus = "1.17"
 rfd = "0.15"
 serde = { version = "1.0", features = ["derive"] }

@@ -66,7 +66,7 @@ case "$TARGET_ARCH" in
 esac
 
 APP_VERSION="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)"/\1/p' Cargo.toml | head -n 1)"
-APP_VERSION="${APP_VERSION:-0.2.2}"
+APP_VERSION="${APP_VERSION:-0.2.3}"
 
 echo "==> Building Hush v${APP_VERSION} for macOS (${TARGET_ARCH} / ${RUST_TARGET})"
 
@@ -108,6 +108,26 @@ if [[ "$CHECK_ONLY" == "true" ]]; then
     exit 0
 fi
 
+echo "==> Compiling stripped hush-cleanup worker (${TARGET_ARCH})..."
+LLAMA_COMMIT="4c1a0af40d88c7fbb3b15c85bf2e8016d1d5b64c"
+LLAMA_DIR="target/native"
+LLAMA_TAR="${LLAMA_DIR}/llama-${LLAMA_COMMIT}.tar.gz"
+LLAMA_SRC="${LLAMA_DIR}/llama.cpp-${LLAMA_COMMIT}"
+mkdir -p "$LLAMA_DIR"
+if [[ ! -d "$LLAMA_SRC" ]]; then
+    if [[ ! -f "$LLAMA_TAR" ]]; then
+        curl -fsSL "https://github.com/ggml-org/llama.cpp/archive/${LLAMA_COMMIT}.tar.gz" -o "$LLAMA_TAR"
+    fi
+    tar -xzf "$LLAMA_TAR" -C "$LLAMA_DIR"
+fi
+CLEANUP_BUILD="target/native/cleanup-macos-${TARGET_ARCH}"
+cmake -S native/hush-cleanup -B "$CLEANUP_BUILD" \
+    -DCMAKE_BUILD_TYPE=Release \
+    "-DCMAKE_OSX_ARCHITECTURES=${TARGET_ARCH}" \
+    "-DLLAMA_SRC_DIR=${SCRIPT_DIR}/${LLAMA_SRC}"
+cmake --build "$CLEANUP_BUILD" --parallel "$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+CLEANUP_BIN="${CLEANUP_BUILD}/hush-cleanup"
+
 echo "==> Compiling Rust release binary (${RUST_TARGET})..."
 cargo build --release "${CARGO_ARGS[@]}" -p hush
 BIN_PATH="target/${RUST_TARGET}/release/hush"
@@ -144,6 +164,8 @@ mkdir -p \
 
 cp "$BIN_PATH" "${APP_BUNDLE}/Contents/MacOS/hush"
 chmod +x "${APP_BUNDLE}/Contents/MacOS/hush"
+cp "$CLEANUP_BIN" "${APP_BUNDLE}/Contents/Resources/hush-cleanup"
+chmod +x "${APP_BUNDLE}/Contents/Resources/hush-cleanup"
 cp "$ICNS_PATH" "${APP_BUNDLE}/Contents/Resources/Hush.icns"
 cp "$VAD_PATH" "${APP_BUNDLE}/Contents/Resources/models/silero-vad-v6.2-F32.gguf"
 cp "installer/macos/uninstall.sh" "${APP_BUNDLE}/Contents/Resources/uninstall.sh"

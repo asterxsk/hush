@@ -28,6 +28,52 @@ export type RecordingRetention =
   | "never";
 export type ThemeMode = "dark" | "light" | "system";
 export type LogLevel = "error" | "warn" | "info" | "debug";
+export type SttProvider = "local" | "groq" | "grok";
+export type CleanupMode = "off" | "rules" | "local" | "cloud";
+export type CleanupTone = "neutral" | "casual" | "formal";
+export type CleanupProviderId = "groq" | "cerebras" | "gemini";
+
+export interface CleanupProviderConfig {
+  id: CleanupProviderId;
+  enabled: boolean;
+  model: string;
+}
+
+export interface CleanupSettings {
+  mode: CleanupMode;
+  local_model: string | null;
+  providers: CleanupProviderConfig[];
+  local_fallback: boolean;
+  timeout_ms: number;
+  tone: CleanupTone;
+}
+
+export interface ApiKeyStatus {
+  has_key: boolean;
+  masked: string | null;
+  storage: "keychain" | "file" | "none" | string;
+}
+
+export interface CleanupModelInfo {
+  filename: string;
+  display_name: string;
+  publisher: string;
+  license: string;
+  url: string;
+  size_bytes: number;
+  sha256: string;
+  installed: boolean;
+  path: string | null;
+}
+
+export interface TestProviderResult {
+  provider: string;
+  ok: boolean;
+  output: string | null;
+  latency_ms: number;
+  rate_limited: boolean;
+  error: string | null;
+}
 
 export interface HushSettings {
   transcribe_shortcut: string;
@@ -73,6 +119,8 @@ export interface HushSettings {
   paste_delay_after_ms: number;
   theme: ThemeMode;
   log_level: LogLevel;
+  stt_provider: SttProvider;
+  cleanup: CleanupSettings;
 }
 
 export interface DiscoveredModel {
@@ -110,6 +158,7 @@ export interface HistoryEntry {
   model_name: string;
   language: string | null;
   text: string;
+  raw_text?: string | null;
   audio_file: string | null;
   audio_exists: boolean;
   starred: boolean;
@@ -193,6 +242,15 @@ export interface HushSnapshot {
   update?: UpdateState;
   recommended_model_present: boolean;
   handy_model_path: string | null;
+  api_keys: Record<string, ApiKeyStatus>;
+  cleanup_model: CleanupModelInfo;
+  cleanup_binary_available: boolean;
+  cleanup_download: DownloadState;
+  provider_models: Record<string, string[]>;
+  provider_models_loading: Record<string, boolean>;
+  provider_models_error: Record<string, string>;
+  cleanup_test_result: TestProviderResult | null;
+  cleanup_testing_provider: string | null;
   notice: { kind: "info" | "warning" | "error" | "success"; message: string } | null;
   paths: {
     app_data_dir: string;

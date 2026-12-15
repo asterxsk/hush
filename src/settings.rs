@@ -3,6 +3,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+pub use hush_core::cleanup::{CleanupMode, CleanupSettings};
+pub use hush_core::stt::SttProvider;
+
 use crate::paths::AppPaths;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,6 +183,8 @@ pub struct Settings {
     pub paste_delay_after_ms: u64,
     pub theme: ThemeMode,
     pub log_level: LogLevel,
+    pub stt_provider: SttProvider,
+    pub cleanup: CleanupSettings,
 }
 
 impl Default for Settings {
@@ -236,6 +241,8 @@ impl Default for Settings {
             paste_delay_after_ms: 200,
             theme: ThemeMode::Dark,
             log_level: LogLevel::Info,
+            stt_provider: SttProvider::Local,
+            cleanup: CleanupSettings::default(),
         }
     }
 }
@@ -318,6 +325,7 @@ impl Settings {
         self.extra_recording_buffer_ms = self.extra_recording_buffer_ms.clamp(0, 1000);
         self.paste_delay_ms = self.paste_delay_ms.clamp(0, 500);
         self.paste_delay_after_ms = self.paste_delay_after_ms.clamp(0, 1000);
+        self.cleanup.sanitize();
     }
 
     pub fn apply_patch(&mut self, patch: &serde_json::Map<String, serde_json::Value>) -> Result<(), String> {

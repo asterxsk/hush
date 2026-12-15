@@ -1,8 +1,12 @@
 import {
   CheckCircle2,
+  Cloud,
+  Cpu,
   Download,
+  ExternalLink,
   FolderOpen,
   HardDriveDownload,
+  KeyRound,
   RefreshCw,
   Sparkles,
 } from "lucide-react";
@@ -56,15 +60,36 @@ export function OnboardingView({
   onPatchSettings,
 }: OnboardingViewProps): React.ReactElement {
   const [step, setStep] = useState<1 | 2>(1);
-  const { settings, models, compute_devices, download } = snapshot;
+  const [groqKeyDraft, setGroqKeyDraft] = useState("");
+  const { settings, models, compute_devices, download, cleanup_model, cleanup_download, api_keys } = snapshot;
   const platform = snapshot.platform ?? "windows";
   const osName = platform === "macos" ? "macOS" : platform === "linux" ? "Linux" : "Windows";
   const gpuBackend = platform === "macos" ? "Metal" : "Vulkan";
   const trayLabel = platform === "macos" ? "Menu Bar" : "System Tray";
 
   const hasModels = models.length > 0;
+  const hasGroqKey = Boolean(api_keys?.groq?.has_key);
+  const isGroqMode = settings.stt_provider === "groq";
   const activeModel =
     models.find((m) => m.filename === settings.selected_model) ?? models[0];
+
+  const cleanupDlPct =
+    cleanup_download.total_bytes > 0
+      ? Math.min(
+          100,
+          Math.round(
+            (cleanup_download.received_bytes / cleanup_download.total_bytes) *
+              100,
+          ),
+        )
+      : 0;
+
+  const saveGroqKey = () => {
+    const trimmed = groqKeyDraft.trim();
+    if (!trimmed) return;
+    postIpc("setProviderApiKey", { provider: "groq", apiKey: trimmed });
+    setGroqKeyDraft("");
+  };
 
   const transferPct =
     download.total_bytes > 0
@@ -134,21 +159,132 @@ export function OnboardingView({
               <div className="space-y-1.5">
                 <div className="flex items-center gap-2">
                   <h1 className="text-lg font-semibold tracking-tight text-foreground">
-                    Choose your speech model
+                    Choose how Hush runs — both options are free
                   </h1>
-                  <Badge variant="info" size="sm">
-                    <Sparkles className="size-3" />
-                    Recommended
-                  </Badge>
                 </div>
                 <p className="text-xs leading-relaxed text-muted-foreground">
-                  Download Fluid Speech Pro Q8_0 from Hugging Face for fast local
-                  GPU dictation, point Hush to an existing GGUF models folder, or
-                  skip for now.
+                  Run 100% locally on your device (recommended for privacy and best accuracy), or use a free Groq API key with zero model download.
                 </p>
               </div>
 
-              <div className="rounded-xl border border-border bg-card p-4 space-y-4">
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <button
+                  type="button"
+                  onClick={() => onPatchSettings({ stt_provider: "local" })}
+                  className={cn(
+                    "flex flex-col items-start gap-1.5 rounded-xl border p-3.5 text-left transition-colors",
+                    !isGroqMode
+                      ? "border-primary bg-primary/10"
+                      : "border-border bg-card hover:bg-accent/50",
+                  )}
+                >
+                  <div className="flex w-full items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-sm font-medium text-foreground">
+                      <Cpu className="size-4" />
+                      Local Mode
+                    </span>
+                    <Badge variant="info" size="sm">
+                      <Sparkles className="size-3" />
+                      Recommended
+                    </Badge>
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    Free &amp; 100% private. Fluid Speech Pro runs offline on your GPU/CPU with optional ScribeKey Fast local cleanup.
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    onPatchSettings({
+                      stt_provider: "groq",
+                      cleanup: { ...settings.cleanup, mode: "cloud" },
+                    })
+                  }
+                  className={cn(
+                    "flex flex-col items-start gap-1.5 rounded-xl border p-3.5 text-left transition-colors",
+                    isGroqMode
+                      ? "border-primary bg-primary/10"
+                      : "border-border bg-card hover:bg-accent/50",
+                  )}
+                >
+                  <div className="flex w-full items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-sm font-medium text-foreground">
+                      <Cloud className="size-4" />
+                      Groq API Key
+                    </span>
+                    <Badge variant="outline" size="sm">
+                      Free · No Card
+                    </Badge>
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    Zero model download. Uses Groq&apos;s free tier (~8 hrs/day Whisper STT + free Llama 3.3 70B cleanup).
+                  </p>
+                </button>
+              </div>
+
+              {isGroqMode ? (
+                <div className="rounded-xl border border-border bg-card p-4 space-y-3.5">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="space-y-0.5">
+                      <div className="font-medium text-sm text-foreground">
+                        Groq Free API Key
+                      </div>
+                      <div className="text-xs text-muted-foreground">
+                        One free key from console.groq.com/keys powers both Whisper transcription and Llama 3.3 70B cleanup.
+                      </div>
+                    </div>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() =>
+                        postIpc("openExternalUrl", {
+                          url: "https://console.groq.com/keys",
+                        })
+                      }
+                    >
+                      Get Free Key
+                      <ExternalLink className="size-3.5" />
+                    </Button>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <Input
+                      type="password"
+                      value={groqKeyDraft}
+                      onChange={(e) => setGroqKeyDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          saveGroqKey();
+                        }
+                      }}
+                      placeholder={api_keys?.groq?.masked ?? "gsk_…"}
+                      className="font-mono text-xs"
+                    />
+                    <Button
+                      size="sm"
+                      disabled={!groqKeyDraft.trim()}
+                      onClick={saveGroqKey}
+                    >
+                      <KeyRound className="size-3.5" />
+                      Save Key
+                    </Button>
+                  </div>
+
+                  {hasGroqKey && (
+                    <Alert variant="success">
+                      <CheckCircle2 className="size-4" />
+                      <AlertTitle>Groq API key saved securely</AlertTitle>
+                      <AlertDescription>
+                        Stored in your system credential store ({api_keys.groq.masked}). Ready for Whisper STT and cloud cleanup.
+                      </AlertDescription>
+                    </Alert>
+                  )}
+                </div>
+              ) : (
+                <>
+                  <div className="rounded-xl border border-border bg-card p-4 space-y-4">
                 <div className="flex items-start justify-between gap-3">
                   <div className="space-y-0.5">
                     <div className="font-medium text-sm text-foreground">
@@ -245,6 +381,55 @@ export function OnboardingView({
                   </Alert>
                 )}
               </div>
+
+              <div className="rounded-xl border border-border bg-card p-4 space-y-3">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="space-y-0.5">
+                    <div className="flex items-center gap-2">
+                      <span className="font-medium text-sm text-foreground">
+                        Optional: {cleanup_model.display_name} Cleanup
+                      </span>
+                      <Badge variant="outline" size="sm">
+                        {formatBytes(cleanup_model.size_bytes)}
+                      </Badge>
+                    </div>
+                    <div className="text-xs text-muted-foreground">
+                      by {cleanup_model.publisher} · Removes fillers, resolves self-corrections &amp; fixes punctuation offline on CPU (~155 ms).
+                    </div>
+                  </div>
+                  {cleanup_model.installed ? (
+                    <Badge variant="success" size="sm">
+                      Installed
+                    </Badge>
+                  ) : (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={cleanup_download.active}
+                      onClick={() => {
+                        onPatchSettings({
+                          cleanup: { ...settings.cleanup, mode: "local" },
+                        });
+                        postIpc("downloadCleanupModel");
+                      }}
+                    >
+                      <Download className="size-3.5" />
+                      Add Local Cleanup
+                    </Button>
+                  )}
+                </div>
+                {cleanup_download.active && (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-xs text-muted-foreground tabular-nums">
+                      <span>{cleanup_download.stage}</span>
+                      <span>{cleanupDlPct}%</span>
+                    </div>
+                    <Progress value={cleanupDlPct} />
+                  </div>
+                )}
+              </div>
+                </>
+              )}
             </>
           ) : (
             <>
@@ -395,9 +580,14 @@ export function OnboardingView({
                 )}
             </div>
 
-            {hasModels ? (
+            {(isGroqMode ? hasGroqKey : hasModels) ? (
               <Button disabled={download.active} onClick={() => setStep(2)}>
                 Continue
+              </Button>
+            ) : isGroqMode ? (
+              <Button disabled={!groqKeyDraft.trim()} onClick={saveGroqKey}>
+                <KeyRound className="size-3.5" />
+                Save API Key
               </Button>
             ) : (
               <Button

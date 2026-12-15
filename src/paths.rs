@@ -6,12 +6,14 @@ use directories::BaseDirs;
 pub struct AppPaths {
     pub app_data_dir: PathBuf,
     pub default_models_dir: PathBuf,
+    pub cleanup_models_dir: PathBuf,
     pub recordings_dir: PathBuf,
     pub logs_dir: PathBuf,
     pub webview_dir: PathBuf,
     pub updates_dir: PathBuf,
     pub settings_file: PathBuf,
     pub history_file: PathBuf,
+    pub secrets_fallback_file: PathBuf,
 }
 
 impl AppPaths {
@@ -32,6 +34,7 @@ impl AppPaths {
 
         let app_data_dir = data_dir.join("hush");
         let default_models_dir = app_data_dir.join("models");
+        let cleanup_models_dir = app_data_dir.join("cleanup-models");
         let recordings_dir = app_data_dir.join("recordings");
 
         #[cfg(target_os = "windows")]
@@ -68,21 +71,25 @@ impl AppPaths {
 
         let settings_file = app_data_dir.join("settings.json");
         let history_file = app_data_dir.join("history.json");
+        let secrets_fallback_file = app_data_dir.join("secrets.json");
 
         Self {
             app_data_dir,
             default_models_dir,
+            cleanup_models_dir,
             recordings_dir,
             logs_dir,
             webview_dir,
             updates_dir,
             settings_file,
             history_file,
+            secrets_fallback_file,
         }
     }
 
     pub fn ensure_dirs(&self, configured_models_dir: &std::path::Path) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.app_data_dir)?;
+        std::fs::create_dir_all(&self.cleanup_models_dir)?;
         std::fs::create_dir_all(&self.recordings_dir)?;
         std::fs::create_dir_all(&self.logs_dir)?;
         std::fs::create_dir_all(&self.webview_dir)?;
@@ -120,6 +127,30 @@ impl AppPaths {
         candidates.push(PathBuf::from("/usr/share/hush/models/silero-vad-v6.2-F32.gguf"));
 
         candidates.push(PathBuf::from("assets/models/silero-vad-v6.2-F32.gguf"));
+        candidates.into_iter().find(|p| p.is_file())
+    }
+
+    pub fn bundled_cleanup_binary_path() -> Option<PathBuf> {
+        let bin_name = if cfg!(target_os = "windows") {
+            "hush-cleanup.exe"
+        } else {
+            "hush-cleanup"
+        };
+        let mut candidates = Vec::new();
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(exe_dir) = exe.parent()
+        {
+            candidates.push(exe_dir.join(bin_name));
+            candidates.push(exe_dir.join("..").join("Resources").join(bin_name));
+            candidates.push(exe_dir.join("..").join("libexec").join("hush").join(bin_name));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            candidates.push(PathBuf::from("/usr/libexec/hush/hush-cleanup"));
+            candidates.push(PathBuf::from("/usr/lib/hush/hush-cleanup"));
+        }
+        candidates.push(PathBuf::from("target/native/cleanup-win-build").join(bin_name));
+        candidates.push(PathBuf::from("target/native/cleanup-build").join(bin_name));
         candidates.into_iter().find(|p| p.is_file())
     }
 }

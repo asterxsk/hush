@@ -17,6 +17,8 @@ pub struct HistoryEntry {
     pub model_name: String,
     pub language: Option<String>,
     pub text: String,
+    #[serde(default)]
+    pub raw_text: Option<String>,
     pub audio_file: Option<String>,
     #[serde(default)]
     pub audio_exists: bool,
@@ -41,6 +43,7 @@ pub struct NewDictation<'a> {
     pub model_name: String,
     pub language: Option<String>,
     pub text: String,
+    pub raw_text: Option<String>,
     pub retention: RecordingRetention,
     pub history_limit: usize,
 }
@@ -107,6 +110,7 @@ impl HistoryStore {
             model_name: rec.model_name,
             language: rec.language,
             text: rec.text,
+            raw_text: rec.raw_text,
             audio_file,
             audio_exists,
             starred: false,
@@ -129,11 +133,13 @@ impl HistoryStore {
         &mut self,
         id: &str,
         text: String,
+        raw_text: Option<String>,
         model_name: String,
         language: Option<String>,
     ) {
         if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
             entry.text = text;
+            entry.raw_text = raw_text;
             entry.model_name = model_name;
             entry.language = language;
             let _ = self.save();

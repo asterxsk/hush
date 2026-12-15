@@ -127,10 +127,45 @@ try {
     New-Item -ItemType Directory -Force -Path $output | Out-Null
     Copy-Item -LiteralPath 'target/aarch64-linux-android/release/libhush_android.so' -Destination $output -Force
 
+    # 4b. Compile stripped local llama.cpp cleanup JNI library (libhush_cleanup_jni.so)
+    $llamaCommit = '4c1a0af40d88c7fbb3b15c85bf2e8016d1d5b64c'
+    $llamaNativeDir = Join-Path $PSScriptRoot 'target/native'
+    New-Item -ItemType Directory -Force -Path $llamaNativeDir | Out-Null
+    $llamaTar = Join-Path $llamaNativeDir "llama-$llamaCommit.tar.gz"
+    $llamaSrc = Join-Path $llamaNativeDir "llama.cpp-$llamaCommit"
+    if (-not (Test-Path -LiteralPath $llamaSrc)) {
+        if (-not (Test-Path -LiteralPath $llamaTar)) {
+            Write-Output '==> Downloading pinned llama.cpp source for Android cleanup...'
+            Invoke-WebRequest "https://github.com/ggml-org/llama.cpp/archive/$llamaCommit.tar.gz" -OutFile $llamaTar
+        }
+        & tar -xzf $llamaTar -C $llamaNativeDir
+        if ($LASTEXITCODE -ne 0) { throw 'Failed extracting llama.cpp archive.' }
+    }
+    $cleanupAndroidBuild = Join-Path $llamaNativeDir 'cleanup-android-arm64-build'
+    & cmake -S (Join-Path $PSScriptRoot 'native/hush-cleanup') -B $cleanupAndroidBuild -G Ninja `
+        "-DCMAKE_TOOLCHAIN_FILE=$ndk/build/cmake/android.toolchain.cmake" `
+        -DANDROID_ABI=arm64-v8a `
+        -DANDROID_PLATFORM=android-26 `
+        -DANDROID_STL=c++_shared `
+        -DCMAKE_BUILD_TYPE=Release `
+        "-DLLAMA_SRC_DIR=$llamaSrc"
+    if ($LASTEXITCODE -ne 0) { throw 'NDK CMake configure failed for hush_cleanup_jni.' }
+    & cmake --build $cleanupAndroidBuild --parallel 4
+    if ($LASTEXITCODE -ne 0) { throw 'NDK build failed for hush_cleanup_jni.' }
+    Copy-Item -LiteralPath (Join-Path $cleanupAndroidBuild 'libhush_cleanup_jni.so') -Destination $output -Force
+    Write-Output "Cleanup native library ready: $output/libhush_cleanup_jni.so"
+
     $needed = & "$bin/llvm-readobj.exe" --needed-libs "$output/libhush_android.so"
     if ($LASTEXITCODE -ne 0) { throw 'Could not inspect native dependencies.' }
     if ($needed -match 'libc\+\+_shared\.so') {
         Copy-Item -LiteralPath "$ndk/toolchains/llvm/prebuilt/windows-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" -Destination $output -Force
+    }
+    $stripExe = "$bin/llvm-strip.exe"
+    if (Test-Path -LiteralPath $stripExe) {
+        Get-ChildItem -LiteralPath $output -Filter '*.so' | ForEach-Object {
+            & $stripExe --strip-unneeded $_.FullName
+            if ($LASTEXITCODE -ne 0) { throw "llvm-strip failed for $($_.Name)" }
+        }
     }
     $allowed = @('libc.so', 'libm.so', 'libdl.so', 'liblog.so', 'libandroid.so')
     foreach ($line in $needed) {

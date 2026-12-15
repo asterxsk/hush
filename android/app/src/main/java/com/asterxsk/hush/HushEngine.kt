@@ -28,10 +28,12 @@ data class HistoryEntry(
     val language: String,
     val starred: Boolean = false,
     val wav: String = "",
+    val rawText: String = "",
 ) {
     fun json() = JSONObject()
         .put("id", id)
         .put("text", text)
+        .put("raw_text", rawText)
         .put("timestamp", timestamp)
         .put("duration", duration)
         .put("model", model)
@@ -39,6 +41,29 @@ data class HistoryEntry(
         .put("starred", starred)
         .put("wav", wav)
 }
+
+data class CleanupProviderConfig(
+    val id: String,
+    val enabled: Boolean,
+    val model: String,
+)
+
+data class CleanupDownloadState(
+    val active: Boolean = false,
+    val progress: Float = 0f,
+    val speed: Long = 0,
+    val stage: String = "",
+    val error: String = "",
+)
+
+data class CleanupTestResult(
+    val provider: String,
+    val ok: Boolean,
+    val output: String = "",
+    val latencyMs: Long = 0,
+    val rateLimited: Boolean = false,
+    val error: String = "",
+)
 
 class HushSettings(context: Context) {
     private val prefs = context.getSharedPreferences("hush", Context.MODE_PRIVATE)
@@ -80,6 +105,48 @@ class HushSettings(context: Context) {
         changes.value++
     }
 
+    fun cleanupProviders(): List<CleanupProviderConfig> {
+        val raw = string("cleanup_providers", "")
+        val parsed = runCatching {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).mapNotNull { i ->
+                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val id = o.optString("id")
+                if (id !in listOf("groq", "cerebras", "gemini")) return@mapNotNull null
+                CleanupProviderConfig(
+                    id = id,
+                    enabled = o.optBoolean("enabled", id == "groq"),
+                    model = o.optString("model", defaultModelFor(id)),
+                )
+            }
+        }.getOrDefault(emptyList())
+        val base = parsed.toMutableList()
+        for (req in listOf("groq", "cerebras", "gemini")) {
+            if (base.none { it.id == req }) {
+                base.add(CleanupProviderConfig(req, req == "groq", defaultModelFor(req)))
+            }
+        }
+        return base
+    }
+
+    fun saveCleanupProviders(list: List<CleanupProviderConfig>) {
+        val arr = JSONArray()
+        for (item in list) {
+            arr.put(
+                JSONObject()
+                    .put("id", item.id)
+                    .put("enabled", item.enabled)
+                    .put("model", item.model),
+            )
+        }
+        set("cleanup_providers", arr.toString())
+    }
+
+    fun notifyChanged() {
+        revision.intValue++
+        changes.value++
+    }
+
     fun json(): String {
         val unloadMinutes = int("unload", DEFAULT_UNLOAD_MINUTES)
         val unloadValue = when (unloadMinutes) {
@@ -87,6 +154,23 @@ class HushSettings(context: Context) {
             -1 -> "never"
             else -> "min_$unloadMinutes"
         }
+        val providersArr = JSONArray()
+        for (p in cleanupProviders()) {
+            providersArr.put(
+                JSONObject()
+                    .put("id", p.id)
+                    .put("enabled", p.enabled)
+                    .put("model", p.model),
+            )
+        }
+        val cleanupObj = JSONObject()
+            .put("mode", string("cleanup_mode", "rules"))
+            .put("local_model", HushEngineController.RECOMMENDED_CLEANUP_FILENAME)
+            .put("providers", providersArr)
+            .put("local_fallback", bool("cleanup_local_fallback", true))
+            .put("timeout_ms", int("cleanup_timeout_ms", 4000))
+            .put("tone", string("cleanup_tone", "neutral"))
+
         return JSONObject()
             .put("compute_device", "cpu")
             .put("selected_language", string("language", "auto"))
@@ -97,12 +181,21 @@ class HushSettings(context: Context) {
             .put("vad_enabled", true)
             .put("long_form_chunking", true)
             .put("model_unload_timeout", unloadValue)
+            .put("stt_provider", string("stt_provider", "local"))
+            .put("cleanup", cleanupObj)
             .toString()
     }
 
     companion object {
         const val DEFAULT_UNLOAD_MINUTES = 0
         const val DEFAULT_HISTORY_LIMIT = 5
+
+        fun defaultModelFor(provider: String): String = when (provider) {
+            "groq" -> "llama-3.3-70b-versatile"
+            "cerebras" -> "llama-3.3-70b"
+            "gemini" -> "gemini-2.5-flash"
+            else -> ""
+        }
     }
 }
 
@@ -124,6 +217,7 @@ class HistoryStore(context: Context) {
                     o.optString("language"),
                     o.optBoolean("starred"),
                     o.optString("wav"),
+                    o.optString("raw_text", ""),
                 )
             }
         }
@@ -156,14 +250,22 @@ data class EngineState(
 @android.annotation.SuppressLint("StaticFieldLeak")
 object HushEngineController {
     const val RECOMMENDED_MODEL_FILENAME = "fluid-speech-pro-Q8_0.gguf"
+    const val RECOMMENDED_CLEANUP_FILENAME = "scribekey-cleanup-fast-350m-v1.1-Q8_0.gguf"
     const val ERROR_AUTO_DISMISS_MS = 5_000L
 
     lateinit var context: Context; private set
     lateinit var settings: HushSettings; private set
+    lateinit var secrets: HushSecureStore; private set
     lateinit var history: HistoryStore; private set
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     val state = MutableStateFlow(EngineState())
     val models = MutableStateFlow<List<File>>(emptyList())
+    val cleanupModelInstalled = MutableStateFlow(false)
+    val cleanupDownload = MutableStateFlow(CleanupDownloadState())
+    val providerModels = MutableStateFlow<Map<String, List<String>>>(emptyMap())
+    val providerModelsLoading = MutableStateFlow<Map<String, Boolean>>(emptyMap())
+    val cleanupTestResult = MutableStateFlow<CleanupTestResult?>(null)
+    val cleanupTestingProvider = MutableStateFlow<String?>(null)
     val recorder = HushAudioRecorder()
     private var unloadJob: Job? = null
     private var preloadJob: Job? = null
@@ -172,10 +274,13 @@ object HushEngineController {
     @Volatile private var loadedPath = ""
     var onTranscript: ((String) -> Unit)? = null
     val modelsDir get() = File(context.filesDir, "models").apply { mkdirs() }
+    val cleanupModelsDir get() = File(context.filesDir, "cleanup-models").apply { mkdirs() }
+    val cleanupModelFile get() = File(cleanupModelsDir, RECOMMENDED_CLEANUP_FILENAME)
 
     fun initialize(app: Context) {
         context = app.applicationContext
         settings = HushSettings(context)
+        secrets = HushSecureStore(context)
         history = HistoryStore(context)
         scope.launch(Dispatchers.IO) {
             if (!HushNative.isLoaded) {
@@ -192,15 +297,176 @@ object HushEngineController {
                 val runtime = parse(HushNative.initRuntime(context.filesDir.path, vad.path))
                 settings.set("engine_version", runtime.optString("engine_version", "unknown"))
                 refreshModels()
-                state.value = EngineState(if (models.value.isEmpty()) "No Model" else "Standby")
+                refreshCleanupModel()
+                state.value = EngineState(idleStage())
             }.onFailure { fail(it) }
         }
     }
 
     fun parse(raw: String): JSONObject = NativePayload.parse(raw)
 
+    fun sttProvider(): String = settings.string("stt_provider", "local")
+
+    fun sttApiKey(): String? = when (sttProvider()) {
+        "groq" -> secrets.getKey("groq")
+        "grok" -> secrets.getKey("grok")
+        else -> null
+    }
+
+    fun isSttReady(): Boolean = when (sttProvider()) {
+        "local" -> models.value.isNotEmpty()
+        else -> sttApiKey() != null
+    }
+
+    fun refreshCleanupModel() {
+        val f = cleanupModelFile
+        cleanupModelInstalled.value = f.isFile && f.length() >= 1024L
+    }
+
+    fun setApiKey(provider: String, value: String) {
+        secrets.setKey(provider, value)
+        if (HushNative.isLoaded) HushNative.resetCleanupProviderState(provider)
+        settings.notifyChanged()
+        if (state.value.stage in listOf("No Model", "Standby", "Ready")) {
+            state.value = EngineState(idleStage())
+        }
+    }
+
+    fun deleteApiKey(provider: String) {
+        secrets.deleteKey(provider)
+        if (HushNative.isLoaded) HushNative.resetCleanupProviderState(provider)
+        settings.notifyChanged()
+        if (state.value.stage in listOf("No Model", "Standby", "Ready")) {
+            state.value = EngineState(idleStage())
+        }
+    }
+
+    fun downloadCleanupModel() {
+        if (cleanupDownload.value.active || !HushNative.isLoaded) return
+        scope.launch(Dispatchers.IO) {
+            cleanupDownload.value = CleanupDownloadState(active = true, stage = "Connecting…")
+            runCatching {
+                parse(
+                    HushNative.downloadCleanupModel(
+                        cleanupModelsDir.path,
+                        DownloadProgressListener { received, total, speed, stage ->
+                            cleanupDownload.value = CleanupDownloadState(
+                                active = true,
+                                progress = if (total > 0) received.toFloat() / total else 0f,
+                                speed = speed,
+                                stage = stage,
+                            )
+                        },
+                    ),
+                )
+                refreshCleanupModel()
+                cleanupDownload.value = CleanupDownloadState(active = false)
+            }.onFailure { err ->
+                refreshCleanupModel()
+                cleanupDownload.value = CleanupDownloadState(
+                    active = false,
+                    error = err.message ?: "Download failed",
+                )
+            }
+        }
+    }
+
+    fun cancelCleanupDownload() {
+        if (HushNative.isLoaded) HushNative.cancelCleanupDownload()
+    }
+
+    fun deleteCleanupModel() {
+        scope.launch(Dispatchers.IO) {
+            if (HushCleanupNative.isLoaded) HushCleanupNative.unloadModel()
+            cleanupModelFile.delete()
+            refreshCleanupModel()
+            if (settings.string("cleanup_mode", "rules") == "local") {
+                settings.set("cleanup_mode", "rules")
+            }
+        }
+    }
+
+    fun fetchProviderModels(provider: String) {
+        if (!HushNative.isLoaded) return
+        val key = secrets.getKey(provider).orEmpty()
+        providerModelsLoading.value = providerModelsLoading.value + (provider to true)
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                val res = parse(HushNative.fetchProviderModels(provider, key))
+                val arr = res.optJSONArray("models") ?: JSONArray()
+                val list = (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }
+                providerModels.value = providerModels.value + (provider to list)
+            }.onFailure { fail(it) }
+            providerModelsLoading.value = providerModelsLoading.value + (provider to false)
+        }
+    }
+
+    fun testCleanupProvider(provider: String) {
+        if (!HushNative.isLoaded) return
+        cleanupTestingProvider.value = provider
+        cleanupTestResult.value = null
+        scope.launch(Dispatchers.IO) {
+            val sample = "um so I need to buy milk eggs and uh bread"
+            if (provider == "local") {
+                if (!cleanupModelInstalled.value) {
+                    cleanupTestResult.value = CleanupTestResult("local", false, error = "Download ScribeKey Fast first.")
+                    cleanupTestingProvider.value = null
+                    return@launch
+                }
+                if (!HushCleanupNative.isLoaded) {
+                    cleanupTestResult.value = CleanupTestResult("local", false, error = "Local cleanup runtime unavailable.")
+                    cleanupTestingProvider.value = null
+                    return@launch
+                }
+                val start = System.currentTimeMillis()
+                runCatching {
+                    val promptRes = JSONObject(HushNative.buildLocalCleanupPrompt(sample, "en", "Hush", settings.string("cleanup_tone", "neutral")))
+                    val prompt = promptRes.optString("prompt")
+                    val rawRes = parse(HushCleanupNative.clean(cleanupModelFile.path, prompt, 128, 4))
+                    val cleaned = HushNative.sanitizeLocalCleanup(rawRes.optString("text"), settings.json()).trim()
+                    cleanupTestResult.value = CleanupTestResult(
+                        provider = "local",
+                        ok = true,
+                        output = cleaned,
+                        latencyMs = rawRes.optLong("latency_ms", System.currentTimeMillis() - start),
+                    )
+                }.onFailure { err ->
+                    cleanupTestResult.value = CleanupTestResult("local", false, error = err.message ?: "Test failed")
+                }
+                if (settings.int("unload", HushSettings.DEFAULT_UNLOAD_MINUTES) == 0 && HushCleanupNative.isLoaded) {
+                    HushCleanupNative.unloadModel()
+                }
+                cleanupTestingProvider.value = null
+                return@launch
+            }
+
+            val key = secrets.getKey(provider).orEmpty()
+            val model = settings.cleanupProviders().firstOrNull { it.id == provider }?.model
+                ?: HushSettings.defaultModelFor(provider)
+            val timeoutMs = settings.int("cleanup_timeout_ms", 4000).toLong()
+            runCatching {
+                val res = JSONObject(HushNative.testCleanupProvider(provider, key, model, timeoutMs))
+                cleanupTestResult.value = CleanupTestResult(
+                    provider = provider,
+                    ok = res.optBoolean("ok", false),
+                    output = res.optString("output", ""),
+                    latencyMs = res.optLong("latency_ms", 0),
+                    rateLimited = res.optBoolean("rate_limited", false),
+                    error = res.optString("error", ""),
+                )
+            }.onFailure { err ->
+                cleanupTestResult.value = CleanupTestResult(provider, false, error = err.message ?: "Test failed")
+            }
+            cleanupTestingProvider.value = null
+        }
+    }
+
     private fun idleStage(): String =
-        resolveIdleStage(hasModels = models.value.isNotEmpty(), hasLoadedModel = loadedPath.isNotBlank())
+        if (sttProvider() != "local") {
+            if (sttApiKey() != null) "Ready" else "No Model"
+        } else {
+            resolveIdleStage(hasModels = models.value.isNotEmpty(), hasLoadedModel = loadedPath.isNotBlank())
+        }
 
     private fun fail(t: Throwable) {
         errorResetJob?.cancel()
@@ -327,16 +593,23 @@ object HushEngineController {
             fail(IllegalStateException("Allow microphone access in Hush first"))
             return
         }
+        val provider = sttProvider()
         val model = selectedModel()
-        if (!HushNative.isLoaded || model == null) {
+        if (!HushNative.isLoaded) {
+            state.value = EngineState("No Model", "Native runtime unavailable")
+            return
+        }
+        if (provider == "local" && model == null) {
             state.value = EngineState("No Model", "Download or import a voice model in Hush")
+            return
+        }
+        if (provider != "local" && sttApiKey() == null) {
+            state.value = EngineState("No Model", "Add your ${provider.uppercase()} API key in Hush")
             return
         }
         unloadJob?.cancel()
         errorResetJob?.cancel()
-        // Preload the voice model concurrently while the user speaks so transcription starts
-        // immediately when recording stops.
-        if (loadedPath != model.path && preloadJob?.isActive != true) {
+        if (provider == "local" && model != null && loadedPath != model.path && preloadJob?.isActive != true) {
             val targetPath = model.path
             preloadJob = scope.launch(Dispatchers.IO) {
                 runCatching {
@@ -370,6 +643,7 @@ object HushEngineController {
         val processing = state.value.stage in listOf("Loading", "Transcribing")
         recorder.stop()
         if (HushNative.isLoaded) HushNative.cancelTranscription()
+        if (HushCleanupNative.isLoaded) HushCleanupNative.cancel()
         if (processing) {
             state.value = EngineState("Cancelling")
             busyJob?.cancel()
@@ -408,27 +682,108 @@ object HushEngineController {
         }
     }
 
+    private fun runLocalAiCleanup(raw: String, lang: String?, settingsJson: String): String? {
+        if (!cleanupModelInstalled.value || !HushCleanupNative.isLoaded) return null
+        val promptObj = runCatching {
+            JSONObject(
+                HushNative.buildLocalCleanupPrompt(
+                    raw,
+                    lang,
+                    null,
+                    settings.string("cleanup_tone", "neutral"),
+                ),
+            )
+        }.getOrNull() ?: return null
+        if (!promptObj.optBoolean("supported", false)) return null
+        val prompt = promptObj.optString("prompt")
+        if (prompt.isBlank()) return null
+        val maxTokens = (raw.split(Regex("\\s+")).size * 2 + 48).coerceIn(64, 512)
+        val res = runCatching {
+            parse(HushCleanupNative.clean(cleanupModelFile.path, prompt, maxTokens, 4))
+        }.getOrNull() ?: return null
+        val cleaned = HushNative.sanitizeLocalCleanup(res.optString("text"), settingsJson)
+        return cleaned.takeIf { it.isNotBlank() }
+    }
+
+    private fun runCleanupStage(raw: String, lang: String?, settingsJson: String): Pair<String, String?> {
+        if (raw.isBlank()) return "" to null
+        return when (settings.string("cleanup_mode", "rules")) {
+            "off", "rules" -> HushNative.runRulesCleanup(raw, settingsJson) to null
+            "local" -> {
+                val localOut = runLocalAiCleanup(raw, lang, settingsJson)
+                (localOut ?: HushNative.runRulesCleanup(raw, settingsJson)) to null
+            }
+            "cloud" -> {
+                val cloudRes = runCatching {
+                    JSONObject(
+                        HushNative.cleanWithCloud(
+                            raw,
+                            lang,
+                            null,
+                            settingsJson,
+                            secrets.allKeysJson(),
+                        ),
+                    )
+                }.getOrNull()
+                if (cloudRes != null && cloudRes.optBoolean("ok", false)) {
+                    val used = cloudRes.optString("used_provider", "rules")
+                    val notice = cloudRes.optString("notice", "").takeIf { it.isNotBlank() }
+                    val text = cloudRes.optString("text", "")
+                    if (used == "rules" && settings.bool("cleanup_local_fallback", true)) {
+                        val localOut = runLocalAiCleanup(raw, lang, settingsJson)
+                        (localOut ?: text) to notice
+                    } else {
+                        text to notice
+                    }
+                } else if (cloudRes != null && cloudRes.optBoolean("cancelled", false)) {
+                    throw CancellationException("Cleanup cancelled")
+                } else {
+                    HushNative.runRulesCleanup(raw, settingsJson) to null
+                }
+            }
+            else -> HushNative.runRulesCleanup(raw, settingsJson) to null
+        }
+    }
+
     private fun transcribe(pcm: FloatArray, insert: Boolean = true) {
-        val model = selectedModel() ?: return
+        val provider = sttProvider()
+        val model = selectedModel()
+        if (provider == "local" && model == null) return
         val duration = pcm.size * 1000L / 16000
         busyJob = scope.launch(Dispatchers.IO) {
             try {
                 require(pcm.isNotEmpty()) { "No audio captured" }
-                val activePreload = preloadJob
-                if (activePreload?.isActive == true) {
-                    state.value = EngineState("Loading")
-                    activePreload.join()
-                }
-                if (loadedPath != model.path) {
-                    state.value = EngineState("Loading")
-                    parse(HushNative.loadModel(model.path, "cpu"))
-                    loadedPath = model.path
+                val settingsJson = settings.json()
+                val result = if (provider == "local") {
+                    val activePreload = preloadJob
+                    if (activePreload?.isActive == true) {
+                        state.value = EngineState("Loading")
+                        activePreload.join()
+                    }
+                    val targetModel = model!!
+                    if (loadedPath != targetModel.path) {
+                        state.value = EngineState("Loading")
+                        parse(HushNative.loadModel(targetModel.path, "cpu"))
+                        loadedPath = targetModel.path
+                    }
+                    ensureActive()
+                    state.value = EngineState("Transcribing")
+                    parse(HushNative.transcribePcm(pcm, duration, settingsJson, targetModel.path))
+                } else {
+                    ensureActive()
+                    state.value = EngineState("Transcribing")
+                    val key = sttApiKey() ?: error("Add your ${provider.uppercase()} API key first")
+                    parse(HushNative.transcribeCloudPcm(pcm, settingsJson, key))
                 }
                 ensureActive()
-                state.value = EngineState("Transcribing")
-                val result = parse(HushNative.transcribePcm(pcm, duration, settings.json(), model.path))
+                val rawText = result.optString("raw_text", "").trim()
+                val detectedLang = if (result.isNull("language")) {
+                    settings.string("language", "auto")
+                } else {
+                    result.optString("language", "auto")
+                }
+                val (cleaned, cleanupNotice) = runCleanupStage(rawText, detectedLang, settingsJson)
                 ensureActive()
-                val cleaned = result.optString("cleaned_text", result.optString("raw_text"))
                 val text = cleaned.trim()
                 require(text.isNotBlank()) { "No speech detected" }
                 val id = UUID.randomUUID().toString()
@@ -443,9 +798,10 @@ object HushEngineController {
                     text,
                     System.currentTimeMillis(),
                     duration,
-                    result.optString("model_name", model.name),
-                    if (result.isNull("language")) settings.string("language", "auto") else result.optString("language", "auto"),
+                    result.optString("model_name", model?.name ?: provider),
+                    detectedLang,
                     wav = wav,
+                    rawText = if (rawText.isNotBlank() && rawText != text) rawText else "",
                 )
                 val all = listOf(entry) + history.entries.value
                 val limit = settings.int("history_limit", HushSettings.DEFAULT_HISTORY_LIMIT)
@@ -458,12 +814,12 @@ object HushEngineController {
                 withContext(Dispatchers.Main) {
                     if (insert) onTranscript?.invoke(cleaned) ?: copyText(context, cleaned)
                 }
-                state.value = EngineState("Ready")
+                state.value = EngineState("Ready", cleanupNotice.orEmpty())
             } catch (t: Throwable) {
                 if (t !is CancellationException) fail(t)
             } finally {
                 HushRecordingService.stop(context)
-                if (state.value.stage == "Cancelling") state.value = EngineState("Standby")
+                if (state.value.stage == "Cancelling") state.value = EngineState(idleStage())
                 scheduleUnload()
             }
         }
@@ -481,8 +837,11 @@ object HushEngineController {
                 HushNative.unloadModel()
                 loadedPath = ""
                 if (state.value.stage !in listOf("Error", "No Model")) {
-                    state.value = EngineState("Standby")
+                    state.value = EngineState(idleStage())
                 }
+            }
+            if (HushCleanupNative.isLoaded) {
+                HushCleanupNative.unloadModel()
             }
         }
     }

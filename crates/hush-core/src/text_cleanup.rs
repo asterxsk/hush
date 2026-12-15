@@ -1,8 +1,43 @@
+use crate::cleanup::CleanupMode;
+use crate::cleanup_rules::run_rules_pass;
 use crate::settings::Settings;
 
 const FILLER_WORDS: &[&str] = &[
     "um", "uh", "uhh", "umm", "hmm", "hm", "er", "erm", "ah", "ahh",
 ];
+
+pub fn apply_post_cleanup(cleaned: &str, settings: &Settings) -> String {
+    let mut text = cleaned.trim().to_string();
+    if text.is_empty() {
+        return String::new();
+    }
+    if !settings.custom_words.is_empty() {
+        text = apply_custom_words(
+            &text,
+            &settings.custom_words,
+            settings.word_correction_threshold,
+        );
+    }
+    if settings.append_trailing_space && !text.ends_with(' ') && !text.ends_with('\n') {
+        text.push(' ');
+    }
+    text
+}
+
+pub fn run_rules_cleanup(raw: &str, settings: &Settings) -> String {
+    if settings.cleanup.mode == CleanupMode::Off {
+        let mut text = raw.trim().to_string();
+        if text.is_empty() {
+            return String::new();
+        }
+        if settings.append_trailing_space && !text.ends_with(' ') {
+            text.push(' ');
+        }
+        return text;
+    }
+    let ruled = run_rules_pass(raw, settings.filler_word_removal_enabled);
+    apply_post_cleanup(&ruled, settings)
+}
 
 pub fn clean_transcript(raw: &str, settings: &Settings) -> String {
     let mut text = raw.trim().to_string();
@@ -224,5 +259,16 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(clean_transcript("hush", &settings), "Hush ");
+    }
+
+    #[test]
+    fn off_mode_returns_raw_transcript_untouched() {
+        let mut settings = Settings::default();
+        settings.cleanup.mode = CleanupMode::Off;
+        settings.append_trailing_space = false;
+        assert_eq!(
+            run_rules_cleanup("um what is the capital of France", &settings),
+            "um what is the capital of France"
+        );
     }
 }

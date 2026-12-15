@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -6,6 +7,17 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use arboard::Clipboard;
+use hush_core::cleanup::{
+    CleanupError, CleanupInput, CleanupMode, CleanupProvider, CleanupProviderId, CleanupService,
+    OpenAiCompatProvider, TEST_SAMPLE_TRANSCRIPT, TestProviderResult, fetch_provider_models,
+    test_cleanup_provider,
+};
+use hush_core::cleanup_models::{
+    CleanupModelInfo, RECOMMENDED_CLEANUP_MODEL_BYTES, RECOMMENDED_CLEANUP_MODEL_DISPLAY,
+    RECOMMENDED_CLEANUP_MODEL_FILENAME, download_recommended_cleanup_model,
+    recommended_cleanup_model_info, resolve_cleanup_model_path,
+};
+use hush_core::stt::SttProvider;
 use serde::Serialize;
 use tao::event_loop::EventLoopProxy;
 use transcribe_engine::CancelToken;
@@ -19,6 +31,7 @@ use crate::autostart::set_autostart;
 use crate::engine::{EngineCmd, EngineEvent, EngineHandle, ModelLoadState};
 use crate::history::{HistoryEntry, HistoryStore, NewDictation, SAMPLE_RATE_HZ};
 use crate::hotkey::{CaptureTarget, HotkeyEvent, HotkeyManager};
+use crate::local_cleanup::LocalCleanupRunner;
 use crate::models::{
     ComputeDeviceInfo, DiscoveredModel, DownloadProgress, RECOMMENDED_MODEL_BYTES,
     RECOMMENDED_MODEL_DISPLAY, RECOMMENDED_MODEL_FILENAME, copy_handy_model,
@@ -28,8 +41,9 @@ use crate::models::{
 use crate::overlay::{OverlayController, OverlayMode};
 use crate::paste::{PasteOutcome, deliver_transcript};
 use crate::paths::AppPaths;
+use crate::secrets::{ApiKeyStatus, SecretStore};
 use crate::settings::{ModelUnloadTimeout, Settings, ShortcutActivation};
-use crate::text_cleanup::clean_transcript;
+use crate::text_cleanup::{apply_post_cleanup, clean_transcript};
 use crate::tray::{TrayAction, TrayController, TrayIconStatus};
 use crate::updater::{
     InstallOutcome, UpdateCheckResult, UpdateDownloadEvent, UpdatePhase, UpdateSnapshot,
@@ -44,6 +58,19 @@ pub struct StartupDiscoveryData {
     pub input_devices: Vec<InputDeviceInfo>,
     pub output_devices: Vec<OutputDeviceInfo>,
     pub handy_model_path: Option<PathBuf>,
+}
+
+#[derive(Debug)]
+pub struct CleanupDonePayload {
+    pub request_id: u64,
+    pub retranscribe_history_id: Option<String>,
+    pub pcm_16k: Vec<f32>,
+    pub duration_ms: u64,
+    pub model_name: String,
+    pub language: Option<String>,
+    pub raw_text: String,
+    pub cleaned_text: String,
+    pub notice: Option<String>,
 }
 
 #[derive(Debug)]
@@ -73,6 +100,15 @@ pub enum UserEvent {
         outputs: Vec<OutputDeviceInfo>,
     },
     PasteFinished(PasteOutcome),
+    CleanupDone(CleanupDonePayload),
+    CleanupCancelled {
+        request_id: u64,
+    },
+    ProviderModelsFetched {
+        provider: String,
+        result: Result<Vec<String>, String>,
+    },
+    CleanupTestDone(TestProviderResult),
     UpdateCheckDone(UpdateCheckResult),
     ShowWindow,
     Quit,
@@ -148,6 +184,15 @@ pub struct AppSnapshot {
     pub update: UpdateSnapshot,
     pub recommended_model_present: bool,
     pub handy_model_path: Option<String>,
+    pub api_keys: HashMap<String, ApiKeyStatus>,
+    pub cleanup_model: CleanupModelInfo,
+    pub cleanup_binary_available: bool,
+    pub cleanup_download: DownloadSnapshot,
+    pub provider_models: HashMap<String, Vec<String>>,
+    pub provider_models_loading: HashMap<String, bool>,
+    pub provider_models_error: HashMap<String, String>,
+    pub cleanup_test_result: Option<TestProviderResult>,
+    pub cleanup_testing_provider: Option<String>,
     pub notice: Option<NoticeSnapshot>,
     pub paths: PathsSnapshot,
 }
@@ -196,6 +241,18 @@ pub struct Coordinator {
     recording_started_at: Option<Instant>,
     stopping_tail_pending: bool,
     retranscribing_id: Option<String>,
+    secrets: SecretStore,
+    cleanup_service: Arc<CleanupService>,
+    local_cleanup: LocalCleanupRunner,
+    cleanup_download_rx: Option<Receiver<hush_core::models::DownloadProgress>>,
+    cleanup_download_cancel: Option<Arc<AtomicBool>>,
+    cleanup_download: DownloadSnapshot,
+    provider_models: HashMap<String, Vec<String>>,
+    provider_models_loading: HashMap<String, bool>,
+    provider_models_error: HashMap<String, String>,
+    cleanup_test_result: Option<TestProviderResult>,
+    cleanup_testing_provider: Option<String>,
+    recording_app_name: Option<String>,
     proxy: EventLoopProxy<UserEvent>,
 }
 
@@ -281,6 +338,17 @@ impl Coordinator {
             message,
         });
 
+        let secrets = SecretStore::new(paths.secrets_fallback_file.clone());
+        let cleanup_download = DownloadSnapshot {
+            active: false,
+            model_name: RECOMMENDED_CLEANUP_MODEL_DISPLAY.to_string(),
+            received_bytes: 0,
+            total_bytes: RECOMMENDED_CLEANUP_MODEL_BYTES,
+            bytes_per_sec: 0,
+            stage: String::new(),
+            error: None,
+        };
+
         let mut coord = Self {
             paths,
             settings,
@@ -319,6 +387,18 @@ impl Coordinator {
             recording_started_at: None,
             stopping_tail_pending: false,
             retranscribing_id: None,
+            secrets,
+            cleanup_service: Arc::new(CleanupService::new()),
+            local_cleanup: LocalCleanupRunner::new(),
+            cleanup_download_rx: None,
+            cleanup_download_cancel: None,
+            cleanup_download,
+            provider_models: HashMap::new(),
+            provider_models_loading: HashMap::new(),
+            provider_models_error: HashMap::new(),
+            cleanup_test_result: None,
+            cleanup_testing_provider: None,
+            recording_app_name: None,
             proxy: proxy.clone(),
         };
 
@@ -477,55 +557,51 @@ impl Coordinator {
                     if request_id != self.active_request_id {
                         continue;
                     }
-                    self.active_cancel = None;
-                    self.hotkey.set_cancel_armed(false);
-
-                    let cleaned = clean_transcript(&raw_text, &self.settings);
-
-                    if let Some(hist_id) = retranscribe_history_id {
-                        self.retranscribing_id = None;
-                        self.history
-                            .update_text(&hist_id, cleaned.trim().to_string(), model_name, language);
+                    if raw_text.trim().is_empty() {
+                        self.active_cancel = None;
+                        self.hotkey.set_cancel_armed(false);
+                        if retranscribe_history_id.is_some() {
+                            self.retranscribing_id = None;
+                        }
                         self.dictation_stage = DictationStage::Idle;
                         self.sync_overlay();
                         self.sync_tray();
                         continue;
                     }
 
-                    if cleaned.trim().is_empty() {
-                        self.dictation_stage = DictationStage::Idle;
-                        self.sync_overlay();
-                        self.sync_tray();
-                        continue;
-                    }
-
-                    self.history.add_dictation(NewDictation {
-                        pcm_16k: &pcm_16k,
-                        duration_ms,
-                        model_name,
-                        language,
-                        text: cleaned.trim().to_string(),
-                        retention: self.settings.recording_retention_period,
-                        history_limit: self.settings.history_limit,
-                    });
-
-                    self.dictation_stage = DictationStage::Pasting;
-                    self.sync_overlay();
-                    self.sync_tray();
-
-                    let settings_for_paste = self.settings.clone();
-                    let paste_proxy = self.proxy.clone();
-                    let text_for_paste = cleaned.clone();
-                    if thread::Builder::new()
-                        .name("hush-paste".to_string())
-                        .spawn(move || {
-                            let outcome = deliver_transcript(&text_for_paste, &settings_for_paste);
-                            let _ = paste_proxy.send_event(UserEvent::PasteFinished(outcome));
-                        })
-                        .is_err()
-                    {
-                        let outcome = deliver_transcript(&cleaned, &self.settings);
-                        self.on_paste_finished(outcome);
+                    match self.settings.cleanup.mode {
+                        CleanupMode::Off | CleanupMode::Rules => {
+                            self.active_cancel = None;
+                            self.hotkey.set_cancel_armed(false);
+                            let cleaned = clean_transcript(&raw_text, &self.settings);
+                            self.finish_transcript_delivery(CleanupDonePayload {
+                                request_id,
+                                retranscribe_history_id,
+                                pcm_16k,
+                                duration_ms,
+                                model_name,
+                                language,
+                                raw_text,
+                                cleaned_text: cleaned,
+                                notice: None,
+                            });
+                        }
+                        CleanupMode::Local | CleanupMode::Cloud => {
+                            let cancel = self
+                                .active_cancel
+                                .clone()
+                                .unwrap_or_else(CancelToken::new);
+                            self.spawn_cleanup_stage(
+                                request_id,
+                                retranscribe_history_id,
+                                pcm_16k,
+                                duration_ms,
+                                model_name,
+                                language,
+                                raw_text,
+                                cancel,
+                            );
+                        }
                     }
                 }
                 EngineEvent::TranscribeCancelled { request_id } => {
@@ -651,6 +727,56 @@ impl Coordinator {
                 self.update_download_rx = None;
                 self.update_download_cancel = None;
             }
+        }
+
+        if let Some(rx) = &self.cleanup_download_rx {
+            let mut finished: Option<Result<PathBuf, String>> = None;
+            for ev in rx.try_iter() {
+                changed = true;
+                match ev {
+                    hush_core::models::DownloadProgress::Tick {
+                        received,
+                        total,
+                        bytes_per_sec,
+                        stage,
+                    } => {
+                        self.cleanup_download.active = true;
+                        self.cleanup_download.received_bytes = received;
+                        self.cleanup_download.total_bytes = total;
+                        self.cleanup_download.bytes_per_sec = bytes_per_sec;
+                        self.cleanup_download.stage = stage;
+                        self.cleanup_download.error = None;
+                    }
+                    hush_core::models::DownloadProgress::Done(res) => {
+                        finished = Some(res);
+                    }
+                }
+            }
+            if let Some(res) = finished {
+                self.cleanup_download_rx = None;
+                self.cleanup_download_cancel = None;
+                self.cleanup_download.active = false;
+                match res {
+                    Ok(path) => {
+                        self.cleanup_download.error = None;
+                        self.cleanup_download.stage = "Complete".to_string();
+                        self.settings.cleanup.local_model = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(String::from)
+                            .or_else(|| Some(RECOMMENDED_CLEANUP_MODEL_FILENAME.to_string()));
+                        let _ = self.settings.save(&self.paths.settings_file);
+                    }
+                    Err(err) => {
+                        self.cleanup_download.error = Some(err);
+                    }
+                }
+            }
+        }
+
+        if self.dictation_stage == DictationStage::Idle {
+            self.local_cleanup
+                .maybe_unload_idle(self.settings.model_unload_timeout.as_duration());
         }
 
         changed
@@ -999,6 +1125,74 @@ impl Coordinator {
                     self.retranscribe_history_entry(id);
                 }
             }
+            "setProviderApiKey" => {
+                if let (Some(provider), Some(key)) =
+                    (val["provider"].as_str(), val["apiKey"].as_str())
+                {
+                    match self.secrets.set_key(provider, key) {
+                        Ok(_) => {
+                            if let Some(pid) = CleanupProviderId::parse(provider) {
+                                self.cleanup_service.reset_provider_state(pid);
+                            }
+                            self.provider_models_error.remove(provider);
+                            self.clear_model_warning_notice();
+                            self.sync_tray();
+                        }
+                        Err(err) => {
+                            self.notice = Some(NoticeSnapshot {
+                                kind: "error".to_string(),
+                                message: err,
+                            });
+                        }
+                    }
+                }
+            }
+            "deleteProviderApiKey" => {
+                if let Some(provider) = val["provider"].as_str() {
+                    let _ = self.secrets.delete_key(provider);
+                    if let Some(pid) = CleanupProviderId::parse(provider) {
+                        self.cleanup_service.reset_provider_state(pid);
+                    }
+                    self.provider_models.remove(provider);
+                    self.provider_models_error.remove(provider);
+                    self.sync_tray();
+                }
+            }
+            "fetchProviderModels" => {
+                if let Some(provider) = val["provider"].as_str() {
+                    self.start_fetch_provider_models(provider);
+                }
+            }
+            "testCleanupProvider" => {
+                if let Some(provider) = val["provider"].as_str() {
+                    self.start_test_cleanup_provider(provider);
+                }
+            }
+            "downloadCleanupModel" => {
+                self.start_cleanup_model_download();
+            }
+            "cancelCleanupModelDownload" => {
+                if let Some(cancel) = &self.cleanup_download_cancel {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            "deleteCleanupModel" => {
+                self.local_cleanup.unload();
+                let path = self
+                    .paths
+                    .cleanup_models_dir
+                    .join(RECOMMENDED_CLEANUP_MODEL_FILENAME);
+                let _ = std::fs::remove_file(path);
+                if self.settings.cleanup.mode == CleanupMode::Local {
+                    self.settings.cleanup.mode = CleanupMode::Rules;
+                    let _ = self.settings.save(&self.paths.settings_file);
+                }
+            }
+            "openExternalUrl" => {
+                if let Some(url) = val["url"].as_str() {
+                    crate::platform_window::open_url(url);
+                }
+            }
             _ => {}
         }
         CoordinatorCmd::PushSnapshot
@@ -1307,23 +1501,59 @@ impl Coordinator {
         );
     }
 
+    fn stt_api_key_for_active_provider(&self) -> Option<String> {
+        match self.settings.stt_provider {
+            SttProvider::Local => None,
+            SttProvider::Groq => self.secrets.get_key("groq"),
+            SttProvider::Grok => self.secrets.get_key("grok"),
+        }
+    }
+
+    fn is_stt_ready(&self) -> bool {
+        match self.settings.stt_provider {
+            SttProvider::Local => self.selected_model_path().is_some(),
+            SttProvider::Groq | SttProvider::Grok => {
+                self.stt_api_key_for_active_provider().is_some()
+            }
+        }
+    }
+
     fn start_recording(&mut self) {
-        let Some(model_path) = self.selected_model_path() else {
-            self.notice = Some(NoticeSnapshot {
-                kind: "warning".to_string(),
-                message: "No model selected. Choose or download a GGUF model in General.".to_string(),
-            });
-            let _ = self.proxy.send_event(UserEvent::ShowWindow);
-            return;
+        let model_path = match self.settings.stt_provider {
+            SttProvider::Local => {
+                let Some(path) = self.selected_model_path() else {
+                    self.notice = Some(NoticeSnapshot {
+                        kind: "warning".to_string(),
+                        message: "No model selected. Choose or download a GGUF model in General."
+                            .to_string(),
+                    });
+                    let _ = self.proxy.send_event(UserEvent::ShowWindow);
+                    return;
+                };
+                Some(path)
+            }
+            SttProvider::Groq | SttProvider::Grok => {
+                if self.stt_api_key_for_active_provider().is_none() {
+                    self.notice = Some(NoticeSnapshot {
+                        kind: "warning".to_string(),
+                        message: format!(
+                            "No {} API key configured. Add one in General settings.",
+                            self.settings.stt_provider.display_name()
+                        ),
+                    });
+                    let _ = self.proxy.send_event(UserEvent::ShowWindow);
+                    return;
+                }
+                None
+            }
         };
 
         self.player.stop();
         self.mic_ready_cancel_tx = None;
+        self.recording_app_name = crate::platform_window::foreground_app_name();
         self.recording_session_id = self.recording_session_id.wrapping_add(1);
         let session_id = self.recording_session_id;
 
-        // Open/arm the microphone BEFORE starting heavy GPU model loading so virtual/AI mics
-        // (such as NVIDIA Broadcast) and cold drivers don't stall for 5-10s contending for the GPU.
         let ready_proxy = self.proxy.clone();
         let start_state = match self.audio.start(
             self.settings.selected_microphone.as_deref(),
@@ -1346,7 +1576,7 @@ impl Coordinator {
         };
 
         self.recording_preload_session = 0;
-        self.recording_model_path = Some(model_path);
+        self.recording_model_path = model_path;
         self.recording_started_at = Some(Instant::now());
         self.stopping_tail_pending = false;
         self.dictation_stage = DictationStage::Recording;
@@ -1518,6 +1748,7 @@ impl Coordinator {
             duration_ms,
             settings: Box::new(self.settings.clone()),
             model_path: self.selected_model_path(),
+            stt_api_key: self.stt_api_key_for_active_provider(),
             cancel,
         });
 
@@ -1529,12 +1760,27 @@ impl Coordinator {
         if self.dictation_stage != DictationStage::Idle || self.retranscribing_id.is_some() {
             return;
         }
-        let Some(model_path) = self.selected_model_path() else {
-            self.notice = Some(NoticeSnapshot {
-                kind: "warning".to_string(),
-                message: "Select a model before re-transcribing.".to_string(),
-            });
-            return;
+        let model_path = if self.settings.stt_provider == SttProvider::Local {
+            let Some(path) = self.selected_model_path() else {
+                self.notice = Some(NoticeSnapshot {
+                    kind: "warning".to_string(),
+                    message: "Select a model before re-transcribing.".to_string(),
+                });
+                return;
+            };
+            Some(path)
+        } else {
+            if self.stt_api_key_for_active_provider().is_none() {
+                self.notice = Some(NoticeSnapshot {
+                    kind: "warning".to_string(),
+                    message: format!(
+                        "Configure your {} API key before re-transcribing.",
+                        self.settings.stt_provider.display_name()
+                    ),
+                });
+                return;
+            }
+            None
         };
         let pcm_16k = match self.history.load_pcm_16k(id) {
             Ok(p) => p,
@@ -1560,7 +1806,8 @@ impl Coordinator {
             pcm_16k,
             duration_ms,
             settings: Box::new(self.settings.clone()),
-            model_path: Some(model_path),
+            model_path,
+            stt_api_key: self.stt_api_key_for_active_provider(),
             cancel,
         });
 
@@ -1619,7 +1866,10 @@ impl Coordinator {
             DictationStage::Recording => TrayIconStatus::Recording,
             DictationStage::Transcribing | DictationStage::Pasting => TrayIconStatus::Transcribing,
             DictationStage::Idle => {
-                if self.settings.selected_model.is_none() || self.model_state.status == "error" {
+                if !self.is_stt_ready()
+                    || (self.settings.stt_provider == SttProvider::Local
+                        && self.model_state.status == "error")
+                {
                     TrayIconStatus::Warning
                 } else {
                     TrayIconStatus::Idle
@@ -1697,6 +1947,15 @@ impl Coordinator {
                 .handy_model_path
                 .as_ref()
                 .map(|p| p.display().to_string()),
+            api_keys: self.secrets.all_statuses(),
+            cleanup_model: recommended_cleanup_model_info(&self.paths.cleanup_models_dir),
+            cleanup_binary_available: LocalCleanupRunner::binary_available(),
+            cleanup_download: self.cleanup_download.clone(),
+            provider_models: self.provider_models.clone(),
+            provider_models_loading: self.provider_models_loading.clone(),
+            provider_models_error: self.provider_models_error.clone(),
+            cleanup_test_result: self.cleanup_test_result.clone(),
+            cleanup_testing_provider: self.cleanup_testing_provider.clone(),
             notice: self.notice.clone(),
             paths: PathsSnapshot {
                 app_data_dir: self.paths.app_data_dir.display().to_string(),
@@ -1838,15 +2097,426 @@ impl Coordinator {
             });
     }
 
+    pub fn on_cleanup_done(&mut self, done: CleanupDonePayload) {
+        if done.request_id != self.active_request_id {
+            return;
+        }
+        self.active_cancel = None;
+        self.hotkey.set_cancel_armed(false);
+        self.finish_transcript_delivery(done);
+    }
+
+    pub fn on_cleanup_cancelled(&mut self, request_id: u64) {
+        if request_id != self.active_request_id {
+            return;
+        }
+        self.active_cancel = None;
+        self.retranscribing_id = None;
+        self.dictation_stage = DictationStage::Idle;
+        self.hotkey.set_cancel_armed(false);
+        self.sync_overlay();
+        self.sync_tray();
+    }
+
+    pub fn on_provider_models_fetched(
+        &mut self,
+        provider: String,
+        result: Result<Vec<String>, String>,
+    ) {
+        self.provider_models_loading.insert(provider.clone(), false);
+        match result {
+            Ok(models) => {
+                self.provider_models.insert(provider.clone(), models);
+                self.provider_models_error.remove(&provider);
+            }
+            Err(err) => {
+                self.provider_models_error.insert(provider, err);
+            }
+        }
+    }
+
+    pub fn on_cleanup_test_done(&mut self, result: TestProviderResult) {
+        self.cleanup_testing_provider = None;
+        self.cleanup_test_result = Some(result);
+    }
+
+    fn finish_transcript_delivery(&mut self, done: CleanupDonePayload) {
+        if let Some(msg) = done.notice {
+            self.notice = Some(NoticeSnapshot {
+                kind: "warning".to_string(),
+                message: msg,
+            });
+        }
+
+        let cleaned_trimmed = done.cleaned_text.trim().to_string();
+        let raw_trimmed = done.raw_text.trim().to_string();
+        let stored_raw = (!raw_trimmed.is_empty() && raw_trimmed != cleaned_trimmed)
+            .then_some(raw_trimmed);
+
+        if let Some(hist_id) = done.retranscribe_history_id {
+            self.retranscribing_id = None;
+            self.history.update_text(
+                &hist_id,
+                cleaned_trimmed,
+                stored_raw,
+                done.model_name,
+                done.language,
+            );
+            self.dictation_stage = DictationStage::Idle;
+            self.sync_overlay();
+            self.sync_tray();
+            return;
+        }
+
+        if cleaned_trimmed.is_empty() {
+            self.dictation_stage = DictationStage::Idle;
+            self.sync_overlay();
+            self.sync_tray();
+            return;
+        }
+
+        self.history.add_dictation(NewDictation {
+            pcm_16k: &done.pcm_16k,
+            duration_ms: done.duration_ms,
+            model_name: done.model_name,
+            language: done.language,
+            text: cleaned_trimmed,
+            raw_text: stored_raw,
+            retention: self.settings.recording_retention_period,
+            history_limit: self.settings.history_limit,
+        });
+
+        self.dictation_stage = DictationStage::Pasting;
+        self.sync_overlay();
+        self.sync_tray();
+
+        let settings_for_paste = self.settings.clone();
+        let paste_proxy = self.proxy.clone();
+        let text_for_paste = done.cleaned_text.clone();
+        if thread::Builder::new()
+            .name("hush-paste".to_string())
+            .spawn(move || {
+                let outcome = deliver_transcript(&text_for_paste, &settings_for_paste);
+                let _ = paste_proxy.send_event(UserEvent::PasteFinished(outcome));
+            })
+            .is_err()
+        {
+            let outcome = deliver_transcript(&done.cleaned_text, &self.settings);
+            self.on_paste_finished(outcome);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_cleanup_stage(
+        &mut self,
+        request_id: u64,
+        retranscribe_history_id: Option<String>,
+        pcm_16k: Vec<f32>,
+        duration_ms: u64,
+        model_name: String,
+        language: Option<String>,
+        raw_text: String,
+        cancel: CancelToken,
+    ) {
+        let settings = self.settings.clone();
+        let cleanup_models_dir = self.paths.cleanup_models_dir.clone();
+        let secrets = self.secrets.clone();
+        let cleanup_service = Arc::clone(&self.cleanup_service);
+        let local_runner = self.local_cleanup.clone();
+        let app_name = self.recording_app_name.clone();
+        let proxy = self.proxy.clone();
+
+        thread::Builder::new()
+            .name("hush-cleanup-stage".to_string())
+            .spawn(move || {
+                let effective_lang = language
+                    .clone()
+                    .or_else(|| {
+                        (settings.selected_language != "auto")
+                            .then(|| settings.selected_language.clone())
+                    });
+                let input = CleanupInput {
+                    transcript: raw_text.clone(),
+                    app_name,
+                    field_text: None,
+                    language: effective_lang,
+                    tone: settings.cleanup.tone,
+                };
+                let timeout = Duration::from_millis(settings.cleanup.timeout_ms.clamp(500, 30_000));
+                let unload_immediately =
+                    settings.model_unload_timeout == ModelUnloadTimeout::Immediately;
+                let local_model_path = resolve_cleanup_model_path(
+                    &cleanup_models_dir,
+                    settings.cleanup.local_model.as_deref(),
+                );
+
+                let (cleaned_text, notice) = match settings.cleanup.mode {
+                    CleanupMode::Local => {
+                        if let Some(ref model_path) = local_model_path {
+                            match local_runner.clean(
+                                model_path,
+                                &input,
+                                settings.threads,
+                                timeout.max(Duration::from_secs(12)),
+                                unload_immediately,
+                                &cancel,
+                            ) {
+                                Ok((cleaned, _)) => {
+                                    (apply_post_cleanup(&cleaned, &settings), None)
+                                }
+                                Err(CleanupError::Cancelled) => {
+                                    let _ = proxy.send_event(UserEvent::CleanupCancelled {
+                                        request_id,
+                                    });
+                                    return;
+                                }
+                                Err(_) => (clean_transcript(&raw_text, &settings), None),
+                            }
+                        } else {
+                            (clean_transcript(&raw_text, &settings), None)
+                        }
+                    }
+                    CleanupMode::Cloud => {
+                        let providers: Vec<Box<dyn CleanupProvider>> = settings
+                            .cleanup
+                            .providers
+                            .iter()
+                            .filter(|p| p.enabled)
+                            .filter_map(|p| {
+                                let key = secrets.get_key(p.id.secret_key_name())?;
+                                Some(Box::new(OpenAiCompatProvider::new(
+                                    p.id,
+                                    key,
+                                    p.model.clone(),
+                                )) as Box<dyn CleanupProvider>)
+                            })
+                            .collect();
+
+                        match cleanup_service.run_cloud_with_providers(
+                            &input,
+                            &providers,
+                            timeout,
+                            &cancel,
+                            settings.filler_word_removal_enabled,
+                        ) {
+                            Ok(outcome) => {
+                                if outcome.used_provider.as_deref() == Some("rules")
+                                    && settings.cleanup.local_fallback
+                                    && let Some(ref model_path) = local_model_path
+                                {
+                                    match local_runner.clean(
+                                        model_path,
+                                        &input,
+                                        settings.threads,
+                                        timeout.max(Duration::from_secs(12)),
+                                        unload_immediately,
+                                        &cancel,
+                                    ) {
+                                        Ok((local_cleaned, _)) => (
+                                            apply_post_cleanup(&local_cleaned, &settings),
+                                            outcome.notice,
+                                        ),
+                                        Err(CleanupError::Cancelled) => {
+                                            let _ = proxy.send_event(UserEvent::CleanupCancelled {
+                                                request_id,
+                                            });
+                                            return;
+                                        }
+                                        Err(_) => (
+                                            apply_post_cleanup(&outcome.text, &settings),
+                                            outcome.notice,
+                                        ),
+                                    }
+                                } else {
+                                    (apply_post_cleanup(&outcome.text, &settings), outcome.notice)
+                                }
+                            }
+                            Err(CleanupError::Cancelled) => {
+                                let _ = proxy
+                                    .send_event(UserEvent::CleanupCancelled { request_id });
+                                return;
+                            }
+                            Err(_) => (clean_transcript(&raw_text, &settings), None),
+                        }
+                    }
+                    CleanupMode::Off | CleanupMode::Rules => {
+                        (clean_transcript(&raw_text, &settings), None)
+                    }
+                };
+
+                let _ = proxy.send_event(UserEvent::CleanupDone(CleanupDonePayload {
+                    request_id,
+                    retranscribe_history_id,
+                    pcm_16k,
+                    duration_ms,
+                    model_name,
+                    language,
+                    raw_text,
+                    cleaned_text,
+                    notice,
+                }));
+            })
+            .ok();
+    }
+
+    fn start_cleanup_model_download(&mut self) {
+        if self.cleanup_download_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cleanup_download_rx = Some(rx);
+        self.cleanup_download_cancel = Some(Arc::clone(&cancel));
+        self.cleanup_download = DownloadSnapshot {
+            active: true,
+            model_name: RECOMMENDED_CLEANUP_MODEL_DISPLAY.to_string(),
+            received_bytes: 0,
+            total_bytes: RECOMMENDED_CLEANUP_MODEL_BYTES,
+            bytes_per_sec: 0,
+            stage: "Connecting to Hugging Face…".to_string(),
+            error: None,
+        };
+
+        let dir = self.paths.cleanup_models_dir.clone();
+        let proxy = self.proxy.clone();
+        thread::Builder::new()
+            .name("hush-cleanup-dl".to_string())
+            .spawn(move || {
+                download_recommended_cleanup_model(dir, cancel, move |ev| {
+                    let _ = tx.send(ev);
+                    let _ = proxy.send_event(UserEvent::Wake);
+                });
+            })
+            .ok();
+    }
+
+    fn start_fetch_provider_models(&mut self, provider_str: &str) {
+        let Some(pid) = CleanupProviderId::parse(provider_str) else {
+            return;
+        };
+        let key_name = pid.secret_key_name().to_string();
+        let api_key = self.secrets.get_key(&key_name).unwrap_or_default();
+        self.provider_models_loading.insert(key_name.clone(), true);
+        self.provider_models_error.remove(&key_name);
+        let proxy = self.proxy.clone();
+        thread::Builder::new()
+            .name("hush-provider-models".to_string())
+            .spawn(move || {
+                let result = fetch_provider_models(pid, &api_key);
+                let _ = proxy.send_event(UserEvent::ProviderModelsFetched {
+                    provider: key_name,
+                    result,
+                });
+            })
+            .ok();
+    }
+
+    fn start_test_cleanup_provider(&mut self, provider_str: &str) {
+        self.cleanup_testing_provider = Some(provider_str.to_string());
+        self.cleanup_test_result = None;
+        let proxy = self.proxy.clone();
+
+        if provider_str == "local" {
+            let local_runner = self.local_cleanup.clone();
+            let model_path = resolve_cleanup_model_path(
+                &self.paths.cleanup_models_dir,
+                self.settings.cleanup.local_model.as_deref(),
+            );
+            let tone = self.settings.cleanup.tone;
+            let threads = self.settings.threads;
+            let unload_immediately =
+                self.settings.model_unload_timeout == ModelUnloadTimeout::Immediately;
+            thread::Builder::new()
+                .name("hush-test-local-cleanup".to_string())
+                .spawn(move || {
+                    let Some(path) = model_path else {
+                        let _ = proxy.send_event(UserEvent::CleanupTestDone(TestProviderResult {
+                            provider: "local".to_string(),
+                            ok: false,
+                            output: None,
+                            latency_ms: 0,
+                            rate_limited: false,
+                            error: Some("Download ScribeKey Fast first.".to_string()),
+                        }));
+                        return;
+                    };
+                    let input = CleanupInput {
+                        transcript: TEST_SAMPLE_TRANSCRIPT.to_string(),
+                        app_name: Some("Hush".to_string()),
+                        field_text: None,
+                        language: Some("en".to_string()),
+                        tone,
+                    };
+                    let res = match local_runner.clean(
+                        &path,
+                        &input,
+                        threads,
+                        Duration::from_secs(20),
+                        unload_immediately,
+                        &CancelToken::new(),
+                    ) {
+                        Ok((output, latency_ms)) => TestProviderResult {
+                            provider: "local".to_string(),
+                            ok: true,
+                            output: Some(output),
+                            latency_ms,
+                            rate_limited: false,
+                            error: None,
+                        },
+                        Err(err) => TestProviderResult {
+                            provider: "local".to_string(),
+                            ok: false,
+                            output: None,
+                            latency_ms: 0,
+                            rate_limited: false,
+                            error: Some(err.display_message()),
+                        },
+                    };
+                    let _ = proxy.send_event(UserEvent::CleanupTestDone(res));
+                })
+                .ok();
+            return;
+        }
+
+        let Some(pid) = CleanupProviderId::parse(provider_str) else {
+            self.cleanup_testing_provider = None;
+            return;
+        };
+        let api_key = self
+            .secrets
+            .get_key(pid.secret_key_name())
+            .unwrap_or_default();
+        let model = self
+            .settings
+            .cleanup
+            .providers
+            .iter()
+            .find(|p| p.id == pid)
+            .map(|p| p.model.clone())
+            .unwrap_or_else(|| pid.default_model().to_string());
+        let timeout_ms = self.settings.cleanup.timeout_ms;
+        thread::Builder::new()
+            .name("hush-test-cloud-cleanup".to_string())
+            .spawn(move || {
+                let res = test_cleanup_provider(pid, api_key, model, timeout_ms);
+                let _ = proxy.send_event(UserEvent::CleanupTestDone(res));
+            })
+            .ok();
+    }
+
     pub fn shutdown(&mut self) {
         self.cancel_active_dictation();
         self.audio.cancel_startup_warmup();
         if let Some(cancel) = &self.download_cancel {
             cancel.store(true, Ordering::Relaxed);
         }
+        if let Some(cancel) = &self.cleanup_download_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
         if let Some(cancel) = &self.update_download_cancel {
             cancel.store(true, Ordering::Relaxed);
         }
+        self.local_cleanup.shutdown();
         self.player.stop();
         self.engine.send(EngineCmd::Shutdown);
     }

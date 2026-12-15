@@ -33,6 +33,7 @@ export function HistoryPage({ snapshot }: HistoryPageProps): React.ReactElement 
   const [query, setQuery] = useState("");
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+  const [showRawIds, setShowRawIds] = useState<Record<string, boolean>>({});
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -116,7 +117,10 @@ export function HistoryPage({ snapshot }: HistoryPageProps): React.ReactElement 
             const isPlaying = snapshot.playing_history_id === entry.id;
             const isRetranscribing = snapshot.retranscribing_id === entry.id;
             const isExpanded = Boolean(expandedIds[entry.id]);
-            const isLong = entry.text.length > 260 || entry.text.includes("\n");
+            const hasRaw = Boolean(entry.raw_text && entry.raw_text.trim() !== entry.text.trim());
+            const showingRaw = hasRaw && Boolean(showRawIds[entry.id]);
+            const displayedText = showingRaw ? (entry.raw_text ?? entry.text) : entry.text;
+            const isLong = displayedText.length > 260 || displayedText.includes("\n");
 
             return (
               <div key={entry.id} className="px-4 py-3.5 space-y-2.5">
@@ -222,27 +226,43 @@ export function HistoryPage({ snapshot }: HistoryPageProps): React.ReactElement 
                     !isExpanded && isLong && "line-clamp-4",
                   )}
                 >
-                  {entry.text || (
+                  {displayedText || (
                     <span className="italic text-muted-foreground">
                       (Empty transcript)
                     </span>
                   )}
                 </p>
 
-                {isLong && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setExpandedIds((prev) => ({
-                        ...prev,
-                        [entry.id]: !isExpanded,
-                      }))
-                    }
-                    className="text-xs font-medium text-muted-foreground hover:text-foreground"
-                  >
-                    {isExpanded ? "Show less" : "Show more"}
-                  </button>
-                )}
+                <div className="flex items-center gap-3">
+                  {isLong && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setExpandedIds((prev) => ({
+                          ...prev,
+                          [entry.id]: !isExpanded,
+                        }))
+                      }
+                      className="text-xs font-medium text-muted-foreground hover:text-foreground"
+                    >
+                      {isExpanded ? "Show less" : "Show more"}
+                    </button>
+                  )}
+                  {hasRaw && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setShowRawIds((prev) => ({
+                          ...prev,
+                          [entry.id]: !showingRaw,
+                        }))
+                      }
+                      className="text-xs font-medium text-muted-foreground hover:text-foreground"
+                    >
+                      {showingRaw ? "Show cleaned" : "Show raw"}
+                    </button>
+                  )}
+                </div>
               </div>
             );
           })}

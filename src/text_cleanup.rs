@@ -1,17 +1,40 @@
-use crate::settings::Settings;
+use hush_core::cleanup_rules::run_rules_pass;
 
-const FILLER_WORDS: &[&str] = &["um", "uh", "uhh", "umm", "hmm", "hm", "er", "erm", "ah", "ahh"];
+use crate::settings::{CleanupMode, Settings};
 
-pub fn clean_transcript(raw: &str, settings: &Settings) -> String {
-    let mut text = raw.trim().to_string();
+pub fn apply_post_cleanup(cleaned: &str, settings: &Settings) -> String {
+    let mut text = cleaned.trim().to_string();
     if text.is_empty() {
         return String::new();
     }
+    if !settings.custom_words.is_empty() {
+        text = apply_custom_words(
+            &text,
+            &settings.custom_words,
+            settings.word_correction_threshold,
+        );
+    }
+    if settings.append_trailing_space && !text.ends_with(' ') && !text.ends_with('\n') {
+        text.push(' ');
+    }
+    text
+}
 
-    if settings.filler_word_removal_enabled {
-        text = remove_filler_words(&text);
+pub fn clean_transcript(raw: &str, settings: &Settings) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
     }
 
+    if settings.cleanup.mode == CleanupMode::Off {
+        let mut text = trimmed.to_string();
+        if settings.append_trailing_space && !text.ends_with(' ') {
+            text.push(' ');
+        }
+        return text;
+    }
+
+    let mut text = run_rules_pass(trimmed, settings.filler_word_removal_enabled);
     if !settings.custom_words.is_empty() {
         text = apply_custom_words(
             &text,
@@ -20,60 +43,15 @@ pub fn clean_transcript(raw: &str, settings: &Settings) -> String {
         );
     }
 
-    text = collapse_whitespace(&text);
-
     if text.is_empty() {
         return String::new();
     }
 
-    if settings.append_trailing_space {
+    if settings.append_trailing_space && !text.ends_with(' ') && !text.ends_with('\n') {
         text.push(' ');
     }
 
     text
-}
-
-fn remove_filler_words(input: &str) -> String {
-    let tokens: Vec<&str> = input.split_whitespace().collect();
-    if tokens.is_empty() {
-        return String::new();
-    }
-
-    let mut out: Vec<String> = Vec::with_capacity(tokens.len());
-    let mut capitalize_next = false;
-
-    for tok in tokens {
-        let (lead, core, trail) = split_punctuation(tok);
-        let lower = core.to_ascii_lowercase();
-        let is_filler = !core.is_empty() && FILLER_WORDS.contains(&lower.as_str());
-
-        if is_filler {
-            // Preserve sentence capitalization if filler started a sentence (e.g., "Um, hello" -> "Hello").
-            let started_sentence =
-                core.chars().next().is_some_and(|c| c.is_uppercase()) && out.is_empty()
-                    || out
-                        .last()
-                        .is_some_and(|prev| prev.ends_with(['.', '!', '?']));
-            if started_sentence || trail.contains('.') || trail.contains('!') || trail.contains('?')
-            {
-                capitalize_next = true;
-            }
-            continue;
-        }
-
-        let mut word = String::new();
-        word.push_str(lead);
-        if capitalize_next {
-            word.push_str(&capitalize_first(core));
-            capitalize_next = false;
-        } else {
-            word.push_str(core);
-        }
-        word.push_str(trail);
-        out.push(word);
-    }
-
-    out.join(" ")
 }
 
 fn apply_custom_words(input: &str, custom_words: &[String], threshold: f32) -> String {
@@ -146,37 +124,6 @@ fn split_punctuation(token: &str) -> (&str, &str, &str) {
         }
     }
     (&token[..start], &token[start..end], &token[end..])
-}
-
-fn capitalize_first(s: &str) -> String {
-    let mut chars = s.chars();
-    let Some(first) = chars.next() else {
-        return String::new();
-    };
-    let mut out = String::with_capacity(s.len());
-    out.extend(first.to_uppercase());
-    out.push_str(chars.as_str());
-    out
-}
-
-fn collapse_whitespace(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut prev_space = false;
-    for ch in s.trim().chars() {
-        if ch.is_whitespace() {
-            if !prev_space {
-                out.push(' ');
-                prev_space = true;
-            }
-        } else {
-            if (ch == ',' || ch == '.' || ch == '!' || ch == '?') && out.ends_with(' ') {
-                out.pop();
-            }
-            out.push(ch);
-            prev_space = false;
-        }
-    }
-    out
 }
 
 fn levenshtein(a: &str, b: &str) -> usize {

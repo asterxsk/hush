@@ -31,6 +31,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.*
 import androidx.lifecycle.*
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -188,8 +189,13 @@ fun HushApp() {
                                 Column {
                                     Text(if (setup) "Hush Setup" else "Hush", fontWeight = FontWeight.SemiBold)
                                     if (!setup) {
+                                        val activeLabel = when (engine.sttProvider()) {
+                                            "groq" -> "Groq Whisper"
+                                            "grok" -> "Grok STT"
+                                            else -> engine.selectedModel()?.name?.removeSuffix(".gguf") ?: "No active voice model"
+                                        }
                                         Text(
-                                            engine.selectedModel()?.name?.removeSuffix(".gguf") ?: "No active voice model",
+                                            activeLabel,
                                             fontSize = 9.sp,
                                             color = LocalMuted.current,
                                             maxLines = 1,
@@ -265,12 +271,12 @@ fun HushApp() {
                             )
                             if (step == 0) {
                                 Heading(
-                                    "Your voice. On your device.",
-                                    "Download a voice model to get started with private, local dictation.",
+                                    "Choose how Hush runs.",
+                                    "Both options are free: run 100% locally on your device (recommended), or use a free Groq API key with zero download.",
                                 )
-                                ModelSection { import.launch(arrayOf("*/*")) }
+                                OnboardingModeChooser { import.launch(arrayOf("*/*")) }
                                 Button(onClick = { step = 1 }, modifier = Modifier.fillMaxWidth()) {
-                                    Text(if (engine.models.collectAsState().value.isEmpty()) "Skip for now" else "Continue")
+                                    Text(if (engine.isSttReady()) "Continue" else "Skip for now")
                                 }
                             } else {
                                 Heading(
@@ -295,7 +301,7 @@ fun HushApp() {
                         when (tab) {
                             0 -> Page {
                                 Heading("General", "Local dictation, exactly how you like it.")
-                                ModelSection { import.launch(arrayOf("*/*")) }
+                                SttProviderSection { import.launch(arrayOf("*/*")) }
                                 PillStatus()
                                 Section("Dictation") {
                                     LanguageChoice()
@@ -358,6 +364,8 @@ fun HushApp() {
                                     listOf(
                                         "transcribe.cpp & ggml" to "MIT",
                                         "Fluid Speech Pro" to "CC BY 4.0",
+                                        "ScribeKey Fast (by ScribeKey)" to "LFM Open 1.0",
+                                        "llama.cpp" to "MIT",
                                         "Silero VAD" to "MIT",
                                         "Handy Sound Assets" to "MIT",
                                         "Kenney Interface Sounds" to "CC0 1.0",
@@ -1101,6 +1109,7 @@ private fun AdvancedPage() {
             }
         }
         Section("Transcript Cleanup") {
+            CleanupSettingsContent()
             Toggle("Filler Word Removal", "remove_fillers", true)
             VocabularyEditor()
             SliderRow("Fuzzy Match Threshold (%)", "fuzzy", 18, 0..50)
@@ -1206,8 +1215,18 @@ private fun HistoryPage() {
         LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp), contentPadding = PaddingValues(bottom = 24.dp)) {
             items(filtered, key = { it.id }) { entry ->
                 Section(SimpleDateFormat("MMM d · HH:mm", Locale.getDefault()).format(Date(entry.timestamp))) {
+                    var showRaw by remember(entry.id) { mutableStateOf(false) }
+                    val hasRaw = entry.rawText.isNotBlank() && entry.rawText.trim() != entry.text.trim()
                     Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text(entry.text, fontSize = 14.sp, lineHeight = 21.sp)
+                        Text(if (showRaw && hasRaw) entry.rawText else entry.text, fontSize = 14.sp, lineHeight = 21.sp)
+                        if (hasRaw) {
+                            Text(
+                                if (showRaw) "Show cleaned" else "Show raw",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.clickable { showRaw = !showRaw },
+                            )
+                        }
                         Text(
                             "${"%.1f".format(entry.duration / 1000f)}s · ${entry.language} · ${entry.model}",
                             style = mono,
@@ -1245,5 +1264,391 @@ private fun HistoryPage() {
                 }
             }
         }
+    }
+}
+
+private fun openExternalBrowser(context: Context, url: String) {
+    runCatching {
+        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+    }
+}
+
+@Composable
+private fun OnboardingModeChooser(onImport: () -> Unit) {
+    val provider = prefs.string("stt_provider", "local")
+    val isGroq = provider == "groq"
+    val context = LocalContext.current
+    var keyDraft by rememberSaveable { mutableStateOf("") }
+
+    Section("Mode") {
+        SettingRow(
+            "Local Mode (Recommended)",
+            "Free & 100% offline. Fluid Speech Pro + optional ScribeKey Fast 350M local cleanup.",
+        ) {
+            if (!isGroq) {
+                Badge("Active")
+            } else {
+                TextButton(onClick = { prefs.set("stt_provider", "local") }) { Text("Choose", fontSize = 11.sp) }
+            }
+        }
+        SettingRow(
+            "Groq API Key (Free · No Card)",
+            "Zero model download. ~8 hrs/day Whisper STT + free Llama 3.3 70B cleanup.",
+        ) {
+            if (isGroq) {
+                Badge("Active")
+            } else {
+                TextButton(
+                    onClick = {
+                        prefs.setAll("stt_provider" to "groq", "cleanup_mode" to "cloud")
+                    },
+                ) { Text("Choose", fontSize = 11.sp) }
+            }
+        }
+    }
+
+    if (isGroq) {
+        val masked = engine.secrets.maskedKey("groq")
+        Section("Groq API Key") {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "Get a free key (no credit card) at console.groq.com/keys. Keys are encrypted with Android Keystore.",
+                    fontSize = 11.sp,
+                    color = LocalMuted.current,
+                    lineHeight = 16.sp,
+                )
+                OutlinedTextField(
+                    value = keyDraft,
+                    onValueChange = { keyDraft = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    placeholder = { Text(masked ?: "gsk_…", style = mono) },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = {
+                            if (keyDraft.isNotBlank()) {
+                                engine.setApiKey("groq", keyDraft.trim())
+                                keyDraft = ""
+                            }
+                        },
+                        enabled = keyDraft.isNotBlank(),
+                    ) { Text("Save Key") }
+                    OutlinedButton(onClick = { openExternalBrowser(context, "https://console.groq.com/keys") }) {
+                        Text("Get Free Key")
+                    }
+                }
+                if (masked != null) {
+                    Text("Saved in Android Keystore ($masked)", style = mono, color = Color(0xFF10B981))
+                }
+            }
+        }
+    } else {
+        ModelSection(onImport = onImport)
+        Section("Optional: Local AI Cleanup") {
+            LocalCleanupModelCard(enableOnDownload = true)
+        }
+    }
+}
+
+@Composable
+private fun SttProviderSection(onImport: () -> Unit) {
+    val provider = prefs.string("stt_provider", "local")
+    val context = LocalContext.current
+    var open by remember { mutableStateOf(false) }
+    var keyDraft by rememberSaveable(provider) { mutableStateOf("") }
+
+    Section("Transcription Engine") {
+        SettingRow(
+            "Provider",
+            when (provider) {
+                "groq" -> "Groq Whisper (whisper-large-v3-turbo · Free tier)"
+                "grok" -> "Grok STT (xAI · Paid)"
+                else -> "Local Model (Recommended · Free & Offline)"
+            },
+        ) {
+            Box {
+                TextButton(onClick = { open = true }) {
+                    Text(
+                        when (provider) {
+                            "groq" -> "Groq Whisper"
+                            "grok" -> "Grok STT"
+                            else -> "Local"
+                        },
+                        fontSize = 11.sp,
+                    )
+                    Icon(Icons.Outlined.ExpandMore, null, Modifier.size(15.dp))
+                }
+                DropdownMenu(open, { open = false }) {
+                    listOf(
+                        "local" to "Local Model (Recommended)",
+                        "groq" to "Groq Whisper (Free Tier)",
+                        "grok" to "Grok STT (xAI · Paid)",
+                    ).forEach { (id, label) ->
+                        DropdownMenuItem(
+                            text = { Text(label, fontSize = 13.sp) },
+                            onClick = {
+                                prefs.set("stt_provider", id)
+                                engine.onUnloadSettingChanged()
+                                open = false
+                            },
+                        )
+                    }
+                }
+            }
+        }
+        if (provider != "local") {
+            val keyName = if (provider == "groq") "groq" else "grok"
+            val masked = engine.secrets.maskedKey(keyName)
+            val keyUrl = if (provider == "groq") "https://console.groq.com/keys" else "https://console.x.ai"
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = keyDraft,
+                    onValueChange = { keyDraft = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    placeholder = { Text(masked ?: if (provider == "groq") "gsk_…" else "xai-…", style = mono) },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = {
+                            if (keyDraft.isNotBlank()) {
+                                engine.setApiKey(keyName, keyDraft.trim())
+                                keyDraft = ""
+                            }
+                        },
+                        enabled = keyDraft.isNotBlank(),
+                    ) { Text("Save") }
+                    OutlinedButton(onClick = { openExternalBrowser(context, keyUrl) }) { Text("Get Key") }
+                    if (masked != null) {
+                        TextButton(onClick = { engine.deleteApiKey(keyName) }) { Text("Clear") }
+                    }
+                }
+                if (masked != null) {
+                    Text("Encrypted in Android Keystore ($masked)", style = mono, color = Color(0xFF10B981))
+                }
+            }
+        }
+    }
+
+    if (provider == "local") {
+        ModelSection(onImport = onImport)
+    }
+}
+
+@Composable
+private fun LocalCleanupModelCard(enableOnDownload: Boolean = false) {
+    val installed by engine.cleanupModelInstalled.collectAsState()
+    val dl by engine.cleanupDownload.collectAsState()
+    val testing by engine.cleanupTestingProvider.collectAsState()
+    val testRes by engine.cleanupTestResult.collectAsState()
+
+    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("ScribeKey Fast (350M)", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                Text(
+                    "by ScribeKey · 362 MB · English · LFM Open 1.0",
+                    fontSize = 11.sp,
+                    color = LocalMuted.current,
+                )
+            }
+            if (installed) Badge("Ready") else Text("362 MB", style = mono)
+        }
+        Text(
+            "Dedicated on-device dictation cleanup (~155 ms on mobile CPU). Resolves fillers, repeats, and self-corrections offline.",
+            fontSize = 11.sp,
+            color = LocalMuted.current,
+            lineHeight = 16.sp,
+        )
+        if (dl.active) {
+            LinearProgressIndicator(progress = { dl.progress }, modifier = Modifier.fillMaxWidth())
+            Text(
+                "${(dl.progress * 100).toInt()}% · ${dl.speed / 1024} KB/s · ${dl.stage}",
+                style = mono,
+            )
+            OutlinedButton(onClick = engine::cancelCleanupDownload) { Text("Cancel") }
+        } else if (installed) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = { engine.testCleanupProvider("local") },
+                    enabled = testing == null,
+                ) { Text(if (testing == "local") "Testing…" else "Test") }
+                TextButton(onClick = engine::deleteCleanupModel) { Text("Delete") }
+            }
+        } else {
+            Button(
+                onClick = {
+                    if (enableOnDownload) prefs.set("cleanup_mode", "local")
+                    engine.downloadCleanupModel()
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Icon(Icons.Outlined.Download, null, Modifier.size(16.dp))
+                Spacer(Modifier.width(7.dp))
+                Text("Download ScribeKey Fast (362 MB)")
+            }
+        }
+        if (dl.error.isNotBlank()) {
+            Text(dl.error, fontSize = 11.sp, color = Color(0xFFEF4444))
+        }
+        if (testRes != null && testRes!!.provider == "local") {
+            val r = testRes!!
+            Text(
+                if (r.ok) "Passed (${r.latencyMs} ms): ${r.output}" else "Error: ${r.error}",
+                fontSize = 11.sp,
+                color = if (r.ok) Color(0xFF10B981) else Color(0xFFEF4444),
+            )
+        }
+    }
+    HorizontalDivider(color = LocalBorder.current, thickness = .5.dp)
+}
+
+@Composable
+private fun CleanupSettingsContent() {
+    val mode = prefs.string("cleanup_mode", "rules")
+    val tone = prefs.string("cleanup_tone", "neutral")
+    val context = LocalContext.current
+
+    Choice("Cleanup Mode", "cleanup_mode", listOf("off", "rules", "local", "cloud"), "rules")
+    if (mode == "local" || mode == "cloud") {
+        Choice("Tone", "cleanup_tone", listOf("neutral", "casual", "formal"), tone)
+    }
+    if (mode == "local" || (mode == "cloud" && prefs.bool("cleanup_local_fallback", true))) {
+        LocalCleanupModelCard()
+    }
+    if (mode == "cloud") {
+        val providers = prefs.cleanupProviders()
+        val fetchedMap by engine.providerModels.collectAsState()
+        val loadingMap by engine.providerModelsLoading.collectAsState()
+        val testing by engine.cleanupTestingProvider.collectAsState()
+        val testRes by engine.cleanupTestResult.collectAsState()
+
+        providers.forEachIndexed { idx, provider ->
+            val label = when (provider.id) {
+                "groq" -> "Groq (Free · No Card)"
+                "cerebras" -> "Cerebras (Free)"
+                else -> "Google AI Studio (Free)"
+            }
+            val keyUrl = when (provider.id) {
+                "groq" -> "https://console.groq.com/keys"
+                "cerebras" -> "https://cloud.cerebras.ai"
+                else -> "https://aistudio.google.com/apikey"
+            }
+            val masked = engine.secrets.maskedKey(provider.id)
+            var keyDraft by rememberSaveable(provider.id) { mutableStateOf("") }
+            var modelMenu by remember(provider.id) { mutableStateOf(false) }
+            val modelChoices = (listOf(provider.model, HushSettings.defaultModelFor(provider.id)) + (fetchedMap[provider.id] ?: emptyList()))
+                .filter { it.isNotBlank() }
+                .distinct()
+
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("${idx + 1}. $label", Modifier.weight(1f), fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    IconButton(
+                        onClick = {
+                            if (idx > 0) {
+                                val next = providers.toMutableList()
+                                val item = next.removeAt(idx)
+                                next.add(idx - 1, item)
+                                prefs.saveCleanupProviders(next)
+                            }
+                        },
+                        enabled = idx > 0,
+                        modifier = Modifier.size(28.dp),
+                    ) { Icon(Icons.Outlined.KeyboardArrowUp, "Move up", Modifier.size(18.dp)) }
+                    IconButton(
+                        onClick = {
+                            if (idx < providers.lastIndex) {
+                                val next = providers.toMutableList()
+                                val item = next.removeAt(idx)
+                                next.add(idx + 1, item)
+                                prefs.saveCleanupProviders(next)
+                            }
+                        },
+                        enabled = idx < providers.lastIndex,
+                        modifier = Modifier.size(28.dp),
+                    ) { Icon(Icons.Outlined.KeyboardArrowDown, "Move down", Modifier.size(18.dp)) }
+                    Switch(
+                        checked = provider.enabled,
+                        onCheckedChange = { checked ->
+                            prefs.saveCleanupProviders(providers.map { if (it.id == provider.id) it.copy(enabled = checked) else it })
+                        },
+                        modifier = Modifier.height(28.dp),
+                    )
+                }
+                if (provider.id == "gemini") {
+                    Text(
+                        "Privacy notice: Google AI Studio free-tier data may be used to improve products. Not for sensitive dictation.",
+                        fontSize = 11.sp,
+                        color = Color(0xFFF59E0B),
+                        lineHeight = 16.sp,
+                    )
+                }
+                OutlinedTextField(
+                    value = keyDraft,
+                    onValueChange = { keyDraft = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    placeholder = { Text(masked ?: "Paste API key…", style = mono) },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(
+                        onClick = {
+                            if (keyDraft.isNotBlank()) {
+                                engine.setApiKey(provider.id, keyDraft.trim())
+                                keyDraft = ""
+                            }
+                        },
+                        enabled = keyDraft.isNotBlank(),
+                    ) { Text("Save Key", fontSize = 11.sp) }
+                    TextButton(onClick = { openExternalBrowser(context, keyUrl) }) {
+                        Text("Get Key", fontSize = 11.sp)
+                    }
+                    if (masked != null) {
+                        TextButton(onClick = { engine.deleteApiKey(provider.id) }) { Text("Clear", fontSize = 11.sp) }
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Box(Modifier.weight(1f)) {
+                        OutlinedButton(onClick = { modelMenu = true }, modifier = Modifier.fillMaxWidth()) {
+                            Text(provider.model.ifBlank { HushSettings.defaultModelFor(provider.id) }, style = mono, maxLines = 1)
+                        }
+                        DropdownMenu(modelMenu, { modelMenu = false }, modifier = Modifier.heightIn(max = 320.dp)) {
+                            modelChoices.forEach { m ->
+                                DropdownMenuItem(
+                                    text = { Text(m, style = mono) },
+                                    onClick = {
+                                        prefs.saveCleanupProviders(providers.map { if (it.id == provider.id) it.copy(model = m) else it })
+                                        modelMenu = false
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    TextButton(
+                        onClick = { engine.fetchProviderModels(provider.id) },
+                        enabled = masked != null && loadingMap[provider.id] != true,
+                    ) { Text(if (loadingMap[provider.id] == true) "…" else "Models", fontSize = 11.sp) }
+                    TextButton(
+                        onClick = { engine.testCleanupProvider(provider.id) },
+                        enabled = masked != null && testing == null,
+                    ) { Text(if (testing == provider.id) "…" else "Test", fontSize = 11.sp) }
+                }
+                if (testRes != null && testRes!!.provider == provider.id) {
+                    val r = testRes!!
+                    Text(
+                        if (r.ok) "Passed (${r.latencyMs} ms): ${r.output}" else "Error (${r.latencyMs} ms): ${r.error}",
+                        fontSize = 11.sp,
+                        color = if (r.ok) Color(0xFF10B981) else if (r.rateLimited) Color(0xFFF59E0B) else Color(0xFFEF4444),
+                    )
+                }
+            }
+            HorizontalDivider(color = LocalBorder.current, thickness = .5.dp)
+        }
+        Toggle("Fall Back to Local", "cleanup_local_fallback", true, "Use ScribeKey Fast (if downloaded) or rules if cloud providers fail")
     }
 }

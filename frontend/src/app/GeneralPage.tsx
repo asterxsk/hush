@@ -1,6 +1,8 @@
 import {
   Download,
+  ExternalLink,
   FolderOpen,
+  KeyRound,
   Play,
   RefreshCw,
   Volume2,
@@ -11,6 +13,7 @@ import { useEffect, useState } from "react";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { Progress } from "@/components/ui/progress";
 import {
   Select,
@@ -35,6 +38,7 @@ import type {
   HushSnapshot,
   ShortcutActivation,
   SoundTheme,
+  SttProvider,
 } from "@/lib/types";
 
 interface GeneralPageProps {
@@ -89,6 +93,10 @@ export function GeneralPage({
   const [volumePct, setVolumePct] = useState(() =>
     Math.round(settings.audio_feedback_volume * 100),
   );
+  const [sttKeyDraft, setSttKeyDraft] = useState("");
+  const sttProvider: SttProvider = settings.stt_provider ?? "local";
+  const sttKeyProvider = sttProvider === "groq" ? "groq" : sttProvider === "grok" ? "grok" : null;
+  const sttKeyStatus = sttKeyProvider ? snapshot.api_keys?.[sttKeyProvider] : null;
 
   useEffect(() => {
     setVolumePct(Math.round(settings.audio_feedback_volume * 100));
@@ -102,14 +110,14 @@ export function GeneralPage({
   return (
     <div className="space-y-6 pb-4">
 
-      {model_state.status === "error" && model_state.error && (
+      {sttProvider === "local" && model_state.status === "error" && model_state.error && (
         <Alert variant="error">
           <AlertTitle>Model failed to load</AlertTitle>
           <AlertDescription>{model_state.error}</AlertDescription>
         </Alert>
       )}
 
-      {models.length === 0 && !download.active && (
+      {sttProvider === "local" && models.length === 0 && !download.active && (
         <Alert variant="info">
           <AlertTitle>No speech model found in your models folder</AlertTitle>
           <AlertDescription>
@@ -230,8 +238,110 @@ export function GeneralPage({
 
       <SettingsSection
         title="Model & Compute"
-        description="Local transcribe.cpp GGUF/GGML inference with automatic GPU detection."
+        description="Local transcribe.cpp GGUF/GGML inference (recommended) or optional cloud speech-to-text API."
       >
+        <SettingRow
+          title="Transcription Engine"
+          description="Local stays 100% offline. Groq Whisper offers a free tier (~8 hrs audio/day, no card)."
+        >
+          <Select
+            value={sttProvider}
+            onValueChange={(value) => {
+              if (value) {
+                onPatchSettings({ stt_provider: value as SttProvider });
+                setSttKeyDraft("");
+              }
+            }}
+          >
+            <SelectTrigger className="w-64">
+              <SelectValue>
+                {sttProvider === "local"
+                  ? "Local Model (Recommended)"
+                  : sttProvider === "groq"
+                    ? "Groq Whisper (Free Tier)"
+                    : "Grok STT (xAI · Paid)"}
+              </SelectValue>
+            </SelectTrigger>
+            <SelectPopup>
+              <SelectItem value="local">Local Model (Recommended)</SelectItem>
+              <SelectItem value="groq">Groq Whisper (Free Tier)</SelectItem>
+              <SelectItem value="grok">Grok STT (xAI · Paid)</SelectItem>
+            </SelectPopup>
+          </Select>
+        </SettingRow>
+
+        {sttKeyProvider && (
+          <SettingRow
+            title={sttProvider === "groq" ? "Groq API Key" : "xAI API Key"}
+            description={
+              sttProvider === "groq"
+                ? "Shared with Groq Cloud Cleanup. Model: whisper-large-v3-turbo."
+                : "Uses xAI Grok STT (grok-voice-transcribe-2.0, paid ~$0.10/hr)."
+            }
+            stacked
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <Input
+                type="password"
+                value={sttKeyDraft}
+                onChange={(e) => setSttKeyDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && sttKeyDraft.trim()) {
+                    e.preventDefault();
+                    postIpc("setProviderApiKey", {
+                      provider: sttKeyProvider,
+                      apiKey: sttKeyDraft.trim(),
+                    });
+                    setSttKeyDraft("");
+                  }
+                }}
+                placeholder={
+                  sttKeyStatus?.masked ??
+                  (sttProvider === "groq" ? "gsk_…" : "xai-…")
+                }
+                className="max-w-xs font-mono text-xs"
+              />
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={!sttKeyDraft.trim()}
+                onClick={() => {
+                  postIpc("setProviderApiKey", {
+                    provider: sttKeyProvider,
+                    apiKey: sttKeyDraft.trim(),
+                  });
+                  setSttKeyDraft("");
+                }}
+              >
+                <KeyRound className="size-3.5" />
+                Save
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() =>
+                  postIpc("openExternalUrl", {
+                    url:
+                      sttProvider === "groq"
+                        ? "https://console.groq.com/keys"
+                        : "https://console.x.ai",
+                  })
+                }
+              >
+                Get Key
+                <ExternalLink className="size-3.5" />
+              </Button>
+              {sttKeyStatus?.has_key && (
+                <Badge variant="success" size="sm">
+                  Saved ({sttKeyStatus.masked})
+                </Badge>
+              )}
+            </div>
+          </SettingRow>
+        )}
+
+        {sttProvider === "local" && (
+          <>
         <SettingRow
           title="Models Folder"
           description={settings.models_dir}
@@ -357,6 +467,8 @@ export function GeneralPage({
         <div className="px-4 py-3">
           <ModelStatsCard currentPlatform={platform} />
         </div>
+          </>
+        )}
       </SettingsSection>
 
       <SettingsSection title="Language">

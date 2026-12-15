@@ -1,4 +1,4 @@
-import { Check, ChevronsUpDown, Cog, Download, History, Info, SlidersHorizontal, X } from "lucide-react";
+import { Check, ChevronsUpDown, Cog, Download, History, Info, SlidersHorizontal, Sparkles, X } from "lucide-react";
 import type React from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Alert, AlertAction, AlertDescription } from "@/components/ui/alert";
@@ -18,14 +18,16 @@ import type {
 import { cn } from "@/lib/utils";
 import { AboutPage } from "./AboutPage";
 import { AdvancedPage } from "./AdvancedPage";
+import { CleanupPage } from "./CleanupPage";
 import { GeneralPage } from "./GeneralPage";
 import { HistoryPage } from "./HistoryPage";
 import { OnboardingView } from "./OnboardingView";
 
-type NavTab = "general" | "history" | "advanced" | "about";
+type NavTab = "general" | "cleanup" | "history" | "advanced" | "about";
 
 const NAV_ITEMS: { id: NavTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
   { id: "general", label: "General", icon: SlidersHorizontal },
+  { id: "cleanup", label: "Cleanup", icon: Sparkles },
   { id: "history", label: "History", icon: History },
   { id: "advanced", label: "Advanced", icon: Cog },
   { id: "about", label: "About", icon: Info },
@@ -124,6 +126,14 @@ export function App(): React.ReactElement {
     postIpc("updateSettings", { patch });
   }, []);
 
+  const isCloudStt = (snapshot?.settings.stt_provider ?? "local") !== "local";
+  const cloudSttKeyReady =
+    snapshot?.settings.stt_provider === "groq"
+      ? Boolean(snapshot.api_keys?.groq?.has_key)
+      : snapshot?.settings.stt_provider === "grok"
+        ? Boolean(snapshot.api_keys?.grok?.has_key)
+        : false;
+
   const stageBadge = (() => {
     if (!snapshot) return null;
     switch (snapshot.dictation_stage) {
@@ -134,6 +144,13 @@ export function App(): React.ReactElement {
       case "pasting":
         return <Badge variant="info" size="sm">Pasting</Badge>;
       default:
+        if (isCloudStt) {
+          return cloudSttKeyReady ? (
+            <Badge variant="success" size="sm">Ready</Badge>
+          ) : (
+            <Badge variant="warning" size="sm">API Key Needed</Badge>
+          );
+        }
         return snapshot.model_state.status === "ready" ? (
           <Badge variant="success" size="sm">Ready</Badge>
         ) : snapshot.model_state.status === "loading" ? (
@@ -148,6 +165,9 @@ export function App(): React.ReactElement {
 
   const activeDeviceBadge = (() => {
     if (!snapshot) return "Initializing…";
+    if (isCloudStt) {
+      return cloudSttKeyReady ? "Cloud API" : "Add API key";
+    }
     const { model_state } = snapshot;
     if (model_state.status === "ready") {
       return model_state.device_label ?? "Loaded";
@@ -201,7 +221,7 @@ export function App(): React.ReactElement {
   const activeModelMeta = snapshot?.models.find(
     (m) => m.filename === snapshot.settings.selected_model,
   );
-  const canSwitchModel = (snapshot?.models.length ?? 0) > 1;
+  const canSwitchModel = !isCloudStt && (snapshot?.models.length ?? 0) > 1;
 
   const titleBarRight = (
     <div className="flex items-center gap-2">
@@ -306,21 +326,29 @@ export function App(): React.ReactElement {
                 <span
                   className={cn(
                     "size-2 shrink-0 rounded-full",
-                    snapshot?.model_state.status === "ready"
-                      ? "bg-emerald-500"
-                      : snapshot?.model_state.status === "loading"
-                        ? "bg-blue-500 animate-pulse"
-                        : snapshot?.model_state.status === "unloaded"
-                          ? "bg-neutral-400"
-                          : snapshot?.model_state.status === "error"
-                            ? "bg-red-500"
-                            : "bg-amber-500",
+                    isCloudStt
+                      ? cloudSttKeyReady
+                        ? "bg-emerald-500"
+                        : "bg-amber-500"
+                      : snapshot?.model_state.status === "ready"
+                        ? "bg-emerald-500"
+                        : snapshot?.model_state.status === "loading"
+                          ? "bg-blue-500 animate-pulse"
+                          : snapshot?.model_state.status === "unloaded"
+                            ? "bg-neutral-400"
+                            : snapshot?.model_state.status === "error"
+                              ? "bg-red-500"
+                              : "bg-amber-500",
                   )}
                 />
                 <span className="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
-                  {activeModelMeta?.display_name ??
-                    snapshot?.settings.selected_model ??
-                    "No model"}
+                  {isCloudStt
+                    ? snapshot?.settings.stt_provider === "groq"
+                      ? "Groq Whisper"
+                      : "Grok STT"
+                    : activeModelMeta?.display_name ??
+                      snapshot?.settings.selected_model ??
+                      "No model"}
                 </span>
                 {canSwitchModel && (
                   <ChevronsUpDown className="size-3.5 shrink-0 text-muted-foreground" />
@@ -373,6 +401,11 @@ export function App(): React.ReactElement {
                   snapshot={snapshot}
                   capturePreview={capturePreview}
                   capturedShortcut={capturedShortcut}
+                  onPatchSettings={patchSettings}
+                />
+              ) : tab === "cleanup" ? (
+                <CleanupPage
+                  snapshot={snapshot}
                   onPatchSettings={patchSettings}
                 />
               ) : tab === "history" ? (

@@ -163,9 +163,38 @@ OUTPUT_DIR="${SCRIPT_DIR}/android/app/src/main/jniLibs/arm64-v8a"
 mkdir -p "$OUTPUT_DIR"
 cp -f "target/aarch64-linux-android/release/libhush_android.so" "${OUTPUT_DIR}/libhush_android.so"
 
+echo "==> Compiling stripped hush_cleanup_jni library for Android arm64-v8a..."
+LLAMA_COMMIT="4c1a0af40d88c7fbb3b15c85bf2e8016d1d5b64c"
+LLAMA_DIR="${SCRIPT_DIR}/target/native"
+LLAMA_TAR="${LLAMA_DIR}/llama-${LLAMA_COMMIT}.tar.gz"
+LLAMA_SRC="${LLAMA_DIR}/llama.cpp-${LLAMA_COMMIT}"
+mkdir -p "$LLAMA_DIR"
+if [[ ! -d "$LLAMA_SRC" ]]; then
+    if [[ ! -f "$LLAMA_TAR" ]]; then
+        curl -fsSL "https://github.com/ggml-org/llama.cpp/archive/${LLAMA_COMMIT}.tar.gz" -o "$LLAMA_TAR"
+    fi
+    tar -xzf "$LLAMA_TAR" -C "$LLAMA_DIR"
+fi
+CLEANUP_ANDROID_BUILD="${LLAMA_DIR}/cleanup-android-arm64-build"
+cmake -S "${SCRIPT_DIR}/native/hush-cleanup" -B "$CLEANUP_ANDROID_BUILD" "${CMAKE_GEN_ARGS[@]}" \
+    "-DCMAKE_TOOLCHAIN_FILE=${NDK}/build/cmake/android.toolchain.cmake" \
+    -DANDROID_ABI=arm64-v8a \
+    -DANDROID_PLATFORM=android-26 \
+    -DANDROID_STL=c++_shared \
+    -DCMAKE_BUILD_TYPE=Release \
+    "-DLLAMA_SRC_DIR=${LLAMA_SRC}"
+cmake --build "$CLEANUP_ANDROID_BUILD" --parallel "$JOBS"
+cp -f "${CLEANUP_ANDROID_BUILD}/libhush_cleanup_jni.so" "${OUTPUT_DIR}/libhush_cleanup_jni.so"
+echo "==> Cleanup native library ready: ${OUTPUT_DIR}/libhush_cleanup_jni.so"
+
 NEEDED="$("${NDK_BIN}/llvm-readobj" --needed-libs "${OUTPUT_DIR}/libhush_android.so")"
 if echo "$NEEDED" | grep -q 'libc++_shared.so'; then
     cp -f "${NDK_SYSROOT}/usr/lib/aarch64-linux-android/libc++_shared.so" "${OUTPUT_DIR}/libc++_shared.so"
+fi
+if [[ -x "${NDK_BIN}/llvm-strip" ]]; then
+    for so_file in "${OUTPUT_DIR}"/*.so; do
+        "${NDK_BIN}/llvm-strip" --strip-unneeded "$so_file"
+    done
 fi
 
 echo "==> Verified runtime shared library dependencies:"

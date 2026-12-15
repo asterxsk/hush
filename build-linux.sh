@@ -48,7 +48,7 @@ case "$HOST_ARCH" in
 esac
 
 APP_VERSION="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)"/\1/p' Cargo.toml | head -n 1)"
-APP_VERSION="${APP_VERSION:-0.2.2}"
+APP_VERSION="${APP_VERSION:-0.2.3}"
 
 echo "==> Building Hush v${APP_VERSION} for Linux (${LINUX_ARCH})"
 
@@ -158,6 +158,25 @@ if [[ "$CHECK_ONLY" == "true" ]]; then
     exit 0
 fi
 
+echo "==> Compiling stripped hush-cleanup worker..."
+LLAMA_COMMIT="4c1a0af40d88c7fbb3b15c85bf2e8016d1d5b64c"
+LLAMA_DIR="${SCRIPT_DIR}/target/native"
+LLAMA_TAR="${LLAMA_DIR}/llama-${LLAMA_COMMIT}.tar.gz"
+LLAMA_SRC="${LLAMA_DIR}/llama.cpp-${LLAMA_COMMIT}"
+mkdir -p "$LLAMA_DIR"
+if [[ ! -d "$LLAMA_SRC" ]]; then
+    if [[ ! -f "$LLAMA_TAR" ]]; then
+        curl -fsSL "https://github.com/ggml-org/llama.cpp/archive/${LLAMA_COMMIT}.tar.gz" -o "$LLAMA_TAR"
+    fi
+    tar -xzf "$LLAMA_TAR" -C "$LLAMA_DIR"
+fi
+CLEANUP_BUILD="${LLAMA_DIR}/cleanup-linux-build"
+cmake -S "${SCRIPT_DIR}/native/hush-cleanup" -B "$CLEANUP_BUILD" \
+    -DCMAKE_BUILD_TYPE=Release \
+    "-DLLAMA_SRC_DIR=${LLAMA_SRC}"
+cmake --build "$CLEANUP_BUILD" --parallel "$(nproc 2>/dev/null || echo 4)"
+CLEANUP_BIN="${CLEANUP_BUILD}/hush-cleanup"
+
 # 4. Build release binary
 echo "==> Compiling Rust release binary..."
 cargo build --release --features dynamic-backends -p hush
@@ -170,6 +189,8 @@ mkdir -p "${STAGE_DIR}/models" "${STAGE_DIR}/licenses"
 
 cp "target/release/hush" "${STAGE_DIR}/hush"
 chmod +x "${STAGE_DIR}/hush"
+cp "$CLEANUP_BIN" "${STAGE_DIR}/hush-cleanup"
+chmod +x "${STAGE_DIR}/hush-cleanup"
 cp -a "${VK_LIB}"/lib*.so* "${STAGE_DIR}/"
 cp "$VAD_PATH" "${STAGE_DIR}/models/silero-vad-v6.2-F32.gguf"
 cp "assets/hush-256.png" "${STAGE_DIR}/hush.png"
@@ -185,7 +206,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PREFIX="${HOME}/.local"
 APP_DIR="${PREFIX}/lib/hush"
 mkdir -p "${PREFIX}/bin" "${APP_DIR}" "${PREFIX}/share/applications" "${PREFIX}/share/icons/hicolor/256x256/apps"
-cp -a "${SCRIPT_DIR}/hush" "${SCRIPT_DIR}"/lib*.so* "${SCRIPT_DIR}/models" "${APP_DIR}/"
+cp -a "${SCRIPT_DIR}/hush" "${SCRIPT_DIR}/hush-cleanup" "${SCRIPT_DIR}"/lib*.so* "${SCRIPT_DIR}/models" "${APP_DIR}/"
 ln -sf "${APP_DIR}/hush" "${PREFIX}/bin/hush"
 cp "${SCRIPT_DIR}/hush.png" "${PREFIX}/share/icons/hicolor/256x256/apps/hush.png"
 cat > "${PREFIX}/share/applications/hush.desktop" <<DESKTOP
@@ -222,6 +243,8 @@ if command -v dpkg-deb >/dev/null 2>&1; then
 
     cp "target/release/hush" "${DEB_ROOT}/usr/bin/hush"
     chmod 0755 "${DEB_ROOT}/usr/bin/hush"
+    cp "$CLEANUP_BIN" "${DEB_ROOT}/usr/lib/hush/hush-cleanup"
+    chmod 0755 "${DEB_ROOT}/usr/lib/hush/hush-cleanup"
     cp -a "${VK_LIB}"/lib*.so* "${DEB_ROOT}/usr/lib/hush/"
     cp "$VAD_PATH" "${DEB_ROOT}/usr/share/hush/models/silero-vad-v6.2-F32.gguf"
     cp "assets/hush-256.png" "${DEB_ROOT}/usr/share/icons/hicolor/256x256/apps/hush.png"

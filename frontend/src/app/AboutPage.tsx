@@ -341,6 +341,22 @@ export function AboutPage({
           </Badge>
         </SettingRow>
         <SettingRow
+          title="ScribeKey Fast"
+          description="350M English speech-to-text cleanup model by ScribeKey (based on LFM2.5-350M-Base)."
+        >
+          <Badge variant="outline" size="sm">
+            LFM Open 1.0
+          </Badge>
+        </SettingRow>
+        <SettingRow
+          title="llama.cpp"
+          description="Stripped local CPU GGUF runner powering offline transcript cleanup."
+        >
+          <Badge variant="outline" size="sm">
+            MIT
+          </Badge>
+        </SettingRow>
+        <SettingRow
           title="Silero VAD"
           description="Fast local voice activity detection filtering non-speech audio."
         >
