@@ -37,6 +37,7 @@ import type {
   HushSettings,
   HushSnapshot,
   ShortcutActivation,
+  ShortcutTarget,
   SoundTheme,
   SttProvider,
 } from "@/lib/types";
@@ -44,11 +45,11 @@ import type {
 interface GeneralPageProps {
   snapshot: HushSnapshot;
   capturePreview: {
-    target: "transcribe" | "cancel";
+    target: ShortcutTarget;
     shortcut: string;
   } | null;
   capturedShortcut: {
-    target: "transcribe" | "cancel";
+    target: ShortcutTarget;
     shortcut: string | null;
     nonce: number;
   } | null;
@@ -174,7 +175,7 @@ export function GeneralPage({
       <SettingsSection title="Shortcuts">
         <SettingRow
           title="Transcribe Shortcut"
-          description="Global shortcut to start or stop dictation in any application."
+          description="Global shortcut to start or stop dictation."
         >
           <ShortcutRecorder
             target="transcribe"

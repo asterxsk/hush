@@ -96,6 +96,21 @@ fn build_multipart_body(
     out
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptSegment {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CloudTranscriptionResult {
+    pub text: String,
+    pub language: Option<String>,
+    pub model_name: String,
+    pub segments: Vec<TranscriptSegment>,
+}
+
 pub fn transcribe_cloud(
     provider: SttProvider,
     api_key: &str,
@@ -105,6 +120,27 @@ pub fn transcribe_cloud(
     custom_words: &[String],
     cancel: &CancelToken,
 ) -> Result<(String, Option<String>, String), CleanupError> {
+    let res = transcribe_cloud_detailed(
+        provider,
+        api_key,
+        pcm_16k,
+        language,
+        translate_to_english,
+        custom_words,
+        cancel,
+    )?;
+    Ok((res.text, res.language, res.model_name))
+}
+
+pub fn transcribe_cloud_detailed(
+    provider: SttProvider,
+    api_key: &str,
+    pcm_16k: &[f32],
+    language: &str,
+    translate_to_english: bool,
+    custom_words: &[String],
+    cancel: &CancelToken,
+) -> Result<CloudTranscriptionResult, CleanupError> {
     let key = api_key.trim().to_string();
     if key.is_empty() {
         return Err(CleanupError::Unauthorized(format!(
@@ -113,114 +149,192 @@ pub fn transcribe_cloud(
         )));
     }
     if pcm_16k.len() < (SAMPLE_RATE_HZ as usize / 10) {
-        return Ok((String::new(), None, provider.model_label().to_string()));
+        return Ok(CloudTranscriptionResult {
+            text: String::new(),
+            language: None,
+            model_name: provider.model_label().to_string(),
+            segments: Vec::new(),
+        });
     }
 
-    let wav_bytes =
-        encode_wav_16k_bytes(pcm_16k).map_err(|e| CleanupError::Network(e))?;
-    let lang = language.trim().to_string();
-    let prompt_hint = custom_words
-        .iter()
-        .map(|w| w.trim())
-        .filter(|w| !w.is_empty())
-        .collect::<Vec<_>>()
-        .join(", ");
+    // Keep each cloud upload under ~19 MB WAV (~10 min at 16 kHz mono 16-bit)
+    // so long audio files stay safely below provider upload limits (e.g. 25 MB).
+    const MAX_CHUNK_SAMPLES: usize = (SAMPLE_RATE_HZ as usize) * 600;
+    let total_samples = pcm_16k.len();
+    let mut chunk_ranges = Vec::new();
+    let mut start = 0usize;
+    while start < total_samples {
+        let end = (start + MAX_CHUNK_SAMPLES).min(total_samples);
+        chunk_ranges.push((start, end));
+        start = end;
+    }
 
-    run_cancellable_blocking(cancel, move || {
-        let boundary = "----HushMultipartBoundary7f9c2a1e";
-        let (url, fields, model_label) = match provider {
-            SttProvider::Groq => {
-                let mut f = vec![
-                    ("model", GROQ_WHISPER_MODEL.to_string()),
-                    ("response_format", "verbose_json".to_string()),
-                    ("temperature", "0".to_string()),
-                ];
-                if !translate_to_english && !lang.is_empty() && lang != "auto" {
-                    f.push(("language", lang));
-                }
-                if !prompt_hint.is_empty() {
-                    f.push(("prompt", prompt_hint));
-                }
-                let endpoint = if translate_to_english {
-                    GROQ_WHISPER_TRANSLATE_ENDPOINT
-                } else {
-                    GROQ_WHISPER_ENDPOINT
+    let mut all_texts = Vec::new();
+    let mut all_segments = Vec::new();
+    let mut detected_lang: Option<String> = None;
+    let mut final_model = provider.model_label().to_string();
+
+    for (chunk_start, chunk_end) in chunk_ranges {
+        if cancel.is_cancelled() {
+            return Err(CleanupError::Cancelled);
+        }
+        if chunk_end.saturating_sub(chunk_start) < (SAMPLE_RATE_HZ as usize / 10) {
+            continue;
+        }
+        let offset_ms = ((chunk_start as u128 * 1000) / SAMPLE_RATE_HZ as u128) as u64;
+        let wav_bytes = encode_wav_16k_bytes(&pcm_16k[chunk_start..chunk_end])
+            .map_err(CleanupError::Network)?;
+        let lang = language.trim().to_string();
+        let prompt_hint = custom_words
+            .iter()
+            .map(|w| w.trim())
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let chunk_key = key.clone();
+
+        let (text, chunk_lang, model_label, chunk_segments) =
+            run_cancellable_blocking(cancel, move || {
+                let boundary = "----HushMultipartBoundary7f9c2a1e";
+                let (url, fields, model_label) = match provider {
+                    SttProvider::Groq => {
+                        let mut f = vec![
+                            ("model", GROQ_WHISPER_MODEL.to_string()),
+                            ("response_format", "verbose_json".to_string()),
+                            ("temperature", "0".to_string()),
+                        ];
+                        if !translate_to_english && !lang.is_empty() && lang != "auto" {
+                            f.push(("language", lang));
+                        }
+                        if !prompt_hint.is_empty() {
+                            f.push(("prompt", prompt_hint));
+                        }
+                        let endpoint = if translate_to_english {
+                            GROQ_WHISPER_TRANSLATE_ENDPOINT
+                        } else {
+                            GROQ_WHISPER_ENDPOINT
+                        };
+                        (endpoint, f, GROQ_WHISPER_MODEL.to_string())
+                    }
+                    SttProvider::Grok => {
+                        let mut f = vec![
+                            ("model", GROK_STT_MODEL.to_string()),
+                            ("format", "true".to_string()),
+                        ];
+                        if !lang.is_empty() && lang != "auto" {
+                            f.push(("language", lang));
+                        }
+                        (GROK_STT_ENDPOINT, f, GROK_STT_MODEL.to_string())
+                    }
+                    SttProvider::Local => {
+                        return Err(CleanupError::Unavailable(
+                            "Local STT does not use cloud transcription".to_string(),
+                        ));
+                    }
                 };
-                (endpoint, f, GROQ_WHISPER_MODEL.to_string())
-            }
-            SttProvider::Grok => {
-                let mut f = vec![
-                    ("model", GROK_STT_MODEL.to_string()),
-                    ("format", "true".to_string()),
-                ];
-                if !lang.is_empty() && lang != "auto" {
-                    f.push(("language", lang));
+
+                let body = build_multipart_body(
+                    boundary,
+                    &fields,
+                    "file",
+                    "audio.wav",
+                    "audio/wav",
+                    &wav_bytes,
+                );
+
+                let agent = ureq::Agent::new_with_config(
+                    ureq::Agent::config_builder()
+                        .timeout_global(Some(Duration::from_secs(120)))
+                        .http_status_as_error(false)
+                        .build(),
+                );
+                let mut resp = agent
+                    .post(url)
+                    .header("Authorization", &format!("Bearer {chunk_key}"))
+                    .header(
+                        "Content-Type",
+                        &format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .send(body.as_slice())
+                    .map_err(|e| CleanupError::Network(format!("Cloud transcription failed: {e}")))?;
+
+                let status = resp.status().as_u16();
+                let text_body = resp.body_mut().read_to_string().unwrap_or_default();
+                if status == 401 || status == 403 {
+                    return Err(CleanupError::Unauthorized(format!(
+                        "{} API key was rejected (HTTP {status}).",
+                        provider.display_name()
+                    )));
                 }
-                (GROK_STT_ENDPOINT, f, GROK_STT_MODEL.to_string())
-            }
-            SttProvider::Local => {
-                return Err(CleanupError::Unavailable(
-                    "Local STT does not use cloud transcription".to_string(),
-                ));
-            }
-        };
+                if status == 429 {
+                    return Err(CleanupError::RateLimited(Duration::from_secs(60)));
+                }
+                if !(200..300).contains(&status) {
+                    return Err(CleanupError::Server(
+                        status,
+                        text_body.chars().take(180).collect(),
+                    ));
+                }
 
-        let body = build_multipart_body(
-            boundary,
-            &fields,
-            "file",
-            "audio.wav",
-            "audio/wav",
-            &wav_bytes,
-        );
+                let parsed: serde_json::Value = serde_json::from_str(&text_body)
+                    .map_err(|e| CleanupError::Network(format!("Invalid STT JSON: {e}")))?;
+                let text = parsed["text"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let detected_lang = parsed["language"]
+                    .as_str()
+                    .map(normalize_language_code)
+                    .filter(|s| !s.is_empty());
+                let segments = parse_cloud_segments(&parsed, offset_ms);
+                Ok((text, detected_lang, model_label, segments))
+            })?;
 
-        let agent = ureq::Agent::new_with_config(
-            ureq::Agent::config_builder()
-                .timeout_global(Some(Duration::from_secs(30)))
-                .http_status_as_error(false)
-                .build(),
-        );
-        let mut resp = agent
-            .post(url)
-            .header("Authorization", &format!("Bearer {key}"))
-            .header(
-                "Content-Type",
-                &format!("multipart/form-data; boundary={boundary}"),
-            )
-            .send(body.as_slice())
-            .map_err(|e| CleanupError::Network(format!("Cloud transcription failed: {e}")))?;
-
-        let status = resp.status().as_u16();
-        let text_body = resp.body_mut().read_to_string().unwrap_or_default();
-        if status == 401 || status == 403 {
-            return Err(CleanupError::Unauthorized(format!(
-                "{} API key was rejected (HTTP {status}).",
-                provider.display_name()
-            )));
+        final_model = model_label;
+        if detected_lang.is_none() {
+            detected_lang = chunk_lang;
         }
-        if status == 429 {
-            return Err(CleanupError::RateLimited(Duration::from_secs(60)));
+        if !text.is_empty() {
+            all_texts.push(text);
         }
-        if !(200..300).contains(&status) {
-            return Err(CleanupError::Server(
-                status,
-                text_body.chars().take(180).collect(),
-            ));
-        }
+        all_segments.extend(chunk_segments);
+    }
 
-        let parsed: serde_json::Value = serde_json::from_str(&text_body)
-            .map_err(|e| CleanupError::Network(format!("Invalid STT JSON: {e}")))?;
-        let text = parsed["text"]
-            .as_str()
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        let detected_lang = parsed["language"]
-            .as_str()
-            .map(normalize_language_code)
-            .filter(|s| !s.is_empty());
-        Ok((text, detected_lang, model_label))
+    Ok(CloudTranscriptionResult {
+        text: all_texts.join(" "),
+        language: detected_lang,
+        model_name: final_model,
+        segments: all_segments,
     })
+}
+
+fn parse_cloud_segments(parsed: &serde_json::Value, offset_ms: u64) -> Vec<TranscriptSegment> {
+    let Some(arr) = parsed["segments"].as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let text = item["text"].as_str().unwrap_or("").trim();
+        if text.is_empty() {
+            continue;
+        }
+        let start_sec = item["start"].as_f64();
+        let end_sec = item["end"].as_f64();
+        let (Some(s), Some(e)) = (start_sec, end_sec) else {
+            continue;
+        };
+        let start_ms = offset_ms.saturating_add((s.max(0.0) * 1000.0).round() as u64);
+        let end_ms = offset_ms
+            .saturating_add((e.max(0.0) * 1000.0).round() as u64)
+            .max(start_ms);
+        out.push(TranscriptSegment {
+            start_ms,
+            end_ms,
+            text: text.to_string(),
+        });
+    }
+    out
 }
 
 fn normalize_language_code(raw: &str) -> String {
@@ -268,5 +382,23 @@ mod tests {
         let wav = encode_wav_16k_bytes(&[0.0, 0.25, -0.25, 0.5]).unwrap();
         assert_eq!(&wav[0..4], b"RIFF");
         assert_eq!(&wav[8..12], b"WAVE");
+    }
+
+    #[test]
+    fn parse_cloud_segments_offsets_timestamps() {
+        let json = serde_json::json!({
+            "text": "Hello world. Second line.",
+            "segments": [
+                { "start": 0.5, "end": 2.25, "text": " Hello world. " },
+                { "start": 2.5, "end": 5.0, "text": "Second line." }
+            ]
+        });
+        let segs = parse_cloud_segments(&json, 10_000);
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].start_ms, 10_500);
+        assert_eq!(segs[0].end_ms, 12_250);
+        assert_eq!(segs[0].text, "Hello world.");
+        assert_eq!(segs[1].start_ms, 12_500);
+        assert_eq!(segs[1].end_ms, 15_000);
     }
 }

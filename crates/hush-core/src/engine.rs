@@ -21,6 +21,8 @@ pub struct ModelLoadState {
     pub device_label: Option<String>,
     pub is_gpu: bool,
     pub supports_translate: bool,
+    pub supports_timestamps: bool,
+    pub max_timestamp_kind: String,
     pub supported_languages: Vec<String>,
     pub error: Option<String>,
 }
@@ -34,6 +36,8 @@ impl Default for ModelLoadState {
             device_label: None,
             is_gpu: false,
             supports_translate: false,
+            supports_timestamps: false,
+            max_timestamp_kind: "none".to_string(),
             supported_languages: Vec::new(),
             error: None,
         }
@@ -408,7 +412,18 @@ impl EngineHandle {
     }
 }
 
+pub fn timestamp_kind_label(kind: TimestampKind) -> &'static str {
+    match kind {
+        TimestampKind::None => "none",
+        TimestampKind::Auto => "auto",
+        TimestampKind::Segment => "segment",
+        TimestampKind::Word => "word",
+        TimestampKind::Token => "token",
+    }
+}
+
 pub fn loaded_to_state(loaded: &LoadedModel) -> ModelLoadState {
+    let max_ts = loaded.capabilities.max_timestamp_kind;
     ModelLoadState {
         status: "ready".to_string(),
         filename: Some(loaded.filename.clone()),
@@ -416,6 +431,8 @@ pub fn loaded_to_state(loaded: &LoadedModel) -> ModelLoadState {
         device_label: Some(loaded.device_label.clone()),
         is_gpu: loaded.is_gpu,
         supports_translate: loaded.capabilities.supports_translate,
+        supports_timestamps: max_ts != TimestampKind::None,
+        max_timestamp_kind: timestamp_kind_label(max_ts).to_string(),
         supported_languages: loaded.capabilities.languages.clone(),
         error: None,
     }

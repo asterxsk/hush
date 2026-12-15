@@ -129,7 +129,7 @@ impl LogLevel {
     }
 }
 
-pub const CURRENT_SETTINGS_VERSION: u32 = 3;
+pub const CURRENT_SETTINGS_VERSION: u32 = 4;
 
 fn default_legacy_settings_version() -> u32 {
     0

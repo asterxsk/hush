@@ -9,15 +9,16 @@ use std::time::{Duration, Instant};
 use arboard::Clipboard;
 use hush_core::cleanup::{
     CleanupError, CleanupInput, CleanupMode, CleanupProvider, CleanupProviderConfig,
-    CleanupProviderId, CleanupService, CloudCleanupProvider, TEST_SAMPLE_TRANSCRIPT,
-    TestProviderResult, fetch_provider_models, select_catalog_model, test_cleanup_provider,
+    CleanupProviderId, CleanupService, CleanupStyle, CloudCleanupProvider, TEST_SAMPLE_TRANSCRIPT,
+    TestProviderResult, fetch_provider_models, select_catalog_model,
+    test_cleanup_provider_with_style,
 };
 use hush_core::cleanup_models::{
     CleanupModelInfo, RECOMMENDED_CLEANUP_MODEL_BYTES, RECOMMENDED_CLEANUP_MODEL_DISPLAY,
     RECOMMENDED_CLEANUP_MODEL_FILENAME, download_recommended_cleanup_model,
     recommended_cleanup_model_info, resolve_cleanup_model_path,
 };
-use hush_core::stt::SttProvider;
+use hush_core::stt::{SttProvider, TranscriptSegment};
 use serde::Serialize;
 use tao::event_loop::EventLoopProxy;
 use transcribe_engine::CancelToken;
@@ -26,6 +27,10 @@ use tray_icon::menu::MenuId;
 use crate::audio::{
     AudioCapture, AudioStartState, HistoryAudioPlayer, InputDeviceInfo, OutputDeviceInfo,
     list_input_devices, list_output_devices, play_feedback_chime, play_feedback_chime_with_done,
+};
+use crate::audio_file::{
+    SUPPORTED_AUDIO_EXTENSIONS, SUPPORTED_MEDIA_EXTENSIONS, SUPPORTED_VIDEO_EXTENSIONS,
+    decode_audio_file_to_16k, decode_base64_bytes, is_supported_media_path,
 };
 use crate::autostart::set_autostart;
 use crate::engine::{EngineCmd, EngineEvent, EngineHandle, ModelLoadState};
@@ -109,6 +114,12 @@ pub enum UserEvent {
         result: Result<Vec<String>, String>,
     },
     CleanupTestDone(TestProviderResult),
+    AudioFilePicked(Option<PathBuf>),
+    FileDecoded {
+        job_id: u64,
+        result: Result<(Vec<f32>, u64), String>,
+    },
+    FileExported(Result<PathBuf, String>),
     UpdateCheckDone(UpdateCheckResult),
     ShowWindow,
     Quit,
@@ -163,6 +174,37 @@ pub struct PathsSnapshot {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct FileTranscriptionSnapshot {
+    pub status: String,
+    pub file_name: Option<String>,
+    pub file_path: Option<String>,
+    pub duration_ms: Option<u64>,
+    pub model_name: Option<String>,
+    pub language: Option<String>,
+    pub supports_timestamps: bool,
+    pub segments: Vec<TranscriptSegment>,
+    pub text: String,
+    pub error: Option<String>,
+}
+
+impl Default for FileTranscriptionSnapshot {
+    fn default() -> Self {
+        Self {
+            status: "idle".to_string(),
+            file_name: None,
+            file_path: None,
+            duration_ms: None,
+            model_name: None,
+            language: None,
+            supports_timestamps: false,
+            segments: Vec::new(),
+            text: String::new(),
+            error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct AppSnapshot {
     pub version: String,
     pub engine_version: String,
@@ -180,6 +222,7 @@ pub struct AppSnapshot {
     pub history: Vec<HistoryEntry>,
     pub playing_history_id: Option<String>,
     pub retranscribing_id: Option<String>,
+    pub file_transcription: FileTranscriptionSnapshot,
     pub download: DownloadSnapshot,
     pub update: UpdateSnapshot,
     pub recommended_model_present: bool,
@@ -254,6 +297,10 @@ pub struct Coordinator {
     cleanup_test_result: Option<TestProviderResult>,
     cleanup_testing_provider: Option<String>,
     recording_app_name: Option<String>,
+    picking_audio_file: bool,
+    file_job_id: u64,
+    file_cancel: Option<CancelToken>,
+    file_transcription: FileTranscriptionSnapshot,
     proxy: EventLoopProxy<UserEvent>,
 }
 
@@ -401,6 +448,10 @@ impl Coordinator {
             cleanup_test_result: None,
             cleanup_testing_provider: None,
             recording_app_name: None,
+            picking_audio_file: false,
+            file_job_id: 0,
+            file_cancel: None,
+            file_transcription: FileTranscriptionSnapshot::default(),
             proxy: proxy.clone(),
         };
 
@@ -655,6 +706,42 @@ impl Coordinator {
                         self.sync_tray();
                     }
                 }
+                EngineEvent::FileTranscribeDone {
+                    job_id,
+                    duration_ms,
+                    model_name,
+                    language,
+                    raw_text,
+                    supports_timestamps,
+                    segments,
+                } => {
+                    if job_id != self.file_job_id {
+                        continue;
+                    }
+                    self.file_cancel = None;
+                    self.file_transcription.duration_ms = Some(duration_ms);
+                    self.file_transcription.model_name = Some(model_name);
+                    self.file_transcription.language = language;
+                    self.file_transcription.supports_timestamps = supports_timestamps;
+                    self.file_transcription.segments = segments;
+                    self.file_transcription.text = raw_text.trim().to_string();
+                    self.file_transcription.error = None;
+                    self.file_transcription.status = "done".to_string();
+                }
+                EngineEvent::FileTranscribeCancelled { job_id } => {
+                    if job_id == self.file_job_id {
+                        self.file_cancel = None;
+                        self.file_transcription.status = "idle".to_string();
+                        self.file_transcription.error = None;
+                    }
+                }
+                EngineEvent::FileTranscribeFailed { job_id, error } => {
+                    if job_id == self.file_job_id {
+                        self.file_cancel = None;
+                        self.file_transcription.status = "error".to_string();
+                        self.file_transcription.error = Some(error);
+                    }
+                }
             }
         }
 
@@ -836,7 +923,9 @@ impl Coordinator {
             }
             HotkeyEvent::TranscribeDown => match self.settings.shortcut_activation {
                 ShortcutActivation::Toggle => {
-                    if self.dictation_stage == DictationStage::Recording && !self.stopping_tail_pending {
+                    if self.dictation_stage == DictationStage::Recording
+                        && !self.stopping_tail_pending
+                    {
                         self.begin_stop_recording();
                     } else if self.dictation_stage == DictationStage::Idle {
                         self.start_recording();
@@ -1237,6 +1326,93 @@ impl Coordinator {
             "openExternalUrl" => {
                 if let Some(url) = val["url"].as_str() {
                     crate::platform_window::open_url(url);
+                }
+            }
+            "pickAudioFile" => {
+                if !self.picking_audio_file {
+                    self.picking_audio_file = true;
+                    let proxy = self.proxy.clone();
+                    if thread::Builder::new()
+                        .name("hush-audio-picker".to_string())
+                        .spawn(move || {
+                            let picked = rfd::FileDialog::new()
+                                .add_filter("Audio & Video Files", SUPPORTED_MEDIA_EXTENSIONS)
+                                .add_filter("Video Files", SUPPORTED_VIDEO_EXTENSIONS)
+                                .add_filter("Audio Files", SUPPORTED_AUDIO_EXTENSIONS)
+                                .pick_file();
+                            let _ = proxy.send_event(UserEvent::AudioFilePicked(picked));
+                        })
+                        .is_err()
+                    {
+                        self.picking_audio_file = false;
+                    }
+                }
+            }
+            "transcribeAudioFile" => {
+                let path = val["path"]
+                    .as_str()
+                    .map(PathBuf::from)
+                    .or_else(|| self.file_transcription.file_path.as_deref().map(PathBuf::from));
+                if let Some(p) = path {
+                    self.start_file_transcription(p);
+                }
+            }
+            "uploadAudioFileBytes" => {
+                if let (Some(file_name), Some(data_b64)) =
+                    (val["fileName"].as_str(), val["dataBase64"].as_str())
+                {
+                    self.start_uploaded_audio_transcription(
+                        file_name.to_string(),
+                        data_b64.to_string(),
+                    );
+                }
+            }
+            "cancelFileTranscription" => {
+                self.cancel_file_transcription();
+            }
+            "clearFileTranscription" => {
+                self.cancel_file_transcription();
+                self.file_transcription = FileTranscriptionSnapshot::default();
+            }
+            "copyText" => {
+                if let Some(text) = val["text"].as_str() {
+                    let _ = Clipboard::new().and_then(|mut c| c.set_text(text.to_string()));
+                }
+            }
+            "exportFileTranscript" => {
+                if let Some(content) = val["content"].as_str() {
+                    let format = val["format"].as_str().unwrap_or("txt").to_string();
+                    let default_stem = self
+                        .file_transcription
+                        .file_name
+                        .as_deref()
+                        .and_then(|n| std::path::Path::new(n).file_stem())
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("transcript")
+                        .to_string();
+                    let (ext, filter_name) = match format.as_str() {
+                        "srt" => ("srt", "SubRip Captions"),
+                        "vtt" => ("vtt", "WebVTT Captions"),
+                        _ => ("txt", "Text File"),
+                    };
+                    let suggested = format!("{default_stem}.{ext}");
+                    let content_owned = content.to_string();
+                    let proxy = self.proxy.clone();
+                    let _ = thread::Builder::new()
+                        .name("hush-export-transcript".to_string())
+                        .spawn(move || {
+                            let Some(dest) = rfd::FileDialog::new()
+                                .set_file_name(&suggested)
+                                .add_filter(filter_name, &[ext])
+                                .save_file()
+                            else {
+                                return;
+                            };
+                            let res = std::fs::write(&dest, content_owned.as_bytes())
+                                .map(|()| dest)
+                                .map_err(|e| format!("Failed saving transcript: {e}"));
+                            let _ = proxy.send_event(UserEvent::FileExported(res));
+                        });
                 }
             }
             _ => {}
@@ -2014,6 +2190,7 @@ impl Coordinator {
             history: self.history.entries().to_vec(),
             playing_history_id: self.player.playing_id.clone(),
             retranscribing_id: self.retranscribing_id.clone(),
+            file_transcription: self.file_transcription.clone(),
             download: self.download.clone(),
             update: self.update.clone(),
             recommended_model_present: recommended_present,
@@ -2258,8 +2435,7 @@ impl Coordinator {
 
         let cleaned_trimmed = done.cleaned_text.trim().to_string();
         let raw_trimmed = done.raw_text.trim().to_string();
-        let stored_raw = (!raw_trimmed.is_empty() && raw_trimmed != cleaned_trimmed)
-            .then_some(raw_trimmed);
+        let stored_raw = (!raw_trimmed.is_empty()).then_some(raw_trimmed);
 
         if let Some(hist_id) = done.retranscribe_history_id {
             self.retranscribing_id = None;
@@ -2343,12 +2519,20 @@ impl Coordinator {
                         (settings.selected_language != "auto")
                             .then(|| settings.selected_language.clone())
                     });
+                let effective_style = settings.cleanup.style;
                 let input = CleanupInput {
                     transcript: raw_text.clone(),
                     app_name,
                     field_text: None,
                     language: effective_lang,
                     tone: settings.cleanup.tone,
+                    style: effective_style,
+                    custom_prompt: if effective_style == CleanupStyle::Custom {
+                        (!settings.cleanup.custom_prompt.trim().is_empty())
+                            .then(|| settings.cleanup.custom_prompt.clone())
+                    } else {
+                        None
+                    },
                 };
                 let timeout = Duration::from_millis(settings.cleanup.timeout_ms.clamp(500, 30_000));
                 let unload_immediately =
@@ -2575,6 +2759,9 @@ impl Coordinator {
                 self.settings.cleanup.local_model.as_deref(),
             );
             let tone = self.settings.cleanup.tone;
+            let style = self.settings.cleanup.style;
+            let custom_prompt = (!self.settings.cleanup.custom_prompt.trim().is_empty())
+                .then(|| self.settings.cleanup.custom_prompt.clone());
             let threads = self.settings.threads;
             let unload_immediately =
                 self.settings.model_unload_timeout == ModelUnloadTimeout::Immediately;
@@ -2599,6 +2786,8 @@ impl Coordinator {
                         field_text: None,
                         language: Some("en".to_string()),
                         tone,
+                        style,
+                        custom_prompt,
                     };
                     let res = match local_runner.clean(
                         &path,
@@ -2653,17 +2842,258 @@ impl Coordinator {
                 ..CleanupProviderConfig::default()
             });
         let timeout_ms = self.settings.cleanup.timeout_ms;
+        let style = self.settings.cleanup.style;
+        let custom_prompt = (!self.settings.cleanup.custom_prompt.trim().is_empty())
+            .then(|| self.settings.cleanup.custom_prompt.clone());
         thread::Builder::new()
             .name("hush-test-cloud-cleanup".to_string())
             .spawn(move || {
-                let res = test_cleanup_provider(&cfg, api_key, timeout_ms);
+                let res = test_cleanup_provider_with_style(
+                    &cfg,
+                    api_key,
+                    timeout_ms,
+                    style,
+                    custom_prompt,
+                );
                 let _ = proxy.send_event(UserEvent::CleanupTestDone(res));
             })
             .ok();
     }
 
+    pub fn on_audio_file_picked(&mut self, path: Option<PathBuf>) {
+        self.picking_audio_file = false;
+        if let Some(p) = path {
+            self.start_file_transcription(p);
+        }
+    }
+
+    fn validate_stt_ready_for_file(&mut self) -> Result<Option<PathBuf>, String> {
+        match self.settings.stt_provider {
+            SttProvider::Local => {
+                let Some(path) = self.selected_model_path() else {
+                    return Err(
+                        "No model selected. Choose or download a voice model in General first."
+                            .to_string(),
+                    );
+                };
+                Ok(Some(path))
+            }
+            SttProvider::Groq | SttProvider::Grok => {
+                if self.stt_api_key_for_active_provider().is_none() {
+                    return Err(format!(
+                        "No {} API key configured. Add one in General settings first.",
+                        self.settings.stt_provider.display_name()
+                    ));
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    fn start_file_transcription(&mut self, path: PathBuf) {
+        self.cancel_file_transcription();
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("media")
+            .to_string();
+
+        if !path.is_file() {
+            self.file_transcription = FileTranscriptionSnapshot {
+                status: "error".to_string(),
+                file_name: Some(file_name),
+                file_path: Some(path.display().to_string()),
+                error: Some("Selected media file could not be found.".to_string()),
+                ..Default::default()
+            };
+            return;
+        }
+        if !is_supported_media_path(&path) {
+            self.file_transcription = FileTranscriptionSnapshot {
+                status: "error".to_string(),
+                file_name: Some(file_name),
+                file_path: Some(path.display().to_string()),
+                error: Some(
+                    "Unsupported file format. Supported audio & video formats: MP4, MOV, MKV, WebM, AVI, WMV, WAV, MP3, M4A, FLAC, OGG, AAC, AIFF."
+                        .to_string(),
+                ),
+                ..Default::default()
+            };
+            return;
+        }
+
+        if let Err(err) = self.validate_stt_ready_for_file() {
+            self.file_transcription = FileTranscriptionSnapshot {
+                status: "error".to_string(),
+                file_name: Some(file_name),
+                file_path: Some(path.display().to_string()),
+                error: Some(err),
+                ..Default::default()
+            };
+            return;
+        }
+
+        self.file_job_id = self.file_job_id.wrapping_add(1);
+        let job_id = self.file_job_id;
+        let cancel = CancelToken::new();
+        self.file_cancel = Some(cancel.clone());
+        self.file_transcription = FileTranscriptionSnapshot {
+            status: "decoding".to_string(),
+            file_name: Some(file_name),
+            file_path: Some(path.display().to_string()),
+            ..Default::default()
+        };
+
+        let proxy = self.proxy.clone();
+        thread::Builder::new()
+            .name("hush-audio-decode".to_string())
+            .spawn(move || {
+                let result = decode_audio_file_to_16k(&path, &cancel);
+                let _ = proxy.send_event(UserEvent::FileDecoded { job_id, result });
+            })
+            .ok();
+    }
+
+    fn start_uploaded_audio_transcription(&mut self, file_name: String, data_b64: String) {
+        self.cancel_file_transcription();
+        if !is_supported_media_path(std::path::Path::new(&file_name)) {
+            self.file_transcription = FileTranscriptionSnapshot {
+                status: "error".to_string(),
+                file_name: Some(file_name),
+                error: Some(
+                    "Unsupported file format. Supported audio & video formats: MP4, MOV, MKV, WebM, AVI, WMV, WAV, MP3, M4A, FLAC, OGG, AAC, AIFF."
+                        .to_string(),
+                ),
+                ..Default::default()
+            };
+            return;
+        }
+        if let Err(err) = self.validate_stt_ready_for_file() {
+            self.file_transcription = FileTranscriptionSnapshot {
+                status: "error".to_string(),
+                file_name: Some(file_name),
+                error: Some(err),
+                ..Default::default()
+            };
+            return;
+        }
+
+        self.file_job_id = self.file_job_id.wrapping_add(1);
+        let job_id = self.file_job_id;
+        let cancel = CancelToken::new();
+        self.file_cancel = Some(cancel.clone());
+        self.file_transcription = FileTranscriptionSnapshot {
+            status: "decoding".to_string(),
+            file_name: Some(file_name.clone()),
+            file_path: None,
+            ..Default::default()
+        };
+
+        let ext = std::path::Path::new(&file_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("wav")
+            .to_ascii_lowercase();
+        let proxy = self.proxy.clone();
+        thread::Builder::new()
+            .name("hush-audio-upload-decode".to_string())
+            .spawn(move || {
+                let result = (|| -> Result<(Vec<f32>, u64), String> {
+                    let bytes = decode_base64_bytes(&data_b64)?;
+                    let tmp_path = std::env::temp_dir().join(format!(
+                        "hush-upload-{}-{job_id}.{ext}",
+                        std::process::id()
+                    ));
+                    std::fs::write(&tmp_path, &bytes)
+                        .map_err(|e| format!("Failed staging uploaded media file: {e}"))?;
+                    let decoded = decode_audio_file_to_16k(&tmp_path, &cancel);
+                    let _ = std::fs::remove_file(&tmp_path);
+                    decoded
+                })();
+                let _ = proxy.send_event(UserEvent::FileDecoded { job_id, result });
+            })
+            .ok();
+    }
+
+    pub fn on_file_decoded(&mut self, job_id: u64, result: Result<(Vec<f32>, u64), String>) {
+        if job_id != self.file_job_id {
+            return;
+        }
+        match result {
+            Ok((pcm_16k, duration_ms)) => {
+                let model_path = match self.validate_stt_ready_for_file() {
+                    Ok(p) => p,
+                    Err(err) => {
+                        self.file_cancel = None;
+                        self.file_transcription.status = "error".to_string();
+                        self.file_transcription.error = Some(err);
+                        return;
+                    }
+                };
+                let cancel = self.file_cancel.clone().unwrap_or_else(CancelToken::new);
+                if cancel.is_cancelled() {
+                    self.file_cancel = None;
+                    self.file_transcription.status = "idle".to_string();
+                    return;
+                }
+                self.file_transcription.status = "transcribing".to_string();
+                self.file_transcription.duration_ms = Some(duration_ms);
+                self.engine.send(EngineCmd::TranscribeFile {
+                    job_id,
+                    pcm_16k,
+                    duration_ms,
+                    settings: Box::new(self.settings.clone()),
+                    model_path,
+                    stt_api_key: self.stt_api_key_for_active_provider(),
+                    cancel,
+                });
+            }
+            Err(err) => {
+                self.file_cancel = None;
+                if err == "Cancelled" {
+                    self.file_transcription.status = "idle".to_string();
+                    self.file_transcription.error = None;
+                } else {
+                    self.file_transcription.status = "error".to_string();
+                    self.file_transcription.error = Some(err);
+                }
+            }
+        }
+    }
+
+    pub fn on_file_exported(&mut self, result: Result<PathBuf, String>) {
+        match result {
+            Ok(path) => {
+                self.notice = Some(NoticeSnapshot {
+                    kind: "success".to_string(),
+                    message: format!("Exported to {}", path.display()),
+                });
+            }
+            Err(err) => {
+                self.notice = Some(NoticeSnapshot {
+                    kind: "error".to_string(),
+                    message: err,
+                });
+            }
+        }
+    }
+
+    fn cancel_file_transcription(&mut self) {
+        self.file_job_id = self.file_job_id.wrapping_add(1);
+        if let Some(cancel) = self.file_cancel.take() {
+            cancel.cancel();
+        }
+        if matches!(
+            self.file_transcription.status.as_str(),
+            "decoding" | "transcribing"
+        ) {
+            self.file_transcription.status = "idle".to_string();
+        }
+    }
+
     pub fn shutdown(&mut self) {
         self.cancel_active_dictation();
+        self.cancel_file_transcription();
         self.audio.cancel_startup_warmup();
         if let Some(cancel) = &self.download_cancel {
             cancel.store(true, Ordering::Relaxed);

@@ -117,9 +117,12 @@ export function HistoryPage({ snapshot }: HistoryPageProps): React.ReactElement 
             const isPlaying = snapshot.playing_history_id === entry.id;
             const isRetranscribing = snapshot.retranscribing_id === entry.id;
             const isExpanded = Boolean(expandedIds[entry.id]);
-            const hasRaw = Boolean(entry.raw_text && entry.raw_text.trim() !== entry.text.trim());
-            const showingRaw = hasRaw && Boolean(showRawIds[entry.id]);
-            const displayedText = showingRaw ? (entry.raw_text ?? entry.text) : entry.text;
+            const showingRaw = Boolean(showRawIds[entry.id]);
+            const rawText =
+              entry.raw_text && entry.raw_text.trim().length > 0
+                ? entry.raw_text
+                : entry.text;
+            const displayedText = showingRaw ? rawText : entry.text;
             const isLong = displayedText.length > 260 || displayedText.includes("\n");
 
             return (
@@ -248,20 +251,18 @@ export function HistoryPage({ snapshot }: HistoryPageProps): React.ReactElement 
                       {isExpanded ? "Show less" : "Show more"}
                     </button>
                   )}
-                  {hasRaw && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setShowRawIds((prev) => ({
-                          ...prev,
-                          [entry.id]: !showingRaw,
-                        }))
-                      }
-                      className="text-xs font-medium text-muted-foreground hover:text-foreground"
-                    >
-                      {showingRaw ? "Show cleaned" : "Show raw"}
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setShowRawIds((prev) => ({
+                        ...prev,
+                        [entry.id]: !showingRaw,
+                      }))
+                    }
+                    className="text-xs font-medium text-muted-foreground hover:text-foreground"
+                  >
+                    {showingRaw ? "Show cleaned" : "Show raw"}
+                  </button>
                 </div>
               </div>
             );

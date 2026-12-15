@@ -833,7 +833,7 @@ object HushEngineController {
                     result.optString("model_name", model?.name ?: provider),
                     detectedLang,
                     wav = wav,
-                    rawText = if (rawText.isNotBlank() && rawText != text) rawText else "",
+                    rawText = rawText,
                 )
                 val all = listOf(entry) + history.entries.value
                 val limit = settings.int("history_limit", HushSettings.DEFAULT_HISTORY_LIMIT)

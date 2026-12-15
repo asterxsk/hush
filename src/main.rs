@@ -2,6 +2,7 @@
 
 mod assets;
 mod audio;
+mod audio_file;
 mod autostart;
 mod coordinator;
 mod engine;
@@ -246,6 +247,18 @@ fn main() {
             }
             Event::UserEvent(UserEvent::CleanupTestDone(result)) => {
                 coordinator.on_cleanup_test_done(result);
+                need_snapshot = true;
+            }
+            Event::UserEvent(UserEvent::AudioFilePicked(path)) => {
+                coordinator.on_audio_file_picked(path);
+                need_snapshot = true;
+            }
+            Event::UserEvent(UserEvent::FileDecoded { job_id, result }) => {
+                coordinator.on_file_decoded(job_id, result);
+                need_snapshot = true;
+            }
+            Event::UserEvent(UserEvent::FileExported(result)) => {
+                coordinator.on_file_exported(result);
                 need_snapshot = true;
             }
             Event::UserEvent(UserEvent::UpdateCheckDone(result)) => {

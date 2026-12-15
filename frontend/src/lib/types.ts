@@ -1,4 +1,5 @@
 export type Platform = "windows" | "macos" | "linux";
+export type ShortcutTarget = "transcribe" | "cancel";
 export type ShortcutActivation = "toggle" | "push_to_talk" | "auto";
 export type PasteMethod =
   | "ctrl_shift_v"
@@ -31,6 +32,7 @@ export type LogLevel = "error" | "warn" | "info" | "debug";
 export type SttProvider = "local" | "groq" | "grok";
 export type CleanupMode = "off" | "rules" | "local" | "cloud";
 export type CleanupTone = "neutral" | "casual" | "formal";
+export type CleanupStyle = "preserve" | "custom";
 export type CleanupProviderId = "groq" | "custom";
 export type CleanupApiFormat = "openai" | "anthropic";
 
@@ -49,6 +51,8 @@ export interface CleanupSettings {
   local_fallback: boolean;
   timeout_ms: number;
   tone: CleanupTone;
+  style?: CleanupStyle;
+  custom_prompt?: string;
 }
 
 export interface ApiKeyStatus {
@@ -191,7 +195,28 @@ export interface ModelLoadState {
   device_label: string | null;
   is_gpu: boolean;
   supports_translate: boolean;
+  supports_timestamps?: boolean;
+  max_timestamp_kind?: string;
   supported_languages: string[];
+  error: string | null;
+}
+
+export interface TranscriptSegment {
+  start_ms: number;
+  end_ms: number;
+  text: string;
+}
+
+export interface FileTranscriptionState {
+  status: "idle" | "decoding" | "transcribing" | "done" | "error";
+  file_name: string | null;
+  file_path: string | null;
+  duration_ms: number | null;
+  model_name: string | null;
+  language: string | null;
+  supports_timestamps: boolean;
+  segments: TranscriptSegment[];
+  text: string;
   error: string | null;
 }
 
@@ -242,6 +267,7 @@ export interface HushSnapshot {
   history: HistoryEntry[];
   playing_history_id: string | null;
   retranscribing_id: string | null;
+  file_transcription?: FileTranscriptionState;
   download: DownloadState;
   update?: UpdateState;
   recommended_model_present: boolean;
@@ -266,13 +292,13 @@ export interface HushSnapshot {
 
 export interface ShortcutCapturePreviewEvent {
   type: "shortcutCapturePreview";
-  target: "transcribe" | "cancel";
+  target: ShortcutTarget;
   shortcut: string;
 }
 
 export interface ShortcutCapturedEvent {
   type: "shortcutCaptured";
-  target: "transcribe" | "cancel";
+  target: ShortcutTarget;
   shortcut: string | null;
   cancelled: boolean;
 }

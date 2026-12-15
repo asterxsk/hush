@@ -36,17 +36,18 @@ import type {
   HushSettings,
   HushSnapshot,
   ShortcutActivation,
+  ShortcutTarget,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 interface OnboardingViewProps {
   snapshot: HushSnapshot;
   capturePreview: {
-    target: "transcribe" | "cancel";
+    target: ShortcutTarget;
     shortcut: string;
   } | null;
   capturedShortcut: {
-    target: "transcribe" | "cancel";
+    target: ShortcutTarget;
     shortcut: string | null;
     nonce: number;
   } | null;

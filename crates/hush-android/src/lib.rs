@@ -1,7 +1,7 @@
 use hush_core::{
     cleanup::{
         CleanupApiFormat, CleanupError, CleanupInput, CleanupProvider, CleanupProviderConfig,
-        CleanupProviderId, CleanupService, CleanupTone, CloudCleanupProvider,
+        CleanupProviderId, CleanupService, CleanupStyle, CleanupTone, CloudCleanupProvider,
         fetch_provider_models, select_catalog_model, test_cleanup_provider,
     },
     cleanup_models::{
@@ -193,6 +193,8 @@ text_jni!(Java_com_asterxsk_hush_nativebridge_HushNative_buildLocalCleanupPrompt
         field_text: None,
         language: lang_s,
         tone: parsed_tone,
+        style: CleanupStyle::Preserve,
+        custom_prompt: None,
     };
     Ok(json!({"ok":true,"supported":true,"prompt":build_scribekey_prompt(&input)}).to_string())
 });
@@ -230,6 +232,9 @@ text_jni!(Java_com_asterxsk_hush_nativebridge_HushNative_cleanWithCloud(env, raw
         field_text: None,
         language: lang_s,
         tone: cfg.cleanup.tone,
+        style: cfg.cleanup.style,
+        custom_prompt: (!cfg.cleanup.custom_prompt.trim().is_empty())
+            .then(|| cfg.cleanup.custom_prompt.clone()),
     };
     let timeout = std::time::Duration::from_millis(cfg.cleanup.timeout_ms.clamp(500, 30_000));
     match cleanup_service().run_cloud_with_providers(&input, &providers, timeout, &cancel, cfg.filler_word_removal_enabled) {

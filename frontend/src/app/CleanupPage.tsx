@@ -39,7 +39,6 @@ import type {
   CleanupProviderConfig,
   CleanupProviderId,
   CleanupSettings,
-  CleanupTone,
   HushSettings,
   HushSnapshot,
 } from "@/lib/types";
@@ -89,6 +88,8 @@ export function CleanupPage({
     cleanup_testing_provider,
   } = snapshot;
   const cleanup = settings.cleanup;
+  const isCustomPrompt = cleanup.style === "custom";
+  const isAiMode = cleanup.mode === "local" || cleanup.mode === "cloud";
 
   const customProvider = cleanup.providers.find((p) => p.id === "custom");
   const [keyDrafts, setKeyDrafts] = useState<Record<string, string>>({});
@@ -97,6 +98,9 @@ export function CleanupPage({
   );
   const [customModelDraft, setCustomModelDraft] = useState(
     customProvider?.model ?? "",
+  );
+  const [customPromptDraft, setCustomPromptDraft] = useState(
+    cleanup.custom_prompt ?? "",
   );
   const [dragIndex, setDragIndex] = useState<number | null>(null);
 
@@ -107,6 +111,10 @@ export function CleanupPage({
   useEffect(() => {
     setCustomModelDraft(customProvider?.model ?? "");
   }, [customProvider?.model]);
+
+  useEffect(() => {
+    setCustomPromptDraft(cleanup.custom_prompt ?? "");
+  }, [cleanup.custom_prompt]);
 
   const patchCleanup = (partial: Partial<CleanupSettings>) => {
     onPatchSettings({
@@ -157,6 +165,13 @@ export function CleanupPage({
     const trimmed = customModelDraft.trim();
     if (trimmed !== (customProvider?.model ?? "")) {
       updateProvider("custom", { model: trimmed });
+    }
+  };
+
+  const commitCustomPrompt = () => {
+    const trimmed = customPromptDraft.trim();
+    if (trimmed !== (cleanup.custom_prompt ?? "")) {
+      patchCleanup({ custom_prompt: trimmed });
     }
   };
 
@@ -233,38 +248,78 @@ export function CleanupPage({
         </SettingRow>
 
         <SettingRow
-          title="Tone"
-          description="Controls capitalization, punctuation, and phrasing polish for AI cleanup."
-          disabled={cleanup.mode === "off" || cleanup.mode === "rules"}
+          title="Custom Prompt"
+          description='By default, normal dictation runs quality-of-life cleanup that removes fillers, repeats, and self-corrections ("scratch that"), formats spoken lists, and fixes grammar while preserving your original phrasing and tone. Enable to supply your own instructions instead.'
+          disabled={!isAiMode}
         >
-          <Select
-            value={cleanup.tone}
-            disabled={cleanup.mode === "off" || cleanup.mode === "rules"}
-            onValueChange={(value) => {
-              if (value) {
-                patchCleanup({ tone: value as CleanupTone });
-              }
-            }}
-          >
-            <SelectTrigger className="w-40">
-              <SelectValue>
-                {cleanup.tone === "neutral"
-                  ? "Neutral"
-                  : cleanup.tone === "casual"
-                    ? "Casual"
-                    : "Formal"}
-              </SelectValue>
-            </SelectTrigger>
-            <SelectPopup>
-              <SelectItem value="neutral">Neutral</SelectItem>
-              <SelectItem value="casual">Casual</SelectItem>
-              <SelectItem value="formal">Formal</SelectItem>
-            </SelectPopup>
-          </Select>
+          <Switch
+            checked={isCustomPrompt}
+            disabled={!isAiMode}
+            onCheckedChange={(checked) =>
+              patchCleanup({ style: checked ? "custom" : "preserve" })
+            }
+          />
         </SettingRow>
+
+        {isCustomPrompt && (
+          <SettingRow
+            title="Custom Cleanup Instructions"
+            description={
+              cleanup.mode === "local"
+                ? "Sent to the local cleanup model (ScribeKey Fast) to clean up transcripts. Asterisks and Markdown are automatically rejected."
+                : "Sent to your cloud cleanup model to process transcripts. Asterisks and Markdown are automatically rejected."
+            }
+            disabled={!isAiMode}
+            stacked
+          >
+            <div className="space-y-2">
+              <textarea
+                value={customPromptDraft}
+                disabled={!isAiMode}
+                maxLength={2000}
+                rows={4}
+                onChange={(e) => setCustomPromptDraft(e.target.value)}
+                onBlur={commitCustomPrompt}
+                placeholder="e.g. Fix grammar and punctuation, keep technical jargon intact, and format steps as a numbered list."
+                className="w-full resize-y rounded-lg border border-input bg-background/80 px-3 py-2 text-xs leading-relaxed text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60"
+              />
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] text-muted-foreground tabular-nums">
+                  {customPromptDraft.length} / 2000 characters
+                </span>
+                <div className="flex items-center gap-1.5">
+                  {customPromptDraft.length > 0 && (
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      disabled={!isAiMode}
+                      onClick={() => {
+                        setCustomPromptDraft("");
+                        patchCleanup({ custom_prompt: "" });
+                      }}
+                    >
+                      Clear
+                    </Button>
+                  )}
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    disabled={
+                      !isAiMode ||
+                      customPromptDraft.trim() === (cleanup.custom_prompt ?? "")
+                    }
+                    onClick={commitCustomPrompt}
+                  >
+                    Save Instructions
+                  </Button>
+                </div>
+              </div>
+            </div>
+          </SettingRow>
+        )}
       </SettingsSection>
 
-      {(cleanup.mode === "local" || (cleanup.mode === "cloud" && cleanup.local_fallback)) && (
+      {cleanup.mode === "local" && (
         <SettingsSection
           title="Local AI Cleanup Model"
           description="Runs privately on your CPU using Hush's stripped llama.cpp cleanup worker — zero network calls."

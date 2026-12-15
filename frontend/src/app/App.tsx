@@ -1,4 +1,4 @@
-import { Check, ChevronsUpDown, Cog, Download, History, Info, SlidersHorizontal, Sparkles, X } from "lucide-react";
+import { Check, ChevronsUpDown, Cog, Download, FileAudio, History, Info, SlidersHorizontal, Sparkles, X } from "lucide-react";
 import type React from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Alert, AlertAction, AlertDescription } from "@/components/ui/alert";
@@ -13,6 +13,7 @@ import type {
   HushMessage,
   HushSettings,
   HushSnapshot,
+  ShortcutTarget,
   ThemeMode,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -22,11 +23,13 @@ import { CleanupPage } from "./CleanupPage";
 import { GeneralPage } from "./GeneralPage";
 import { HistoryPage } from "./HistoryPage";
 import { OnboardingView } from "./OnboardingView";
+import { TranscribePage } from "./TranscribePage";
 
-type NavTab = "general" | "cleanup" | "history" | "advanced" | "about";
+type NavTab = "general" | "transcribe" | "cleanup" | "history" | "advanced" | "about";
 
 const NAV_ITEMS: { id: NavTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
   { id: "general", label: "General", icon: SlidersHorizontal },
+  { id: "transcribe", label: "Transcribe", icon: FileAudio },
   { id: "cleanup", label: "Cleanup", icon: Sparkles },
   { id: "history", label: "History", icon: History },
   { id: "advanced", label: "Advanced", icon: Cog },
@@ -53,11 +56,11 @@ export function App(): React.ReactElement {
   const switcherRef = useRef<HTMLDivElement | null>(null);
   const captureNonceRef = useRef(0);
   const [capturePreview, setCapturePreview] = useState<{
-    target: "transcribe" | "cancel";
+    target: ShortcutTarget;
     shortcut: string;
   } | null>(null);
   const [capturedShortcut, setCapturedShortcut] = useState<{
-    target: "transcribe" | "cancel";
+    target: ShortcutTarget;
     shortcut: string | null;
     nonce: number;
   } | null>(null);
@@ -403,6 +406,8 @@ export function App(): React.ReactElement {
                   capturedShortcut={capturedShortcut}
                   onPatchSettings={patchSettings}
                 />
+              ) : tab === "transcribe" ? (
+                <TranscribePage snapshot={snapshot} />
               ) : tab === "cleanup" ? (
                 <CleanupPage
                   snapshot={snapshot}

@@ -5,21 +5,21 @@ import { Button } from "@/components/ui/button";
 import { Kbd, KbdGroup } from "@/components/ui/kbd";
 import { postIpc } from "@/lib/ipc";
 import { formatShortcutParts } from "@/lib/languages";
-import type { Platform } from "@/lib/types";
+import type { Platform, ShortcutTarget } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 const MAX_SHORTCUT_KEYS = 3;
 const CAPTURE_SETTLE_MS = 80;
 
 interface ShortcutRecorderProps {
-  target: "transcribe" | "cancel";
+  target: ShortcutTarget;
   value: string;
   defaultValue: string;
   platform?: Platform;
   // Installation status is advisory; native capture already swallows handled keys.
   nativeCaptureActive?: boolean;
-  capturePreview?: { target: "transcribe" | "cancel"; shortcut: string } | null;
-  capturedShortcut: { target: "transcribe" | "cancel"; shortcut: string | null; nonce: number } | null;
+  capturePreview?: { target: ShortcutTarget; shortcut: string } | null;
+  capturedShortcut: { target: ShortcutTarget; shortcut: string | null; nonce: number } | null;
   onReset: () => void;
 }
 
@@ -529,8 +529,12 @@ export function ShortcutRecorder({
           variant="ghost"
           size="icon-sm"
           onClick={onReset}
-          title={`Reset to ${formatShortcutParts(defaultValue, platform).join("+")}`}
-          aria-label="Reset shortcut to default"
+          title={
+            defaultValue
+              ? `Reset to ${formatShortcutParts(defaultValue, platform).join("+")}`
+              : "Clear shortcut"
+          }
+          aria-label={defaultValue ? "Reset shortcut to default" : "Clear shortcut"}
         >
           <RotateCcw className="size-3.5" />
         </Button>

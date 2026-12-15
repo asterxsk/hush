@@ -1216,17 +1216,15 @@ private fun HistoryPage() {
             items(filtered, key = { it.id }) { entry ->
                 Section(SimpleDateFormat("MMM d · HH:mm", Locale.getDefault()).format(Date(entry.timestamp))) {
                     var showRaw by remember(entry.id) { mutableStateOf(false) }
-                    val hasRaw = entry.rawText.isNotBlank() && entry.rawText.trim() != entry.text.trim()
+                    val rawText = entry.rawText.ifBlank { entry.text }
                     Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text(if (showRaw && hasRaw) entry.rawText else entry.text, fontSize = 14.sp, lineHeight = 21.sp)
-                        if (hasRaw) {
-                            Text(
-                                if (showRaw) "Show cleaned" else "Show raw",
-                                fontSize = 11.sp,
-                                color = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.clickable { showRaw = !showRaw },
-                            )
-                        }
+                        Text(if (showRaw) rawText else entry.text, fontSize = 14.sp, lineHeight = 21.sp)
+                        Text(
+                            if (showRaw) "Show cleaned" else "Show raw",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.clickable { showRaw = !showRaw },
+                        )
                         Text(
                             "${"%.1f".format(entry.duration / 1000f)}s · ${entry.language} · ${entry.model}",
                             style = mono,

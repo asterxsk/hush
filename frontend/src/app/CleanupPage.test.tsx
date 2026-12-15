@@ -9,7 +9,7 @@ let root: Root;
 
 function makeSnapshot(mode: "off" | "rules" | "local" | "cloud"): HushSnapshot {
   return {
-    version: "0.2.4",
+    version: "0.2.5",
     engine_version: "0.5.2",
     platform: "windows",
     settings: {
@@ -79,6 +79,8 @@ function makeSnapshot(mode: "off" | "rules" | "local" | "cloud"): HushSnapshot {
         local_fallback: true,
         timeout_ms: 8000,
         tone: "neutral",
+        style: "preserve",
+        custom_prompt: "",
       },
     },
     models: [],
@@ -185,6 +187,8 @@ describe("CleanupPage", () => {
     );
     expect(container.textContent).toContain("Groq");
     expect(container.textContent).toContain("Custom Endpoint");
+    expect(container.textContent).not.toContain("Local AI Cleanup Model");
+    expect(container.textContent).not.toContain("ScribeKey Fast (350M)");
     expect(container.textContent).not.toContain("Cerebras");
     expect(container.textContent).not.toContain("Google AI Studio");
     expect(container.textContent).not.toContain("llama-3.3-70b-versatile");
@@ -218,6 +222,60 @@ describe("CleanupPage", () => {
     expect(onPatch).toHaveBeenCalledWith(
       expect.objectContaining({
         cleanup: expect.objectContaining({ mode: "local" }),
+      }),
+    );
+  });
+
+  it("shows Custom Prompt toggle without Prompt Mode or Prompt Enhancement", () => {
+    const onPatch = vi.fn();
+    act(() =>
+      root.render(
+        <CleanupPage snapshot={makeSnapshot("local")} onPatchSettings={onPatch} />,
+      ),
+    );
+    expect(container.textContent).not.toContain("Prompt Mode");
+    expect(container.textContent).not.toContain("Prompt Enhancement");
+    expect(container.textContent).toContain("Custom Prompt");
+    const toggle = container.querySelector('[role="switch"]') as HTMLElement | null;
+    expect(toggle).not.toBeNull();
+    act(() => toggle!.click());
+    expect(onPatch).toHaveBeenCalledWith(
+      expect.objectContaining({
+        cleanup: expect.objectContaining({ style: "custom" }),
+      }),
+    );
+  });
+
+  it("switches to Custom Prompt and saves user instructions for local cleanup", () => {
+    const onPatch = vi.fn();
+    const snap = makeSnapshot("local");
+    snap.settings.cleanup.style = "custom";
+    act(() =>
+      root.render(
+        <CleanupPage snapshot={snap} onPatchSettings={onPatch} />,
+      ),
+    );
+    expect(container.textContent).toContain("Custom Cleanup Instructions");
+    const textarea = container.querySelector("textarea") as HTMLTextAreaElement | null;
+    expect(textarea).not.toBeNull();
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLTextAreaElement.prototype,
+        "value",
+      )?.set;
+      setter?.call(textarea, "Keep technical acronyms uppercase.");
+      textarea!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const saveBtn = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent?.includes("Save Instructions"),
+    );
+    expect(saveBtn).toBeDefined();
+    act(() => saveBtn!.click());
+    expect(onPatch).toHaveBeenCalledWith(
+      expect.objectContaining({
+        cleanup: expect.objectContaining({
+          custom_prompt: "Keep technical acronyms uppercase.",
+        }),
       }),
     );
   });

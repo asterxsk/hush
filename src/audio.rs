@@ -919,7 +919,7 @@ fn push_samples(
     }
 }
 
-fn resample_to_16k(input: &[f32], src_rate: u32) -> Vec<f32> {
+pub fn resample_to_16k(input: &[f32], src_rate: u32) -> Vec<f32> {
     if input.is_empty() {
         return Vec::new();
     }

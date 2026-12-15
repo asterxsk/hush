@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::cleanup::{CleanupInput, CleanupTone};
+use crate::cleanup::{CleanupInput, CleanupStyle, CleanupTone, strip_unwanted_asterisks};
 use crate::models::DownloadProgress;
 
 pub const RECOMMENDED_CLEANUP_MODEL_FILENAME: &str = "scribekey-cleanup-fast-350m-v1.1-Q8_0.gguf";
@@ -101,27 +101,59 @@ pub fn looks_like_enumeration(text: &str) -> bool {
 
 pub fn build_scribekey_prompt(input: &CleanupInput) -> String {
     let email = is_email_app(input.app_name.as_deref());
-    let styling = match input.tone {
-        CleanupTone::Casual => "casual",
-        CleanupTone::Formal => "formal",
-        CleanupTone::Neutral => {
-            if email {
-                "semi-formal"
+    let context = if email { "email" } else { "general" };
+    let transcript = input.transcript.trim();
+
+    match input.style {
+        CleanupStyle::Preserve => {
+            let structure = if looks_like_enumeration(transcript) {
+                "lists"
             } else {
-                "semi-casual"
+                "prose"
+            };
+            format!(
+                "<|startoftext|>### Input:\n[Styling: preserve] [Structure: {structure}] [Context: {context}] [Instructions: Quality-of-life cleanup: remove fillers, repeated words, and false starts; resolve spoken self-corrections like \"scratch that\" to the intended replacement; format enumerated items like \"number one, number two, number three\" as a clean numbered or hyphenated list; fix voice-model errors, punctuation, and minor grammar while keeping the speaker's original phrasing, tone, and formality intact. Never output asterisks.]\n{transcript}\n\n### Output:\n"
+            )
+        }
+        CleanupStyle::Custom => {
+            let custom = input
+                .custom_prompt
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("");
+            let styling = match input.tone {
+                CleanupTone::Casual => "casual",
+                CleanupTone::Formal => "formal",
+                CleanupTone::Neutral => {
+                    if email {
+                        "semi-formal"
+                    } else {
+                        "semi-casual"
+                    }
+                }
+            };
+            let structure = if looks_like_enumeration(transcript) {
+                "lists"
+            } else {
+                "prose"
+            };
+            if custom.is_empty() {
+                format!(
+                    "<|startoftext|>### Input:\n[Styling: preserve] [Structure: {structure}] [Context: {context}] [Instructions: Quality-of-life cleanup: remove fillers, repeated words, and false starts; resolve spoken self-corrections like \"scratch that\" to the intended replacement; format enumerated items like \"number one, number two, number three\" as a clean numbered or hyphenated list; fix voice-model errors, punctuation, and minor grammar while keeping the speaker's original phrasing, tone, and formality intact. Never output asterisks.]\n{transcript}\n\n### Output:\n"
+                )
+            } else {
+                let single_line = custom
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                format!(
+                    "<|startoftext|>### Input:\n[Styling: {styling}] [Structure: {structure}] [Context: {context}] [Instructions: {single_line} Never output asterisks or Markdown formatting.]\n{transcript}\n\n### Output:\n"
+                )
             }
         }
-    };
-    let structure = if looks_like_enumeration(&input.transcript) {
-        "lists"
-    } else {
-        "prose"
-    };
-    let context = if email { "email" } else { "general" };
-    format!(
-        "<|startoftext|>### Input:\n[Styling: {styling}] [Structure: {structure}] [Context: {context}]\n{}\n\n### Output:\n",
-        input.transcript.trim()
-    )
+    }
 }
 
 pub fn sanitize_local_cleanup_output(raw_output: &str) -> String {
@@ -136,7 +168,7 @@ pub fn sanitize_local_cleanup_output(raw_output: &str) -> String {
     if text.len() >= 2 && text.starts_with('"') && text.ends_with('"') {
         text = text[1..text.len() - 1].trim().to_string();
     }
-    text
+    strip_unwanted_asterisks(&text)
 }
 
 pub fn supports_scribekey_language(language: Option<&str>, transcript: &str) -> bool {
@@ -314,17 +346,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scribekey_prompt_maps_tone_and_context() {
+    fn scribekey_prompt_maps_styles_and_context() {
         let input = CleanupInput {
             transcript: "um meet at tuesday no sorry wednesday at five".to_string(),
             app_name: Some("Outlook".to_string()),
             field_text: None,
             language: Some("en".to_string()),
             tone: CleanupTone::Neutral,
+            style: CleanupStyle::Preserve,
+            custom_prompt: None,
         };
-        let prompt = build_scribekey_prompt(&input);
-        assert!(prompt.starts_with("<|startoftext|>### Input:\n[Styling: semi-formal] [Structure: prose] [Context: email]\n"));
-        assert!(prompt.ends_with("\n\n### Output:\n"));
+        let preserve_prompt = build_scribekey_prompt(&input);
+        assert!(preserve_prompt.starts_with("<|startoftext|>### Input:\n[Styling: preserve] [Structure: prose] [Context: email]"));
+        assert!(preserve_prompt.contains("scratch that"));
+        assert!(preserve_prompt.contains("original phrasing, tone, and formality"));
+        assert!(preserve_prompt.ends_with("\n\n### Output:\n"));
+
+        let custom = CleanupInput {
+            style: CleanupStyle::Custom,
+            custom_prompt: Some("Keep acronyms uppercase.".to_string()),
+            ..input
+        };
+        let custom_prompt = build_scribekey_prompt(&custom);
+        assert!(custom_prompt.contains("Keep acronyms uppercase."));
+        assert!(custom_prompt.contains("Never output asterisks"));
+    }
+
+    #[test]
+    fn local_cleanup_sanitizer_strips_asterisks() {
+        assert_eq!(
+            sanitize_local_cleanup_output("* First point\n* **Second** point###"),
+            "- First point\n- Second point"
+        );
     }
 
     #[test]
