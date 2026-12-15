@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-pub use hush_core::cleanup::{CleanupMode, CleanupSettings};
+pub use hush_core::cleanup::{CleanupMode, CleanupSettings, DEFAULT_CLEANUP_TIMEOUT_MS};
 pub use hush_core::stt::SttProvider;
 
 use crate::paths::AppPaths;
@@ -129,7 +129,7 @@ impl LogLevel {
     }
 }
 
-pub const CURRENT_SETTINGS_VERSION: u32 = 2;
+pub const CURRENT_SETTINGS_VERSION: u32 = 3;
 
 fn default_legacy_settings_version() -> u32 {
     0
@@ -294,11 +294,18 @@ impl Settings {
         }
         // v0/v1 defaulted Windows to Ctrl+Shift+V (which apps like Discord ignore)
         // and used a 60ms post-paste delay (which raced with Electron clipboard reads).
-        if cfg!(target_os = "windows") && self.paste_method == PasteMethod::CtrlShiftV {
-            self.paste_method = PasteMethod::CtrlV;
+        if self.settings_version < 2 {
+            if cfg!(target_os = "windows") && self.paste_method == PasteMethod::CtrlShiftV {
+                self.paste_method = PasteMethod::CtrlV;
+            }
+            if self.paste_delay_after_ms == 60 {
+                self.paste_delay_after_ms = 200;
+            }
         }
-        if self.paste_delay_after_ms == 60 {
-            self.paste_delay_after_ms = 200;
+        // v2 defaulted cloud cleanup timeout to 4000ms, which can time out on longer
+        // dictations or larger reasoning models.
+        if self.settings_version < 3 && self.cleanup.timeout_ms == 4000 {
+            self.cleanup.timeout_ms = DEFAULT_CLEANUP_TIMEOUT_MS;
         }
         self.settings_version = CURRENT_SETTINGS_VERSION;
         true

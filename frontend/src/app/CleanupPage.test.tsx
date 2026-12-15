@@ -9,7 +9,7 @@ let root: Root;
 
 function makeSnapshot(mode: "off" | "rules" | "local" | "cloud"): HushSnapshot {
   return {
-    version: "0.2.3",
+    version: "0.2.4",
     engine_version: "0.5.2",
     platform: "windows",
     settings: {
@@ -61,12 +61,23 @@ function makeSnapshot(mode: "off" | "rules" | "local" | "cloud"): HushSnapshot {
         mode,
         local_model: null,
         providers: [
-          { id: "groq", enabled: true, model: "llama-3.3-70b-versatile" },
-          { id: "cerebras", enabled: false, model: "llama-3.3-70b" },
-          { id: "gemini", enabled: false, model: "gemini-2.5-flash" },
+          {
+            id: "groq",
+            enabled: true,
+            model: "",
+            api_format: "openai",
+            base_url: "",
+          },
+          {
+            id: "custom",
+            enabled: false,
+            model: "",
+            api_format: "openai",
+            base_url: "",
+          },
         ],
         local_fallback: true,
-        timeout_ms: 4000,
+        timeout_ms: 8000,
         tone: "neutral",
       },
     },
@@ -102,9 +113,8 @@ function makeSnapshot(mode: "off" | "rules" | "local" | "cloud"): HushSnapshot {
     recommended_model_present: false,
     handy_model_path: null,
     api_keys: {
-      groq: { has_key: true, masked: "gsk_••••1234", storage: "keychain" },
-      cerebras: { has_key: false, masked: null, storage: "none" },
-      gemini: { has_key: false, masked: null, storage: "none" },
+      groq: { has_key: false, masked: null, storage: "none" },
+      custom: { has_key: false, masked: null, storage: "none" },
     },
     cleanup_model: {
       filename: "scribekey-cleanup-fast-350m-v1.1-Q8_0.gguf",
@@ -166,27 +176,30 @@ describe("CleanupPage", () => {
     expect(container.textContent).toContain("by ScribeKey");
   });
 
-  it("shows Gemini privacy notice and reorders providers in Cloud API mode", () => {
+  it("shows only Groq and Custom Endpoint with no hardcoded default model and reorders providers", () => {
     const onPatch = vi.fn();
     act(() =>
       root.render(
         <CleanupPage snapshot={makeSnapshot("cloud")} onPatchSettings={onPatch} />,
       ),
     );
-    expect(container.textContent?.toLowerCase()).toContain(
-      "not for sensitive dictation",
-    );
+    expect(container.textContent).toContain("Groq");
+    expect(container.textContent).toContain("Custom Endpoint");
+    expect(container.textContent).not.toContain("Cerebras");
+    expect(container.textContent).not.toContain("Google AI Studio");
+    expect(container.textContent).not.toContain("llama-3.3-70b-versatile");
+    expect(container.textContent).toContain("Save API key to fetch models");
+
     const moveUp = container.querySelector(
-      'button[aria-label="Move Cerebras up"]',
+      'button[aria-label="Move Custom Endpoint up"]',
     ) as HTMLButtonElement | null;
     expect(moveUp).not.toBeNull();
     act(() => moveUp!.click());
     expect(onPatch).toHaveBeenCalledTimes(1);
     const patch = onPatch.mock.calls[0][0];
     expect(patch.cleanup.providers.map((p: { id: string }) => p.id)).toEqual([
-      "cerebras",
+      "custom",
       "groq",
-      "gemini",
     ]);
   });
 

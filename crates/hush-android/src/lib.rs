@@ -1,7 +1,8 @@
 use hush_core::{
     cleanup::{
-        CleanupError, CleanupInput, CleanupProvider, CleanupProviderId, CleanupService,
-        CleanupTone, OpenAiCompatProvider, fetch_provider_models, test_cleanup_provider,
+        CleanupApiFormat, CleanupError, CleanupInput, CleanupProvider, CleanupProviderConfig,
+        CleanupProviderId, CleanupService, CleanupTone, CloudCleanupProvider,
+        fetch_provider_models, select_catalog_model, test_cleanup_provider,
     },
     cleanup_models::{
         RECOMMENDED_CLEANUP_MODEL_BYTES, RECOMMENDED_CLEANUP_MODEL_DISPLAY,
@@ -220,7 +221,7 @@ text_jni!(Java_com_asterxsk_hush_nativebridge_HushNative_cleanWithCloud(env, raw
         .filter_map(|p| {
             let key = keys_map.get(p.id.secret_key_name())?.trim().to_string();
             if key.is_empty() { return None; }
-            Some(Box::new(OpenAiCompatProvider::new(p.id, key, p.model.clone())) as Box<dyn CleanupProvider>)
+            Some(Box::new(CloudCleanupProvider::new(p.clone(), key)) as Box<dyn CleanupProvider>)
         })
         .collect();
     let input = CleanupInput {
@@ -240,21 +241,45 @@ text_jni!(Java_com_asterxsk_hush_nativebridge_HushNative_cleanWithCloud(env, raw
         Err(err) => Ok(json!({"ok":false,"cancelled":false,"error":err.display_message()}).to_string()),
     }
 });
-text_jni!(Java_com_asterxsk_hush_nativebridge_HushNative_fetchProviderModels(env, provider:JString, api_key:JString) {
+text_jni!(Java_com_asterxsk_hush_nativebridge_HushNative_fetchProviderModels(env, provider:JString, api_key:JString, api_format:JString, base_url:JString) {
     let provider_s = string(&mut env, provider)?;
     let key_s = string(&mut env, api_key)?;
+    let format_s = if api_format.is_null() { String::new() } else { string(&mut env, api_format)? };
+    let url_s = if base_url.is_null() { String::new() } else { string(&mut env, base_url)? };
     let pid = CleanupProviderId::parse(&provider_s).ok_or_else(|| "Unsupported provider".to_string())?;
-    match fetch_provider_models(pid, &key_s) {
-        Ok(models) => Ok(json!({"ok":true,"models":models}).to_string()),
+    let cfg = CleanupProviderConfig {
+        id: pid,
+        enabled: true,
+        model: String::new(),
+        api_format: CleanupApiFormat::parse(&format_s),
+        base_url: url_s,
+    };
+    match fetch_provider_models(&cfg, &key_s) {
+        Ok(models) => {
+            let preferred = select_catalog_model(pid, "", &models);
+            Ok(json!({"ok":true,"models":models,"selected_model":preferred}).to_string())
+        }
         Err(err) => Ok(json!({"ok":false,"error":err}).to_string()),
     }
 });
-text_jni!(Java_com_asterxsk_hush_nativebridge_HushNative_testCleanupProvider(env, provider:JString, api_key:JString, model:JString, timeout_ms:jlong) {
+text_jni!(Java_com_asterxsk_hush_nativebridge_HushNative_testCleanupProvider(env, provider:JString, api_key:JString, model:JString, api_format:JString, base_url:JString, timeout_ms:jlong) {
     let provider_s = string(&mut env, provider)?;
     let key_s = string(&mut env, api_key)?;
     let model_s = string(&mut env, model)?;
+    let format_s = if api_format.is_null() { String::new() } else { string(&mut env, api_format)? };
+    let url_s = if base_url.is_null() { String::new() } else { string(&mut env, base_url)? };
     let pid = CleanupProviderId::parse(&provider_s).ok_or_else(|| "Unsupported provider".to_string())?;
-    let res = test_cleanup_provider(pid, key_s, model_s, timeout_ms.max(1000) as u64);
+    let cfg = CleanupProviderConfig {
+        id: pid,
+        enabled: true,
+        model: model_s,
+        api_format: CleanupApiFormat::parse(&format_s),
+        base_url: url_s,
+    };
+    let res = test_cleanup_provider(&cfg, key_s, timeout_ms.max(1000) as u64);
+    if res.ok {
+        cleanup_service().reset_provider_state(pid);
+    }
     Ok(serde_json::to_string(&res).map_err(|e| e.to_string())?)
 });
 text_jni!(Java_com_asterxsk_hush_nativebridge_HushNative_transcribeCloudPcm(env, audio:JFloatArray, config:JString, api_key:JString) {

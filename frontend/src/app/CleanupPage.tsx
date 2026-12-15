@@ -16,7 +16,7 @@ import {
   Trash2,
 } from "lucide-react";
 import type React from "react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -34,6 +34,7 @@ import { SettingRow, SettingsSection } from "@/components/SettingRow";
 import { postIpc } from "@/lib/ipc";
 import { formatBytes } from "@/lib/languages";
 import type {
+  CleanupApiFormat,
   CleanupMode,
   CleanupProviderConfig,
   CleanupProviderId,
@@ -54,34 +55,20 @@ const PROVIDER_META: Record<
   {
     name: string;
     subtitle: string;
-    keyUrl: string;
-    defaultModel: string;
+    keyUrl?: string;
     placeholder: string;
-    privacyNote?: string;
   }
 > = {
   groq: {
     name: "Groq",
-    subtitle: "Free tier · ~14,400 req/day · fastest (~200–400 ms) · no card required",
+    subtitle: "Free tier · fast cloud cleanup · auto-selects qwen/qwen3.8-27b (or first catalog model)",
     keyUrl: "https://console.groq.com/keys",
-    defaultModel: "llama-3.3-70b-versatile",
     placeholder: "gsk_…",
   },
-  cerebras: {
-    name: "Cerebras",
-    subtitle: "Free tier · ~1M tokens/day · ultra-fast fallback",
-    keyUrl: "https://cloud.cerebras.ai",
-    defaultModel: "llama-3.3-70b",
-    placeholder: "csk-…",
-  },
-  gemini: {
-    name: "Google AI Studio",
-    subtitle: "Free tier · Gemini Flash models",
-    keyUrl: "https://aistudio.google.com/apikey",
-    defaultModel: "gemini-2.5-flash",
-    placeholder: "AIza…",
-    privacyNote:
-      "Google AI Studio free-tier data may be used to improve Google products. Not for sensitive dictation.",
+  custom: {
+    name: "Custom Endpoint",
+    subtitle: "OpenAI-compatible or Anthropic Messages API endpoint",
+    placeholder: "sk-…",
   },
 };
 
@@ -103,8 +90,23 @@ export function CleanupPage({
   } = snapshot;
   const cleanup = settings.cleanup;
 
+  const customProvider = cleanup.providers.find((p) => p.id === "custom");
   const [keyDrafts, setKeyDrafts] = useState<Record<string, string>>({});
+  const [customUrlDraft, setCustomUrlDraft] = useState(
+    customProvider?.base_url ?? "",
+  );
+  const [customModelDraft, setCustomModelDraft] = useState(
+    customProvider?.model ?? "",
+  );
   const [dragIndex, setDragIndex] = useState<number | null>(null);
+
+  useEffect(() => {
+    setCustomUrlDraft(customProvider?.base_url ?? "");
+  }, [customProvider?.base_url]);
+
+  useEffect(() => {
+    setCustomModelDraft(customProvider?.model ?? "");
+  }, [customProvider?.model]);
 
   const patchCleanup = (partial: Partial<CleanupSettings>) => {
     onPatchSettings({
@@ -134,8 +136,28 @@ export function CleanupPage({
   const saveKey = (provider: string) => {
     const draft = (keyDrafts[provider] ?? "").trim();
     if (!draft) return;
+    if (provider === "custom") {
+      const trimmedUrl = customUrlDraft.trim();
+      if (trimmedUrl !== (customProvider?.base_url ?? "")) {
+        updateProvider("custom", { base_url: trimmedUrl });
+      }
+    }
     postIpc("setProviderApiKey", { provider, apiKey: draft });
     setKeyDrafts((prev) => ({ ...prev, [provider]: "" }));
+  };
+
+  const commitCustomUrl = () => {
+    const trimmed = customUrlDraft.trim();
+    if (trimmed !== (customProvider?.base_url ?? "")) {
+      updateProvider("custom", { base_url: trimmed });
+    }
+  };
+
+  const commitCustomModel = () => {
+    const trimmed = customModelDraft.trim();
+    if (trimmed !== (customProvider?.model ?? "")) {
+      updateProvider("custom", { model: trimmed });
+    }
   };
 
   const dlPct =
@@ -157,7 +179,7 @@ export function CleanupPage({
       >
         <SettingRow
           title="Cleanup Mode"
-          description="Local AI runs completely offline on CPU. Cloud API uses your own free API key with automatic fallback."
+          description="Local AI runs completely offline on CPU. Cloud API uses your own API key with automatic fallback."
           stacked
         >
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
@@ -181,7 +203,7 @@ export function CleanupPage({
                 {
                   id: "cloud",
                   label: "Cloud API",
-                  sub: "Free tier",
+                  sub: "Groq / Custom",
                 },
               ] as { id: CleanupMode; label: string; sub: string }[]
             ).map((opt) => {
@@ -385,22 +407,30 @@ export function CleanupPage({
         <>
           <SettingsSection
             title="Cloud Providers & Fallback Chain"
-            description="Providers run in order. If one hits a rate limit or timeout, Hush automatically tries the next."
+            description="Providers run in order. Save an API key to fetch available models from the provider's catalog automatically."
           >
             <div className="divide-y divide-border">
               {cleanup.providers.map((provider, idx) => {
                 const meta = PROVIDER_META[provider.id];
+                if (!meta) return null;
                 const keyStatus = api_keys[provider.id];
                 const fetchedModels = provider_models[provider.id] ?? [];
                 const loadingModels = Boolean(provider_models_loading[provider.id]);
                 const modelsError = provider_models_error[provider.id];
                 const modelOptions = Array.from(
-                  new Set([
-                    provider.model || meta.defaultModel,
-                    meta.defaultModel,
-                    ...fetchedModels,
-                  ]),
+                  new Set([provider.model, ...fetchedModels]),
                 ).filter(Boolean);
+                const isCustom = provider.id === "custom";
+                const apiFormat: CleanupApiFormat =
+                  provider.api_format ?? "openai";
+                const keyPlaceholder =
+                  isCustom && apiFormat === "anthropic"
+                    ? "sk-ant-…"
+                    : meta.placeholder;
+                const urlPlaceholder =
+                  apiFormat === "anthropic"
+                    ? "https://api.anthropic.com/v1"
+                    : "https://api.openai.com/v1";
                 const isTesting = cleanup_testing_provider === provider.id;
                 const testResult =
                   cleanup_test_result?.provider === provider.id
@@ -479,11 +509,61 @@ export function CleanupPage({
                       </div>
                     </div>
 
-                    {meta.privacyNote && (
-                      <Alert variant="warning">
-                        <AlertTriangle className="size-4" />
-                        <AlertDescription>{meta.privacyNote}</AlertDescription>
-                      </Alert>
+                    {isCustom && (
+                      <div className="grid gap-3 sm:grid-cols-2">
+                        <div className="space-y-1.5">
+                          <label className="text-xs font-medium text-muted-foreground">
+                            API Format
+                          </label>
+                          <Select
+                            value={apiFormat}
+                            onValueChange={(value) => {
+                              if (value === "openai" || value === "anthropic") {
+                                updateProvider("custom", {
+                                  api_format: value,
+                                  model: "",
+                                });
+                              }
+                            }}
+                          >
+                            <SelectTrigger className="w-full text-xs">
+                              <SelectValue>
+                                {apiFormat === "anthropic"
+                                  ? "Anthropic Messages API"
+                                  : "OpenAI-compatible"}
+                              </SelectValue>
+                            </SelectTrigger>
+                            <SelectPopup>
+                              <SelectItem value="openai">
+                                OpenAI-compatible
+                              </SelectItem>
+                              <SelectItem value="anthropic">
+                                Anthropic Messages API
+                              </SelectItem>
+                            </SelectPopup>
+                          </Select>
+                        </div>
+
+                        <div className="space-y-1.5">
+                          <label className="text-xs font-medium text-muted-foreground">
+                            Base URL
+                          </label>
+                          <Input
+                            type="url"
+                            value={customUrlDraft}
+                            onChange={(e) => setCustomUrlDraft(e.target.value)}
+                            onBlur={commitCustomUrl}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                commitCustomUrl();
+                              }
+                            }}
+                            placeholder={urlPlaceholder}
+                            className="font-mono text-xs"
+                          />
+                        </div>
+                      </div>
                     )}
 
                     <div className="grid gap-3 sm:grid-cols-2">
@@ -492,16 +572,20 @@ export function CleanupPage({
                           <label className="text-xs font-medium text-muted-foreground">
                             API Key
                           </label>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              postIpc("openExternalUrl", { url: meta.keyUrl })
-                            }
-                            className="inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline"
-                          >
-                            Get free key
-                            <ExternalLink className="size-3" />
-                          </button>
+                          {meta.keyUrl && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                postIpc("openExternalUrl", {
+                                  url: meta.keyUrl!,
+                                })
+                              }
+                              className="inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline"
+                            >
+                              Get free key
+                              <ExternalLink className="size-3" />
+                            </button>
+                          )}
                         </div>
                         <div className="flex items-center gap-1.5">
                           <Input
@@ -519,9 +603,7 @@ export function CleanupPage({
                                 saveKey(provider.id);
                               }
                             }}
-                            placeholder={
-                              keyStatus?.masked ?? meta.placeholder
-                            }
+                            placeholder={keyStatus?.masked ?? keyPlaceholder}
                             className="font-mono text-xs"
                           />
                           <Button
@@ -559,11 +641,12 @@ export function CleanupPage({
                           <button
                             type="button"
                             disabled={!keyStatus?.has_key || loadingModels}
-                            onClick={() =>
+                            onClick={() => {
+                              if (isCustom) commitCustomUrl();
                               postIpc("fetchProviderModels", {
                                 provider: provider.id,
-                              })
-                            }
+                              });
+                            }}
                             className="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground hover:text-foreground disabled:opacity-50"
                           >
                             <RefreshCw
@@ -572,40 +655,74 @@ export function CleanupPage({
                                 loadingModels && "animate-spin",
                               )}
                             />
-                            {loadingModels ? "Loading…" : "Fetch models"}
+                            {loadingModels ? "Fetching…" : "Fetch models"}
                           </button>
                         </div>
                         <div className="flex items-center gap-1.5">
-                          <Select
-                            value={provider.model || meta.defaultModel}
-                            onValueChange={(value) => {
-                              if (value) {
-                                updateProvider(provider.id, { model: value });
+                          {modelOptions.length > 0 ? (
+                            <Select
+                              value={provider.model || "__none__"}
+                              onValueChange={(value) => {
+                                if (value && value !== "__none__") {
+                                  updateProvider(provider.id, { model: value });
+                                }
+                              }}
+                            >
+                              <SelectTrigger className="flex-1 min-w-0 font-mono text-xs">
+                                <SelectValue>
+                                  {provider.model || "Select a model"}
+                                </SelectValue>
+                              </SelectTrigger>
+                              <SelectPopup>
+                                {modelOptions.map((m) => (
+                                  <SelectItem key={m} value={m}>
+                                    <span className="font-mono text-xs">{m}</span>
+                                  </SelectItem>
+                                ))}
+                              </SelectPopup>
+                            </Select>
+                          ) : isCustom && keyStatus?.has_key ? (
+                            <Input
+                              value={customModelDraft}
+                              onChange={(e) =>
+                                setCustomModelDraft(e.target.value)
                               }
-                            }}
-                          >
-                            <SelectTrigger className="flex-1 min-w-0 font-mono text-xs">
-                              <SelectValue>
-                                {provider.model || meta.defaultModel}
-                              </SelectValue>
-                            </SelectTrigger>
-                            <SelectPopup>
-                              {modelOptions.map((m) => (
-                                <SelectItem key={m} value={m}>
-                                  <span className="font-mono text-xs">{m}</span>
-                                </SelectItem>
-                              ))}
-                            </SelectPopup>
-                          </Select>
+                              onBlur={commitCustomModel}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") {
+                                  e.preventDefault();
+                                  commitCustomModel();
+                                }
+                              }}
+                              placeholder={
+                                loadingModels
+                                  ? "Fetching catalog…"
+                                  : "Fetch catalog or enter model ID"
+                              }
+                              className="flex-1 min-w-0 font-mono text-xs"
+                            />
+                          ) : (
+                            <div className="flex h-8 flex-1 min-w-0 items-center rounded-lg border border-border bg-muted/30 px-3 text-xs text-muted-foreground truncate">
+                              {!keyStatus?.has_key
+                                ? "Save API key to fetch models"
+                                : loadingModels
+                                  ? "Fetching models…"
+                                  : "Click Fetch models"}
+                            </div>
+                          )}
                           <Button
                             variant="outline"
                             size="sm"
                             disabled={!keyStatus?.has_key || isTesting}
-                            onClick={() =>
+                            onClick={() => {
+                              if (isCustom) {
+                                commitCustomUrl();
+                                commitCustomModel();
+                              }
                               postIpc("testCleanupProvider", {
                                 provider: provider.id,
-                              })
-                            }
+                              });
+                            }}
                           >
                             <FlaskConical className="size-3.5" />
                             {isTesting ? "Testing…" : "Test"}

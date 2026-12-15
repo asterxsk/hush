@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 
 use arboard::Clipboard;
 use hush_core::cleanup::{
-    CleanupError, CleanupInput, CleanupMode, CleanupProvider, CleanupProviderId, CleanupService,
-    OpenAiCompatProvider, TEST_SAMPLE_TRANSCRIPT, TestProviderResult, fetch_provider_models,
-    test_cleanup_provider,
+    CleanupError, CleanupInput, CleanupMode, CleanupProvider, CleanupProviderConfig,
+    CleanupProviderId, CleanupService, CloudCleanupProvider, TEST_SAMPLE_TRANSCRIPT,
+    TestProviderResult, fetch_provider_models, select_catalog_model, test_cleanup_provider,
 };
 use hush_core::cleanup_models::{
     CleanupModelInfo, RECOMMENDED_CLEANUP_MODEL_BYTES, RECOMMENDED_CLEANUP_MODEL_DISPLAY,
@@ -230,6 +230,7 @@ pub struct Coordinator {
     picking_folder: bool,
     last_tray_signature: String,
     notice: Option<NoticeSnapshot>,
+    preserve_notice_after_paste: bool,
     active_cancel: Option<CancelToken>,
     active_request_id: u64,
     recording_session_id: u64,
@@ -376,6 +377,7 @@ impl Coordinator {
             picking_folder: false,
             last_tray_signature: String::new(),
             notice,
+            preserve_notice_after_paste: false,
             active_cancel: None,
             active_request_id: 0,
             recording_session_id: 0,
@@ -421,6 +423,25 @@ impl Coordinator {
 
         // Check for updates once when the app opens; never on periodic intervals.
         coord.start_update_check(true);
+
+        // If any configured cloud cleanup provider has an API key saved (e.g. from a
+        // previous session or fresh setup with no model selected yet), fetch its catalog
+        // in the background so the model dropdown and auto-selection stay up to date.
+        let providers_to_prefetch: Vec<&'static str> = coord
+            .settings
+            .cleanup
+            .providers
+            .iter()
+            .filter(|p| {
+                coord.secrets.get_key(p.id.secret_key_name()).is_some()
+                    && (p.model.trim().is_empty()
+                        || coord.settings.cleanup.mode == CleanupMode::Cloud)
+            })
+            .map(|p| p.id.secret_key_name())
+            .collect();
+        for provider_name in providers_to_prefetch {
+            coord.start_fetch_provider_models(provider_name);
+        }
 
         coord
     }
@@ -1131,11 +1152,26 @@ impl Coordinator {
                 {
                     match self.secrets.set_key(provider, key) {
                         Ok(_) => {
-                            if let Some(pid) = CleanupProviderId::parse(provider) {
-                                self.cleanup_service.reset_provider_state(pid);
-                            }
                             self.provider_models_error.remove(provider);
                             self.clear_model_warning_notice();
+                            if let Some(pid) = CleanupProviderId::parse(provider) {
+                                self.cleanup_service.reset_provider_state(pid);
+                                if pid == CleanupProviderId::Custom
+                                    && let Some(cfg) = self
+                                        .settings
+                                        .cleanup
+                                        .providers
+                                        .iter_mut()
+                                        .find(|p| p.id == pid)
+                                    && !cfg.enabled
+                                {
+                                    cfg.enabled = true;
+                                    let _ = self.settings.save(&self.paths.settings_file);
+                                }
+                                if !key.trim().is_empty() {
+                                    self.start_fetch_provider_models(pid.secret_key_name());
+                                }
+                            }
                             self.sync_tray();
                         }
                         Err(err) => {
@@ -1152,6 +1188,16 @@ impl Coordinator {
                     let _ = self.secrets.delete_key(provider);
                     if let Some(pid) = CleanupProviderId::parse(provider) {
                         self.cleanup_service.reset_provider_state(pid);
+                        if let Some(cfg) = self
+                            .settings
+                            .cleanup
+                            .providers
+                            .iter_mut()
+                            .find(|p| p.id == pid)
+                        {
+                            cfg.model.clear();
+                            let _ = self.settings.save(&self.paths.settings_file);
+                        }
                     }
                     self.provider_models.remove(provider);
                     self.provider_models_error.remove(provider);
@@ -1267,7 +1313,9 @@ impl Coordinator {
     pub fn on_paste_finished(&mut self, outcome: PasteOutcome) {
         match outcome {
             PasteOutcome::Pasted | PasteOutcome::CopiedOnly => {
-                if matches!(
+                if self.preserve_notice_after_paste {
+                    self.preserve_notice_after_paste = false;
+                } else if matches!(
                     self.notice.as_ref().map(|n| n.kind.as_str()),
                     Some("warning" | "error")
                 ) {
@@ -1275,12 +1323,14 @@ impl Coordinator {
                 }
             }
             PasteOutcome::BlockedElevated => {
+                self.preserve_notice_after_paste = false;
                 self.notice = Some(NoticeSnapshot {
                     kind: "warning".to_string(),
                     message: "Active window is running as Administrator — transcript saved to History.".to_string(),
                 });
             }
             PasteOutcome::Failed(err) => {
+                self.preserve_notice_after_paste = false;
                 self.notice = Some(NoticeSnapshot {
                     kind: "error".to_string(),
                     message: err,
@@ -1405,6 +1455,30 @@ impl Coordinator {
                 self.settings.history_limit,
                 self.settings.recording_retention_period,
             );
+        }
+
+        if self.settings.cleanup != prev.cleanup {
+            self.cleanup_service.reset_all();
+            let prev_custom = prev
+                .cleanup
+                .providers
+                .iter()
+                .find(|p| p.id == CleanupProviderId::Custom);
+            let next_custom = self
+                .settings
+                .cleanup
+                .providers
+                .iter()
+                .find(|p| p.id == CleanupProviderId::Custom);
+            if let (Some(old_c), Some(new_c)) = (prev_custom, next_custom)
+                && (old_c.api_format != new_c.api_format || old_c.base_url != new_c.base_url)
+            {
+                self.provider_models.remove("custom");
+                self.provider_models_error.remove("custom");
+                if self.secrets.get_key("custom").is_some() {
+                    self.start_fetch_provider_models("custom");
+                }
+            }
         }
 
         self.sync_overlay();
@@ -2126,6 +2200,19 @@ impl Coordinator {
         self.provider_models_loading.insert(provider.clone(), false);
         match result {
             Ok(models) => {
+                if let Some(pid) = CleanupProviderId::parse(&provider)
+                    && let Some(cfg) = self
+                        .settings
+                        .cleanup
+                        .providers
+                        .iter_mut()
+                        .find(|p| p.id == pid)
+                    && let Some(chosen) = select_catalog_model(pid, &cfg.model, &models)
+                    && cfg.model != chosen
+                {
+                    cfg.model = chosen;
+                    let _ = self.settings.save(&self.paths.settings_file);
+                }
                 self.provider_models.insert(provider.clone(), models);
                 self.provider_models_error.remove(&provider);
             }
@@ -2137,6 +2224,24 @@ impl Coordinator {
 
     pub fn on_cleanup_test_done(&mut self, result: TestProviderResult) {
         self.cleanup_testing_provider = None;
+        if let Some(pid) = CleanupProviderId::parse(&result.provider) {
+            if result.ok {
+                self.cleanup_service.reset_provider_state(pid);
+            }
+            if let Some(ref resolved) = result.resolved_model
+                && !resolved.trim().is_empty()
+                && let Some(cfg) = self
+                    .settings
+                    .cleanup
+                    .providers
+                    .iter_mut()
+                    .find(|p| p.id == pid)
+                && cfg.model.trim().is_empty()
+            {
+                cfg.model = resolved.trim().to_string();
+                let _ = self.settings.save(&self.paths.settings_file);
+            }
+        }
         self.cleanup_test_result = Some(result);
     }
 
@@ -2146,6 +2251,9 @@ impl Coordinator {
                 kind: "warning".to_string(),
                 message: msg,
             });
+            self.preserve_notice_after_paste = true;
+        } else {
+            self.preserve_notice_after_paste = false;
         }
 
         let cleaned_trimmed = done.cleaned_text.trim().to_string();
@@ -2261,7 +2369,8 @@ impl Coordinator {
                                 unload_immediately,
                                 &cancel,
                             ) {
-                                Ok((cleaned, _)) => {
+                                Ok((cleaned, latency_ms)) => {
+                                    tracing::info!("Local AI cleanup succeeded in {latency_ms} ms");
                                     (apply_post_cleanup(&cleaned, &settings), None)
                                 }
                                 Err(CleanupError::Cancelled) => {
@@ -2270,7 +2379,13 @@ impl Coordinator {
                                     });
                                     return;
                                 }
-                                Err(_) => (clean_transcript(&raw_text, &settings), None),
+                                Err(err) => {
+                                    tracing::warn!(
+                                        "Local AI cleanup failed ({}); using rules fallback",
+                                        err.display_message()
+                                    );
+                                    (clean_transcript(&raw_text, &settings), None)
+                                }
                             }
                         } else {
                             (clean_transcript(&raw_text, &settings), None)
@@ -2284,13 +2399,16 @@ impl Coordinator {
                             .filter(|p| p.enabled)
                             .filter_map(|p| {
                                 let key = secrets.get_key(p.id.secret_key_name())?;
-                                Some(Box::new(OpenAiCompatProvider::new(
-                                    p.id,
-                                    key,
-                                    p.model.clone(),
-                                )) as Box<dyn CleanupProvider>)
+                                Some(Box::new(CloudCleanupProvider::new(p.clone(), key))
+                                    as Box<dyn CleanupProvider>)
                             })
                             .collect();
+
+                        if providers.is_empty() {
+                            tracing::warn!(
+                                "Cloud cleanup mode is active, but no enabled provider has a saved API key"
+                            );
+                        }
 
                         match cleanup_service.run_cloud_with_providers(
                             &input,
@@ -2300,6 +2418,9 @@ impl Coordinator {
                             settings.filler_word_removal_enabled,
                         ) {
                             Ok(outcome) => {
+                                if let Some(ref err_detail) = outcome.last_error {
+                                    tracing::warn!("Cloud cleanup error: {err_detail}");
+                                }
                                 if outcome.used_provider.as_deref() == Some("rules")
                                     && settings.cleanup.local_fallback
                                     && let Some(ref model_path) = local_model_path
@@ -2312,22 +2433,36 @@ impl Coordinator {
                                         unload_immediately,
                                         &cancel,
                                     ) {
-                                        Ok((local_cleaned, _)) => (
-                                            apply_post_cleanup(&local_cleaned, &settings),
-                                            outcome.notice,
-                                        ),
+                                        Ok((local_cleaned, latency_ms)) => {
+                                            tracing::info!(
+                                                "Cloud cleanup fell back to local AI ({latency_ms} ms)"
+                                            );
+                                            (
+                                                apply_post_cleanup(&local_cleaned, &settings),
+                                                outcome.notice,
+                                            )
+                                        }
                                         Err(CleanupError::Cancelled) => {
                                             let _ = proxy.send_event(UserEvent::CleanupCancelled {
                                                 request_id,
                                             });
                                             return;
                                         }
-                                        Err(_) => (
-                                            apply_post_cleanup(&outcome.text, &settings),
-                                            outcome.notice,
-                                        ),
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                "Local cleanup fallback also failed ({}); using rules",
+                                                err.display_message()
+                                            );
+                                            (
+                                                apply_post_cleanup(&outcome.text, &settings),
+                                                outcome.notice,
+                                            )
+                                        }
                                     }
                                 } else {
+                                    if let Some(ref used) = outcome.used_provider {
+                                        tracing::info!("Transcript cleaned via provider '{used}'");
+                                    }
                                     (apply_post_cleanup(&outcome.text, &settings), outcome.notice)
                                 }
                             }
@@ -2336,7 +2471,13 @@ impl Coordinator {
                                     .send_event(UserEvent::CleanupCancelled { request_id });
                                 return;
                             }
-                            Err(_) => (clean_transcript(&raw_text, &settings), None),
+                            Err(err) => {
+                                tracing::warn!(
+                                    "Cloud cleanup failed ({}); using rules fallback",
+                                    err.display_message()
+                                );
+                                (clean_transcript(&raw_text, &settings), None)
+                            }
                         }
                     }
                     CleanupMode::Off | CleanupMode::Rules => {
@@ -2396,13 +2537,24 @@ impl Coordinator {
         };
         let key_name = pid.secret_key_name().to_string();
         let api_key = self.secrets.get_key(&key_name).unwrap_or_default();
+        let cfg = self
+            .settings
+            .cleanup
+            .providers
+            .iter()
+            .find(|p| p.id == pid)
+            .cloned()
+            .unwrap_or_else(|| CleanupProviderConfig {
+                id: pid,
+                ..CleanupProviderConfig::default()
+            });
         self.provider_models_loading.insert(key_name.clone(), true);
         self.provider_models_error.remove(&key_name);
         let proxy = self.proxy.clone();
         thread::Builder::new()
             .name("hush-provider-models".to_string())
             .spawn(move || {
-                let result = fetch_provider_models(pid, &api_key);
+                let result = fetch_provider_models(&cfg, &api_key);
                 let _ = proxy.send_event(UserEvent::ProviderModelsFetched {
                     provider: key_name,
                     result,
@@ -2437,6 +2589,7 @@ impl Coordinator {
                             latency_ms: 0,
                             rate_limited: false,
                             error: Some("Download ScribeKey Fast first.".to_string()),
+                            resolved_model: None,
                         }));
                         return;
                     };
@@ -2462,6 +2615,7 @@ impl Coordinator {
                             latency_ms,
                             rate_limited: false,
                             error: None,
+                            resolved_model: None,
                         },
                         Err(err) => TestProviderResult {
                             provider: "local".to_string(),
@@ -2470,6 +2624,7 @@ impl Coordinator {
                             latency_ms: 0,
                             rate_limited: false,
                             error: Some(err.display_message()),
+                            resolved_model: None,
                         },
                     };
                     let _ = proxy.send_event(UserEvent::CleanupTestDone(res));
@@ -2486,19 +2641,22 @@ impl Coordinator {
             .secrets
             .get_key(pid.secret_key_name())
             .unwrap_or_default();
-        let model = self
+        let cfg = self
             .settings
             .cleanup
             .providers
             .iter()
             .find(|p| p.id == pid)
-            .map(|p| p.model.clone())
-            .unwrap_or_else(|| pid.default_model().to_string());
+            .cloned()
+            .unwrap_or_else(|| CleanupProviderConfig {
+                id: pid,
+                ..CleanupProviderConfig::default()
+            });
         let timeout_ms = self.settings.cleanup.timeout_ms;
         thread::Builder::new()
             .name("hush-test-cloud-cleanup".to_string())
             .spawn(move || {
-                let res = test_cleanup_provider(pid, api_key, model, timeout_ms);
+                let res = test_cleanup_provider(&cfg, api_key, timeout_ms);
                 let _ = proxy.send_event(UserEvent::CleanupTestDone(res));
             })
             .ok();

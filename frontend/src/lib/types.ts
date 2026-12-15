@@ -31,12 +31,15 @@ export type LogLevel = "error" | "warn" | "info" | "debug";
 export type SttProvider = "local" | "groq" | "grok";
 export type CleanupMode = "off" | "rules" | "local" | "cloud";
 export type CleanupTone = "neutral" | "casual" | "formal";
-export type CleanupProviderId = "groq" | "cerebras" | "gemini";
+export type CleanupProviderId = "groq" | "custom";
+export type CleanupApiFormat = "openai" | "anthropic";
 
 export interface CleanupProviderConfig {
   id: CleanupProviderId;
   enabled: boolean;
   model: string;
+  api_format: CleanupApiFormat;
+  base_url: string;
 }
 
 export interface CleanupSettings {
@@ -73,6 +76,7 @@ export interface TestProviderResult {
   latency_ms: number;
   rate_limited: boolean;
   error: string | null;
+  resolved_model?: string | null;
 }
 
 export interface HushSettings {

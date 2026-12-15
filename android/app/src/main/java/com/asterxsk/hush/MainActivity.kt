@@ -1527,20 +1527,14 @@ private fun CleanupSettingsContent() {
         val testRes by engine.cleanupTestResult.collectAsState()
 
         providers.forEachIndexed { idx, provider ->
-            val label = when (provider.id) {
-                "groq" -> "Groq (Free · No Card)"
-                "cerebras" -> "Cerebras (Free)"
-                else -> "Google AI Studio (Free)"
-            }
-            val keyUrl = when (provider.id) {
-                "groq" -> "https://console.groq.com/keys"
-                "cerebras" -> "https://cloud.cerebras.ai"
-                else -> "https://aistudio.google.com/apikey"
-            }
+            val isCustom = provider.id == "custom"
+            val label = if (isCustom) "Custom Endpoint" else "Groq (Free · No Card)"
+            val keyUrl = if (isCustom) "" else "https://console.groq.com/keys"
             val masked = engine.secrets.maskedKey(provider.id)
             var keyDraft by rememberSaveable(provider.id) { mutableStateOf("") }
+            var urlDraft by rememberSaveable(provider.id, provider.baseUrl) { mutableStateOf(provider.baseUrl) }
             var modelMenu by remember(provider.id) { mutableStateOf(false) }
-            val modelChoices = (listOf(provider.model, HushSettings.defaultModelFor(provider.id)) + (fetchedMap[provider.id] ?: emptyList()))
+            val modelChoices = (listOf(provider.model) + (fetchedMap[provider.id] ?: emptyList()))
                 .filter { it.isNotBlank() }
                 .distinct()
 
@@ -1579,12 +1573,45 @@ private fun CleanupSettingsContent() {
                         modifier = Modifier.height(28.dp),
                     )
                 }
-                if (provider.id == "gemini") {
-                    Text(
-                        "Privacy notice: Google AI Studio free-tier data may be used to improve products. Not for sensitive dictation.",
-                        fontSize = 11.sp,
-                        color = Color(0xFFF59E0B),
-                        lineHeight = 16.sp,
+                if (isCustom) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("openai" to "OpenAI", "anthropic" to "Anthropic").forEach { (fmt, title) ->
+                            val selected = provider.apiFormat == fmt
+                            if (selected) {
+                                Button(
+                                    onClick = {},
+                                    modifier = Modifier.weight(1f),
+                                ) { Text(title, fontSize = 11.sp) }
+                            } else {
+                                OutlinedButton(
+                                    onClick = {
+                                        prefs.saveCleanupProviders(
+                                            providers.map {
+                                                if (it.id == "custom") it.copy(apiFormat = fmt, model = "") else it
+                                            },
+                                        )
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                ) { Text(title, fontSize = 11.sp) }
+                            }
+                        }
+                    }
+                    OutlinedTextField(
+                        value = urlDraft,
+                        onValueChange = {
+                            urlDraft = it
+                            prefs.saveCleanupProviders(
+                                providers.map { p -> if (p.id == "custom") p.copy(baseUrl = it.trim()) else p },
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        placeholder = {
+                            Text(
+                                if (provider.apiFormat == "anthropic") "https://api.anthropic.com/v1" else "https://api.openai.com/v1",
+                                style = mono,
+                            )
+                        },
+                        singleLine = true,
                     )
                 }
                 OutlinedTextField(
@@ -1605,8 +1632,10 @@ private fun CleanupSettingsContent() {
                         },
                         enabled = keyDraft.isNotBlank(),
                     ) { Text("Save Key", fontSize = 11.sp) }
-                    TextButton(onClick = { openExternalBrowser(context, keyUrl) }) {
-                        Text("Get Key", fontSize = 11.sp)
+                    if (keyUrl.isNotBlank()) {
+                        TextButton(onClick = { openExternalBrowser(context, keyUrl) }) {
+                            Text("Get Key", fontSize = 11.sp)
+                        }
                     }
                     if (masked != null) {
                         TextButton(onClick = { engine.deleteApiKey(provider.id) }) { Text("Clear", fontSize = 11.sp) }
@@ -1614,8 +1643,18 @@ private fun CleanupSettingsContent() {
                 }
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Box(Modifier.weight(1f)) {
-                        OutlinedButton(onClick = { modelMenu = true }, modifier = Modifier.fillMaxWidth()) {
-                            Text(provider.model.ifBlank { HushSettings.defaultModelFor(provider.id) }, style = mono, maxLines = 1)
+                        OutlinedButton(
+                            onClick = { if (modelChoices.isNotEmpty()) modelMenu = true },
+                            enabled = modelChoices.isNotEmpty(),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                provider.model.ifBlank {
+                                    if (masked == null) "Save key to fetch" else if (loadingMap[provider.id] == true) "Fetching…" else "Fetch models"
+                                },
+                                style = mono,
+                                maxLines = 1,
+                            )
                         }
                         DropdownMenu(modelMenu, { modelMenu = false }, modifier = Modifier.heightIn(max = 320.dp)) {
                             modelChoices.forEach { m ->

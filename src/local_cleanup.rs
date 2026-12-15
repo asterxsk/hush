@@ -71,7 +71,12 @@ impl WorkerProcess {
             .read_line(&mut resp)
             .map_err(|e| format!("Failed reading cleanup worker response: {e}"))?;
         if n == 0 {
-            return Err("Cleanup worker exited unexpectedly".to_string());
+            let status_hint = match self.child.try_wait() {
+                Ok(Some(status)) => format!(" (status: {status})"),
+                _ => String::new(),
+            };
+            tracing::warn!("Local cleanup worker exited unexpectedly{status_hint}");
+            return Err(format!("Cleanup worker exited unexpectedly{status_hint}"));
         }
         serde_json::from_str::<serde_json::Value>(&resp)
             .map_err(|e| format!("Invalid cleanup worker JSON: {e}"))

@@ -94,7 +94,7 @@ class HushSecureStore(context: Context) {
     }
 
     companion object {
-        val PROVIDERS = listOf("groq", "cerebras", "gemini", "grok")
+        val PROVIDERS = listOf("groq", "custom", "grok")
 
         fun maskApiKey(secret: String): String {
             val s = secret.trim()

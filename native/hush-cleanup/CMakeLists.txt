@@ -37,6 +37,14 @@ if(NOT MSVC)
     add_compile_options(-Os -ffunction-sections -fdata-sections -fvisibility=hidden)
 endif()
 
+# MinGW-w64 GCC on Win64 emits 32-byte aligned vmovaps/vmovdqa instructions for AVX/AVX2
+# stack spills even though Win64 SEH only guarantees 16-byte stack alignment, causing
+# 0xc0000005 access violations during ggml CPU inference. Force GNU as to emit unaligned
+# vector moves so AVX/AVX2 stay fast and crash-free on Windows.
+if(MINGW AND (CMAKE_C_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID STREQUAL "GNU"))
+    add_compile_options(-Wa,-muse-unaligned-vector-move)
+endif()
+
 add_subdirectory("${LLAMA_SRC_DIR}" "${CMAKE_BINARY_DIR}/llama" EXCLUDE_FROM_ALL)
 
 set(HUSH_CLEANUP_COMMON_FLAGS "")

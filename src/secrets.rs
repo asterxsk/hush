@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 const KEYRING_SERVICE: &str = "com.asterxsk.hush";
-pub const KNOWN_SECRET_PROVIDERS: &[&str] = &["groq", "cerebras", "gemini", "grok"];
+pub const KNOWN_SECRET_PROVIDERS: &[&str] = &["groq", "custom", "grok"];
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ApiKeyStatus {
@@ -176,8 +176,7 @@ fn write_restricted_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 fn normalize_provider(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "groq" => Some("groq"),
-        "cerebras" => Some("cerebras"),
-        "gemini" | "google" => Some("gemini"),
+        "custom" => Some("custom"),
         "grok" | "xai" => Some("grok"),
         _ => None,
     }

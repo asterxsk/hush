@@ -45,7 +45,9 @@ data class HistoryEntry(
 data class CleanupProviderConfig(
     val id: String,
     val enabled: Boolean,
-    val model: String,
+    val model: String = "",
+    val apiFormat: String = "openai",
+    val baseUrl: String = "",
 )
 
 data class CleanupDownloadState(
@@ -112,18 +114,20 @@ class HushSettings(context: Context) {
             (0 until arr.length()).mapNotNull { i ->
                 val o = arr.optJSONObject(i) ?: return@mapNotNull null
                 val id = o.optString("id")
-                if (id !in listOf("groq", "cerebras", "gemini")) return@mapNotNull null
+                if (id !in listOf("groq", "custom")) return@mapNotNull null
                 CleanupProviderConfig(
                     id = id,
                     enabled = o.optBoolean("enabled", id == "groq"),
-                    model = o.optString("model", defaultModelFor(id)),
+                    model = o.optString("model", ""),
+                    apiFormat = if (id == "custom") o.optString("api_format", "openai") else "openai",
+                    baseUrl = if (id == "custom") o.optString("base_url", "") else "",
                 )
             }
         }.getOrDefault(emptyList())
-        val base = parsed.toMutableList()
-        for (req in listOf("groq", "cerebras", "gemini")) {
+        val base = parsed.distinctBy { it.id }.toMutableList()
+        for (req in listOf("groq", "custom")) {
             if (base.none { it.id == req }) {
-                base.add(CleanupProviderConfig(req, req == "groq", defaultModelFor(req)))
+                base.add(CleanupProviderConfig(req, req == "groq", ""))
             }
         }
         return base
@@ -136,7 +140,9 @@ class HushSettings(context: Context) {
                 JSONObject()
                     .put("id", item.id)
                     .put("enabled", item.enabled)
-                    .put("model", item.model),
+                    .put("model", item.model)
+                    .put("api_format", item.apiFormat)
+                    .put("base_url", item.baseUrl),
             )
         }
         set("cleanup_providers", arr.toString())
@@ -160,7 +166,9 @@ class HushSettings(context: Context) {
                 JSONObject()
                     .put("id", p.id)
                     .put("enabled", p.enabled)
-                    .put("model", p.model),
+                    .put("model", p.model)
+                    .put("api_format", p.apiFormat)
+                    .put("base_url", p.baseUrl),
             )
         }
         val cleanupObj = JSONObject()
@@ -168,7 +176,7 @@ class HushSettings(context: Context) {
             .put("local_model", HushEngineController.RECOMMENDED_CLEANUP_FILENAME)
             .put("providers", providersArr)
             .put("local_fallback", bool("cleanup_local_fallback", true))
-            .put("timeout_ms", int("cleanup_timeout_ms", 4000))
+            .put("timeout_ms", int("cleanup_timeout_ms", 8000))
             .put("tone", string("cleanup_tone", "neutral"))
 
         return JSONObject()
@@ -189,13 +197,6 @@ class HushSettings(context: Context) {
     companion object {
         const val DEFAULT_UNLOAD_MINUTES = 0
         const val DEFAULT_HISTORY_LIMIT = 5
-
-        fun defaultModelFor(provider: String): String = when (provider) {
-            "groq" -> "llama-3.3-70b-versatile"
-            "cerebras" -> "llama-3.3-70b"
-            "gemini" -> "gemini-2.5-flash"
-            else -> ""
-        }
     }
 }
 
@@ -326,7 +327,16 @@ object HushEngineController {
     fun setApiKey(provider: String, value: String) {
         secrets.setKey(provider, value)
         if (HushNative.isLoaded) HushNative.resetCleanupProviderState(provider)
+        if (provider == "custom") {
+            val providers = settings.cleanupProviders()
+            if (providers.any { it.id == "custom" && !it.enabled }) {
+                settings.saveCleanupProviders(providers.map { if (it.id == "custom") it.copy(enabled = true) else it })
+            }
+        }
         settings.notifyChanged()
+        if (provider in listOf("groq", "custom") && value.isNotBlank()) {
+            fetchProviderModels(provider)
+        }
         if (state.value.stage in listOf("No Model", "Standby", "Ready")) {
             state.value = EngineState(idleStage())
         }
@@ -335,6 +345,11 @@ object HushEngineController {
     fun deleteApiKey(provider: String) {
         secrets.deleteKey(provider)
         if (HushNative.isLoaded) HushNative.resetCleanupProviderState(provider)
+        if (provider in listOf("groq", "custom")) {
+            val providers = settings.cleanupProviders()
+            settings.saveCleanupProviders(providers.map { if (it.id == provider) it.copy(model = "") else it })
+            providerModels.value = providerModels.value - provider
+        }
         settings.notifyChanged()
         if (state.value.stage in listOf("No Model", "Standby", "Ready")) {
             state.value = EngineState(idleStage())
@@ -389,13 +404,23 @@ object HushEngineController {
     fun fetchProviderModels(provider: String) {
         if (!HushNative.isLoaded) return
         val key = secrets.getKey(provider).orEmpty()
+        val cfg = settings.cleanupProviders().firstOrNull { it.id == provider }
+        val apiFormat = cfg?.apiFormat ?: "openai"
+        val baseUrl = cfg?.baseUrl ?: ""
         providerModelsLoading.value = providerModelsLoading.value + (provider to true)
         scope.launch(Dispatchers.IO) {
             runCatching {
-                val res = parse(HushNative.fetchProviderModels(provider, key))
+                val res = parse(HushNative.fetchProviderModels(provider, key, apiFormat, baseUrl))
                 val arr = res.optJSONArray("models") ?: JSONArray()
                 val list = (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }
                 providerModels.value = providerModels.value + (provider to list)
+                val providers = settings.cleanupProviders()
+                val current = providers.firstOrNull { it.id == provider }?.model.orEmpty()
+                val validCurrent = current.takeIf { c -> c.isNotBlank() && list.any { it.equals(c, ignoreCase = true) } }
+                val selected = validCurrent ?: res.optString("selected_model", "").ifBlank { list.firstOrNull().orEmpty() }
+                if (selected.isNotBlank() && selected != current) {
+                    settings.saveCleanupProviders(providers.map { if (it.id == provider) it.copy(model = selected) else it })
+                }
             }.onFailure { fail(it) }
             providerModelsLoading.value = providerModelsLoading.value + (provider to false)
         }
@@ -441,11 +466,18 @@ object HushEngineController {
             }
 
             val key = secrets.getKey(provider).orEmpty()
-            val model = settings.cleanupProviders().firstOrNull { it.id == provider }?.model
-                ?: HushSettings.defaultModelFor(provider)
-            val timeoutMs = settings.int("cleanup_timeout_ms", 4000).toLong()
+            val cfg = settings.cleanupProviders().firstOrNull { it.id == provider }
+            val model = cfg?.model.orEmpty()
+            val apiFormat = cfg?.apiFormat ?: "openai"
+            val baseUrl = cfg?.baseUrl.orEmpty()
+            val timeoutMs = settings.int("cleanup_timeout_ms", 8000).toLong()
             runCatching {
-                val res = JSONObject(HushNative.testCleanupProvider(provider, key, model, timeoutMs))
+                val res = JSONObject(HushNative.testCleanupProvider(provider, key, model, apiFormat, baseUrl, timeoutMs))
+                val resolved = res.optString("resolved_model", "")
+                if (resolved.isNotBlank() && model.isBlank()) {
+                    val providers = settings.cleanupProviders()
+                    settings.saveCleanupProviders(providers.map { if (it.id == provider) it.copy(model = resolved) else it })
+                }
                 cleanupTestResult.value = CleanupTestResult(
                     provider = provider,
                     ok = res.optBoolean("ok", false),

@@ -25,8 +25,8 @@ object HushNative {
     external fun buildLocalCleanupPrompt(rawText: String, language: String?, appName: String?, tone: String): String
     external fun sanitizeLocalCleanup(rawOutput: String, settingsJson: String): String
     external fun cleanWithCloud(rawText: String, language: String?, appName: String?, settingsJson: String, keysJson: String): String
-    external fun fetchProviderModels(provider: String, apiKey: String): String
-    external fun testCleanupProvider(provider: String, apiKey: String, model: String, timeoutMs: Long): String
+    external fun fetchProviderModels(provider: String, apiKey: String, apiFormat: String, baseUrl: String): String
+    external fun testCleanupProvider(provider: String, apiKey: String, model: String, apiFormat: String, baseUrl: String, timeoutMs: Long): String
     external fun writeWav16k(path: String, pcm16k: FloatArray): Boolean
     external fun readWav16k(path: String): FloatArray?
 }

@@ -218,7 +218,7 @@ export function OnboardingView({
                     </Badge>
                   </div>
                   <p className="text-xs text-muted-foreground">
-                    Zero model download. Uses Groq&apos;s free tier (~8 hrs/day Whisper STT + free Llama 3.3 70B cleanup).
+                    Zero model download. Uses Groq&apos;s free tier (~8 hrs/day Whisper STT + fast cloud cleanup).
                   </p>
                 </button>
               </div>
@@ -231,7 +231,7 @@ export function OnboardingView({
                         Groq Free API Key
                       </div>
                       <div className="text-xs text-muted-foreground">
-                        One free key from console.groq.com/keys powers both Whisper transcription and Llama 3.3 70B cleanup.
+                        One free key from console.groq.com/keys powers both Whisper transcription and cloud cleanup.
                       </div>
                     </div>
                     <Button
