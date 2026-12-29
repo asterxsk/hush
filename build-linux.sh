@@ -48,6 +48,15 @@ if [[ ! -f "${TRANSCRIBE_LIB_DIR}/libtranscribe.so" ]]; then
     cp -a "${SO_SRC}"/*.so* "$TRANSCRIBE_LIB_DIR/"
 fi
 
+# Register libtranscribe.so with ldconfig when possible so sanitized `blood test` subprocesses find it
+if [[ -w /usr/local/lib ]]; then
+    cp -a "${TRANSCRIBE_LIB_DIR}"/*.so* /usr/local/lib/
+    ldconfig || true
+elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+    sudo cp -a "${TRANSCRIBE_LIB_DIR}"/*.so* /usr/local/lib/
+    sudo ldconfig
+fi
+
 # 3. Run Blood tests & build release binary
 echo "==> Running Blood tests..."
 export LD_LIBRARY_PATH="${SCRIPT_DIR}/${TRANSCRIBE_LIB_DIR}:/usr/local/lib:${LD_LIBRARY_PATH:-}"

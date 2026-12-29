@@ -44,8 +44,10 @@ fi
 
 # 2. Download & stage transcribe.cpp v0.6.0 macOS arm64 Metal dylibs
 TRANSCRIBE_LIB_DIR="third_party/transcribe/transcribe/lib"
-if [[ ! -f "${TRANSCRIBE_LIB_DIR}/libtranscribe.dylib" ]]; then
-    mkdir -p "$TRANSCRIBE_LIB_DIR"
+TRANSCRIBE_BUNDLE_DIR="third_party/transcribe/transcribe/lib-bundle"
+ABS_TRANSCRIBE_LIB="${SCRIPT_DIR}/${TRANSCRIBE_LIB_DIR}"
+if [[ ! -f "${TRANSCRIBE_BUNDLE_DIR}/libtranscribe.dylib" ]]; then
+    mkdir -p "$TRANSCRIBE_LIB_DIR" "$TRANSCRIBE_BUNDLE_DIR"
     TAR_PATH="/tmp/transcribe-native-0.6.0-macos-arm64-metal.tar.gz"
     if [[ ! -f "$TAR_PATH" ]]; then
         echo "==> Downloading transcribe.cpp v0.6.0 (macOS arm64 Metal)..."
@@ -56,21 +58,32 @@ if [[ ! -f "${TRANSCRIBE_LIB_DIR}/libtranscribe.dylib" ]]; then
     mkdir -p "$RAW_DIR"
     tar -xzf "$TAR_PATH" -C "$RAW_DIR"
     DYLIB_SRC="$(find "$RAW_DIR" -maxdepth 2 -name 'libtranscribe.dylib' -exec dirname {} \; | head -n 1)"
+    cp -a "${DYLIB_SRC}"/*.dylib "$TRANSCRIBE_BUNDLE_DIR/"
     cp -a "${DYLIB_SRC}"/*.dylib "$TRANSCRIBE_LIB_DIR/"
+
+    # Rewrite build-time dylib install names to absolute paths so sanitized `blood test` subprocesses load them cleanly
+    for dylib in "${ABS_TRANSCRIBE_LIB}"/*.dylib; do
+        [[ -f "$dylib" && ! -L "$dylib" ]] || continue
+        base="$(basename "$dylib")"
+        install_name_tool -id "${ABS_TRANSCRIBE_LIB}/${base}" "$dylib"
+        while IFS= read -r dep; do
+            dep_name="${dep#@rpath/}"
+            if [[ -e "${ABS_TRANSCRIBE_LIB}/${dep_name}" ]]; then
+                install_name_tool -change "$dep" "${ABS_TRANSCRIBE_LIB}/${dep_name}" "$dylib"
+            fi
+        done < <(otool -L "$dylib" | awk 'NR>1 && $1 ~ /^@rpath\// {print $1}')
+        codesign --force --sign - "$dylib"
+    done
 fi
 
 # 3. Run Blood tests & build release binary
 echo "==> Running Blood tests..."
-export DYLD_LIBRARY_PATH="${SCRIPT_DIR}/${TRANSCRIBE_LIB_DIR}:${DYLD_LIBRARY_PATH:-}"
-export DYLD_FALLBACK_LIBRARY_PATH="${SCRIPT_DIR}/${TRANSCRIBE_LIB_DIR}:${DYLD_FALLBACK_LIBRARY_PATH:-}"
 blood test hush
 
 mkdir -p dist
 BIN_OUT="dist/hush-macos-${TARGET_ARCH}"
 echo "==> Building Hush binary with Blood..."
 blood build hush.main.main --release -o "$BIN_OUT"
-install_name_tool -add_rpath "@executable_path/lib" "$BIN_OUT" 2>/dev/null || true
-install_name_tool -add_rpath "@loader_path/lib" "$BIN_OUT" 2>/dev/null || true
 
 # 4. Assemble Hush.app bundle
 APP_BUNDLE="dist/Hush.app"
@@ -81,7 +94,17 @@ mkdir -p \
 
 cp -f "$BIN_OUT" "${APP_BUNDLE}/Contents/MacOS/hush"
 chmod 0755 "${APP_BUNDLE}/Contents/MacOS/hush"
-cp -a "${TRANSCRIBE_LIB_DIR}"/*.dylib "${APP_BUNDLE}/Contents/MacOS/lib/"
+cp -a "${TRANSCRIBE_BUNDLE_DIR}"/*.dylib "${APP_BUNDLE}/Contents/MacOS/lib/"
+
+# Point the bundled binary at the bundled dylibs via @executable_path/lib
+while IFS= read -r dep; do
+    dep_base="$(basename "$dep")"
+    install_name_tool -change "$dep" "@executable_path/lib/${dep_base}" "${APP_BUNDLE}/Contents/MacOS/hush"
+done < <(otool -L "${APP_BUNDLE}/Contents/MacOS/hush" | awk -v pfx="${ABS_TRANSCRIBE_LIB}/" 'NR>1 && index($1, pfx) == 1 {print $1}')
+install_name_tool -add_rpath "@executable_path/lib" "${APP_BUNDLE}/Contents/MacOS/hush" 2>/dev/null || true
+install_name_tool -add_rpath "@loader_path/lib" "${APP_BUNDLE}/Contents/MacOS/hush" 2>/dev/null || true
+echo "==> Linked libraries in Hush.app:"
+otool -L "${APP_BUNDLE}/Contents/MacOS/hush"
 cp -a assets/. "${APP_BUNDLE}/Contents/Resources/assets/"
 rm -f "${APP_BUNDLE}/Contents/Resources/assets/hush.rc"
 cp -f installer/macos/uninstall.sh "${APP_BUNDLE}/Contents/Resources/uninstall.sh"

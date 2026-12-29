@@ -78,11 +78,34 @@ jobs:
         with:
           arch: x64
 
-      - name: Install Vulkan SDK
-        uses: humbletim/install-vulkan-sdk@v1.1.1
+      - name: Cache Vulkan SDK (Windows)
+        id: cache-vulkan
+        uses: actions/cache@v4
         with:
-          version: latest
-          cache: true
+          path: C:\VulkanSDK
+          key: lunarg-vulkan-sdk-win-x64-v1
+
+      - name: Install Vulkan SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Test-Path 'C:\VulkanSDK\Lib\vulkan-1.lib')) {
+            $installer = Join-Path $env:RUNNER_TEMP 'vulkan-sdk.exe'
+            Write-Host '==> Downloading LunarG Vulkan SDK for Windows...'
+            & curl.exe -fsSL "https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-sdk.exe" -o $installer
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download Vulkan SDK ($LASTEXITCODE)" }
+            Write-Host '==> Installing Vulkan SDK silently to C:\VulkanSDK...'
+            $p = Start-Process -FilePath $installer -ArgumentList '--root','C:\VulkanSDK','--accept-licenses','--default-answer','--confirm-command','install' -Wait -PassThru
+            if ($p.ExitCode -ne 0) { throw "Vulkan SDK installer exited with $($p.ExitCode)" }
+            Remove-Item -Force $installer -ErrorAction SilentlyContinue
+          }
+          $vkLib = Get-ChildItem 'C:\VulkanSDK' -Recurse -Filter 'vulkan-1.lib' -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $vkLib) { throw 'vulkan-1.lib not found under C:\VulkanSDK' }
+          $vkRoot = $vkLib.Directory.Parent.FullName
+          "VULKAN_SDK=$vkRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          (Join-Path $vkRoot 'Bin') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          Write-Host "==> VULKAN_SDK=$vkRoot"
+          & (Join-Path $vkRoot 'Bin\glslc.exe') --version
 
       - name: Install Blood ${{ env.BLOOD_VERSION }}
         shell: pwsh
