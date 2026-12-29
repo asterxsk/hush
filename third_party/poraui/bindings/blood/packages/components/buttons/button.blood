@@ -1,0 +1,404 @@
+/// Action surfaces. A single native button owns focus, keyboard, accessibility and pointer capture.
+namespace poraui
+
+/// Position in a contiguous button group.
+@derive(Copy, Eq)
+pub enum ButtonEdge { Alone, First, Middle, Last, Top, Bottom }
+
+/// Button appearance, content and interaction state.
+@derive(Copy)
+pub struct Button {
+    /// Optional visual preview, default Rest uses native interaction.
+    pub preview: poraui.core.Interaction = .Rest
+    /// Adjacent sides to flatten. Defaults to a standalone button.
+    pub edge: ButtonEdge = .Alone
+    /// Visual hierarchy, default Primary.
+    pub variant: poraui.core.Variant = .Primary
+    /// Solid role, default Accent. Danger variants select their own role.
+    pub color: poraui.core.Color = .Accent
+    /// Control density, default Md.
+    pub size: poraui.core.Size = .Md
+    /// Corner treatment, default Full.
+    pub radius: poraui.core.Radius = .Full
+    /// Disable input and dim the action. Default false.
+    pub disabled: bool = false
+    /// Show a progress arc and block duplicate submissions. Default false.
+    pub pending: bool = false
+    /// Leading or trailing Lucide glyph, absent by default.
+    pub icon: Option<poraui.theme.IconName> = .None
+    /// Place the icon after the label. Default false.
+    pub trailing: bool = false
+    /// Use the label as the accessible name only. Default false.
+    pub icon_only: bool = false
+    /// Stretch to the available width. Default false.
+    pub full_width: bool = false
+    /// Keep scale steady while an owned overlay is expanded. Default false.
+    pub expanded: bool = false
+}
+
+priv fn action_colors(t: poraui.theme.Theme, spec: Button) -> (poraui.core.RgbaColor, poraui.core.RgbaColor, poraui.core.RgbaColor, poraui.core.RgbaColor) {
+    let c = if spec.variant == .Danger || spec.variant == .DangerSoft { poraui.core.Color.Danger } else { spec.color }
+    let r = t.role(c)
+    match spec.variant {
+        .Primary | .Danger => (r.color, r.foreground, t.hover(c), t.pressed(c))
+        .Secondary => (t.default, t.soft_foreground(c), t.hover(.Default), t.pressed(.Default))
+        .Tertiary => (t.default, t.foreground, t.hover(.Default), t.pressed(.Default))
+        .Outline => (clear(), t.default_foreground, t.soft(.Default, true), t.default)
+        .Ghost => (clear(), t.default_foreground, t.default, t.pressed(.Default))
+        .DangerSoft => (t.soft(c, false), t.soft_foreground(c), t.soft(c, true), t.soft(c, true))
+    }
+}
+
+/// Emit a labelled action. The stable native target is the child named action.
+pub fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str, t: poraui.theme.Theme, spec: Button, move press: Msg) {
+    button_with_target(mut v, key, label, t, spec, move press) { mut _v => () }
+}
+
+priv fn edge_radii(edge: ButtonEdge, radius: f32, rtl: bool) -> Option<ui.CornerRadii> {
+    match edge {
+        .Alone => .None
+        .First => .Some(if rtl { ui.CornerRadii { tr: radius, br: radius } } else { ui.CornerRadii { tl: radius, bl: radius } })
+        .Middle => .Some(ui.CornerRadii {})
+        .Last => .Some(if rtl { ui.CornerRadii { tl: radius, bl: radius } } else { ui.CornerRadii { tr: radius, br: radius } })
+        .Top => .Some(ui.CornerRadii { tl: radius, tr: radius })
+        .Bottom => .Some(ui.CornerRadii { bl: radius, br: radius })
+    }
+}
+
+priv fn ensure_contrast(candidate: poraui.core.RgbaColor, ground: poraui.core.RgbaColor, anchor: poraui.core.RgbaColor, min_ratio: f32) -> poraui.core.RgbaColor {
+    if poraui.core.contrast(candidate, ground) >= min_ratio { return candidate }
+    let lo: f32 = 0.0
+    let hi: f32 = 1.0
+    for _ in 0..8 {
+        let mid = (lo + hi) * 0.5
+        if poraui.core.contrast(poraui.core.mix_oklab(candidate, anchor, mid), ground) >= min_ratio { hi = mid }
+        else { lo = mid }
+    }
+    poraui.core.mix_oklab(candidate, anchor, hi)
+}
+
+priv fn light_disabled_colors(t: poraui.theme.Theme, spec: Button) -> (poraui.core.RgbaColor, poraui.core.RgbaColor, poraui.core.RgbaColor) {
+    let c = if spec.variant == .Danger || spec.variant == .DangerSoft { poraui.core.Color.Danger } else { spec.color }
+    let r = t.role(c)
+    let dim_border = poraui.core.mix_oklab(t.border, t.background, 0.45)
+    match spec.variant {
+        .Primary => {
+            let bg = poraui.core.mix_oklab(r.color, t.default, 0.68)
+            let fg = ensure_contrast(poraui.core.mix_oklab(t.muted, r.color, 0.18), bg, t.foreground, 3.6)
+            (bg, fg, dim_border)
+        }
+        .Danger => {
+            let bg = poraui.core.mix_oklab(r.color, t.default, 0.72)
+            let fg = ensure_contrast(poraui.core.mix_oklab(t.muted, r.color, 0.18), bg, t.foreground, 3.6)
+            (bg, fg, dim_border)
+        }
+        .DangerSoft => {
+            let bg = poraui.core.mix_oklab(r.color, t.background, 0.85)
+            let fg = ensure_contrast(poraui.core.mix_oklab(t.muted, r.color, 0.15), bg, t.foreground, 3.6)
+            (bg, fg, dim_border)
+        }
+        .Secondary => {
+            let bg = poraui.core.mix_oklab(t.default, t.background, 0.25)
+            let fg = ensure_contrast(poraui.core.mix_oklab(t.muted, r.color, 0.12), bg, t.foreground, 3.6)
+            (bg, fg, dim_border)
+        }
+        .Tertiary => {
+            let bg = poraui.core.mix_oklab(t.default, t.background, 0.25)
+            let fg = ensure_contrast(poraui.core.mix_oklab(t.muted, t.background, 0.10), bg, t.foreground, 3.5)
+            (bg, fg, dim_border)
+        }
+        .Outline | .Ghost => {
+            let ref_bg = if poraui.core.luminance(t.background) < poraui.core.luminance(t.surface) { t.background } else { t.surface }
+            let fg = ensure_contrast(poraui.core.mix_oklab(t.muted, ref_bg, 0.12), ref_bg, t.foreground, 3.5)
+            (clear(), fg, dim_border)
+        }
+    }
+}
+
+/// Add scoped keyboard or hover handlers directly to the native button, preserving a single Tab stop.
+pub fn button_with_target<Msg>(mut v: ui.View<Msg>, key: str, label: str, t: poraui.theme.Theme, spec: Button, move press: Msg, bind: (mut ui.View<Msg>) -> ()) {
+    let (raw_fill, raw_fg, hover, down) = action_colors(t, spec)
+    let light_disabled = spec.disabled && !t.is_dark()
+    let (fill, fg, border_color) = if light_disabled { light_disabled_colors(t, spec) } else { (raw_fill, raw_fg, t.border) }
+    let h = control_height(spec.size)
+    let size = control_font(t, spec.size)
+    let side: f32 = if spec.size == .Lg { 18.0 } else { 16.0 }
+    let has_icon = spec.pending || spec.icon.is_some()
+    let only = spec.icon_only && has_icon
+    let padding: f32 = match spec.size { .Sm => 12.0, .Md => 16.0, .Lg => 20.0 }
+    let blocked = spec.disabled || spec.pending
+    let space = if has_icon && !only { side + 8.0 } else { 0.0 }
+    let rtl = v.rtl()
+    // Keep Dark mode at t.disabled_opacity; Light mode uses pre-muted opaque tones so separate bg/text alpha never washes labels out.
+    let tint = if light_disabled { 1.0 } else { opacity(t, spec.disabled) }
+    let width: ui.Sizing = if only { .Fixed(h) } else if spec.full_width { .Fill } else { .Hug }
+    let rest_bg = for_blend(fill, t.surface)
+    let hover_fill = for_blend(hover, t.surface)
+    let down_fill = for_blend(down, t.surface)
+    let bg = match spec.preview { .Hover => hover_fill, .Pressed => down_fill, _ => rest_bg }
+    let focus = spec.preview == .Focus && !blocked
+    let owner = v.scope_id().child(key).child("action")
+    let radius = if spec.radius == .Full { h * 0.5 } else { t.corner(spec.radius) }
+    let radii = edge_radii(spec.edge, radius, rtl)
+    let style = ui.Style {
+        font: font(size, ui.FACE_MEDIUM)
+        // Blood's directed_slot mirrors leaf Style.pad horizontally in RTL, so declare logical insets here.
+        pad: ui.Insets { left: if only { 0.0 } else if spec.trailing { padding } else { padding + space },
+            right: if only { 0.0 } else if spec.trailing { padding + space } else { padding }, top: 0.0, bottom: 0.0 }
+        color: .Some(if only { ui.Color.clear() } else { ink(fg) }), bg: .Some(ink(bg))
+        border: .Some(ink(border_color)), border_w: if spec.variant == .Outline { t.border_width } else { 0.0 }
+        focus_for: owner
+        radius, radii
+        hover_bg: .Some(ink(if blocked { rest_bg } else { hover_fill })), pressed_bg: .Some(ink(if blocked { rest_bg } else { down_fill }))
+        opacity: tint, text_trim: .Cap, text_align: .Some(.Center), transition: .Curve(motion.SNAP.enter)
+    }
+    let target: f32 = if !blocked && !spec.expanded && spec.edge == .Alone && continuous(v) && spec.preview == .Pressed {
+        press_scale(spec.size)
+    } else { 1.0 }
+    let zoom = v.spring(key, target, motion.SNAP)
+    let outset = if focus { t.ring_offset + 2.0 } else { 0.0 }
+    let wrapper = if focus { ui.Style { radius: radius + outset, border_w: 2.0, border: .Some(ink(t.focus)), scale: zoom } }
+        else { ui.Style { scale: zoom } }
+    let outer = if only && focus { ui.Sizing.Fixed(h + 2.0 * outset) } else { width }
+    v.stack(key, ui.Box { w: outer, h: .Fixed(h + 2.0 * outset), pad: ui.Insets.all(outset), style: v.style(wrapper) }) { mut v =>
+        let name = if label.is_empty() { "Action" } else { label }
+        v.button_box("action", name, width, .Fixed(h), v.style(style), move press)
+        v.describe(disabled_flag(blocked), if spec.pending { "Busy" } else { "" })
+        if !blocked { bind(mut v) }
+        if spec.variant == .Outline && (spec.edge == .Middle || spec.edge == .Last || spec.edge == .Bottom) {
+            // Hidden by default; button_group enables this hairline when collapsing contiguous Outline borders.
+            v.row("sep", ui.Box { h: .Fill, align: .Start, justify: .Start }) { mut v =>
+                v.decorative()
+                v.rect("line", ui.Box { w: .Fixed(0.0), h: .Fixed(0.0), style: v.style(solid(clear(), 0.0)) })
+            }
+        }
+        if has_icon {
+            let justify: ui.Justify = if only { .Center } else if spec.trailing { .End } else { .Start }
+            v.row("mark", ui.Box { h: .Fill, align: .Center, justify, pad: ui.Insets.xy(if only { 0.0 } else { padding }, 0.0) }) { mut v =>
+                v.decorative()
+                if spec.pending { spinner_ink(mut v, "busy", side, fg) }
+                else if spec.icon is .Some(icon) { pora_icon(mut v, "icon", icon, side, poraui.core.soft_mix(fg, tint), "") }
+            }
+        }
+    }
+}
+
+priv fn icon_action<Msg>(
+    mut v: ui.View<Msg>, key: str, label: str, w: f32, h: f32, style: ui.Style,
+    icon: poraui.theme.IconName, icon_size: f32, icon_tint: poraui.core.RgbaColor,
+    move press: Msg, bind: (mut ui.View<Msg>) -> ()
+) {
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        v.button_box("action", label, .Fill, .Fill, v.style(style), move press)
+        bind(mut v)
+        v.row("mark", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            pora_icon(mut v, "icon", icon, icon_size, icon_tint, "")
+        }
+    }
+}
+
+/// Named close action with a Lucide X and a compact 24x24 circular target.
+pub fn close_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, t: poraui.theme.Theme, move press: Msg) {
+    let owner = v.scope_id().child(key).child("action")
+    let rest_bg = for_blend(t.default, t.surface)
+    let hover_fill = for_blend(t.hover(.Default), t.surface)
+    let style = ui.Style {
+        color: .Some(ui.Color.clear())
+        bg: .Some(ink(rest_bg))
+        hover_bg: .Some(ink(hover_fill))
+        pressed_bg: .Some(ink(hover_fill))
+        focus_for: owner
+        corners: .Circle
+        transition: .Curve(motion.SNAP.enter)
+    }
+    let name = if label.is_empty() { "Close" } else { label }
+    icon_action(mut v, key, name, 24.0, 24.0, style, .X, 16.0, t.muted, move press) { mut _v => () }
+}
+
+priv fn is_flat_group_edge(st: ui.Style, idx: u64, count: u64, vertical: bool, rtl: bool) -> bool {
+    let .Some(r) = st.radii else { return false }
+    let first = idx == 0
+    let last = idx + 1 == count
+    if vertical {
+        let top_ok = first || (r.tl == 0.0 && r.tr == 0.0)
+        let bot_ok = last || (r.bl == 0.0 && r.br == 0.0)
+        top_ok && bot_ok
+    } else if rtl {
+        let lead_ok = first || (r.tr == 0.0 && r.br == 0.0)
+        let trail_ok = last || (r.tl == 0.0 && r.bl == 0.0)
+        lead_ok && trail_ok
+    } else {
+        let lead_ok = first || (r.tl == 0.0 && r.bl == 0.0)
+        let trail_ok = last || (r.tr == 0.0 && r.br == 0.0)
+        lead_ok && trail_ok
+    }
+}
+
+priv fn normalize_button_group<Msg>(mut v: ui.View<Msg>, group_node: u64, start: u64, end: u64, vertical: bool) {
+    if group_node >= v.decl.w.len() || start >= end { return }
+    let rtl = v.rtl()
+    let count: u64 = 0
+    let max_w: f32 = 0.0
+    let all_outline = true
+    let all_shared_bg = true
+    let bw: f32 = 0.0
+    let outer_r: f32 = 0.0
+    let border_ink: Option<ui.Color> = .None
+    let shared_bg: Option<ui.Color> = .None
+    let shared_r: f32 = 0.0
+    let c = start
+    while c < end {
+        let c_end = v.decl.end[c].to_u64()
+        count += 1
+        c = c_end
+    }
+    let idx: u64 = 0
+    c = start
+    while c < end {
+        let c_end = v.decl.end[c].to_u64()
+        let has_action = c + 1 < c_end && v.decl.id[c + 1] == v.decl.id[c].child("action")
+        if has_action {
+            let act = c + 1
+            let st_slot = v.decl.style[act].to_u64()
+            let st = if st_slot < v.decl.styles.len() { v.decl.styles[st_slot] } else { ui.Style.plain() }
+            let wrap_pad = v.decl.pad[c]
+            let no_pad = wrap_pad.left <= 0.0 && wrap_pad.right <= 0.0 && wrap_pad.top <= 0.0 && wrap_pad.bottom <= 0.0
+            if vertical {
+                if v.decl.w[c] is .Hug && v.decl.w[act] is .Hug {
+                    let at = v.decl.text_at[act].to_u64()
+                    let len = v.decl.text_len[act].to_u64()
+                    let text_w = if at + len <= v.decl.bytes.len() { measure_ui_bytes(mut v, v.decl.bytes.view_of()[at..at + len], st.font) } else { 0.0 }
+                    let nat_w = std.f32.ceil(text_w) + st.pad.left + st.pad.right + wrap_pad.left + wrap_pad.right
+                    if nat_w > max_w { max_w = nat_w }
+                } else if v.decl.w[c] is .Fixed { pt } {
+                    if pt > max_w { max_w = pt }
+                }
+            }
+            if st.border_w <= 0.0 || wrap_pad.left > 0.0 || wrap_pad.right > 0.0 {
+                all_outline = false
+            } else if idx == 0 {
+                bw = st.border_w
+                outer_r = st.radius
+                border_ink = st.border
+            } else if st.border_w != bw {
+                all_outline = false
+            } else if st.border != border_ink && st.hover_bg.is_some() {
+                // Keep outline single-border collapse when a disabled button uses a muted light border,
+                // preferring an enabled button's border ink for the shared outer frame.
+                border_ink = st.border
+            }
+            if all_shared_bg {
+                if st.border_w > 0.0 || !no_pad || st.opacity < 0.999 || !is_flat_group_edge(st, idx, count, vertical, rtl) {
+                    all_shared_bg = false
+                } else if st.bg is .Some(bg_c) && bg_c.a >= 0.999 {
+                    if idx == 0 {
+                        shared_bg = .Some(bg_c)
+                        shared_r = st.radius
+                    } else if shared_bg != .Some(bg_c) || st.radius != shared_r {
+                        all_shared_bg = false
+                    }
+                } else {
+                    all_shared_bg = false
+                }
+            }
+        } else {
+            all_outline = false
+            all_shared_bg = false
+        }
+        idx += 1
+        c = c_end
+    }
+    if vertical && max_w > 0.0 {
+        let i = start
+        while i < end {
+            let i_end = v.decl.end[i].to_u64()
+            if i + 1 < i_end && v.decl.id[i + 1] == v.decl.id[i].child("action") && v.decl.w[i] is .Hug && v.decl.w[i + 1] is .Hug {
+                v.decl.w[i] = .Fixed(max_w)
+                v.decl.w[i + 1] = .Fill
+            }
+            i = i_end
+        }
+    }
+    if all_outline && count >= 2 && bw > 0.0 {
+        let group_style = ui.Style { border: border_ink, border_w: bw, radius: outer_r + bw }
+        v.decl.style[group_node] = v.decl.intern_style(ui.engine.NO_SLOT, group_style)
+        v.decl.pad[group_node] = ui.Insets.all(bw)
+        let sep_slot = v.decl.intern_style(ui.engine.NO_SLOT, ui.Style { bg: border_ink, radius: 0.0 })
+        let s_idx: u64 = 0
+        let i = start
+        while i < end {
+            let i_end = v.decl.end[i].to_u64()
+            let act = i + 1
+            let st_slot = v.decl.style[act].to_u64()
+            let st = if st_slot < v.decl.styles.len() { v.decl.styles[st_slot] } else { ui.Style.plain() }
+            let flat = ui.Style { border_w: 0.0, ..st }
+            v.decl.style[act] = v.decl.intern_style(ui.engine.NO_SLOT, flat)
+            if s_idx > 0 {
+                let s = v.decl.end[act].to_u64()
+                while s < i_end {
+                    let s_end = v.decl.end[s].to_u64()
+                    if v.decl.id[s] == v.decl.id[i].child("sep") && s + 1 < s_end && v.decl.id[s + 1] == v.decl.id[s].child("line") {
+                        let line = s + 1
+                        v.decl.w[line] = if vertical { .Fill } else { .Fixed(bw) }
+                        v.decl.h[line] = if vertical { .Fixed(bw) } else { .Fill }
+                        v.decl.style[line] = sep_slot
+                        break
+                    }
+                    s = s_end
+                }
+            }
+            s_idx += 1
+            i = i_end
+        }
+    } else if all_shared_bg && count >= 2 {
+        // Paint one continuous opaque backing behind touching buttons so fractional SDF AA edges cannot leak the background.
+        let group_style = ui.Style { bg: shared_bg, radius: shared_r }
+        v.decl.style[group_node] = v.decl.intern_style(ui.engine.NO_SLOT, group_style)
+    }
+}
+
+/// A horizontal or vertical group of related actions.
+@inline
+pub fn button_group<Msg>(mut v: ui.View<Msg>, key: str, direction: poraui.core.Orientation, body: (mut ui.View<Msg>) -> ()) {
+    let vertical = direction == .Vertical
+    let group_node = v.decl.w.len()
+    let layout = ui.Box { w: .Hug, align: .Center, gap: 0.0 }
+    let group = if vertical { v.open_col(key, layout) } else { v.open_row(key, layout) }
+    defer v.end(move group)
+    if !v.is_probe || ui.engine.probe_enter(v) {
+        let start = v.decl.w.len()
+        body(mut v)
+        let end = v.decl.w.len()
+        normalize_button_group(mut v, group_node, start, end, vertical)
+    }
+}
+
+/// Optional pointer tracking for an interruptible press animation.
+@derive(Copy, Eq)
+pub enum PressEvent {
+    /// Start a captured pointer press.
+    Down
+    /// Release inside, keyboard or accessibility activation.
+    Activate
+    /// Drop capture without activation.
+    Cancel
+}
+
+/// Action exposing pointer-down state as well as activation. Set held on Down and clear it
+/// on Activate or Cancel. The native button remains the sole keyboard and screen-reader target.
+pub fn pressable<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, label: str, held: bool, t: poraui.theme.Theme, spec: Button, send: (PressEvent) -> Msg) {
+    let control = Button { preview: if held { .Pressed } else { spec.preview }, ..spec }
+    button_with_target(mut v, key, label, t, control, send(.Activate)) { mut v =>
+        v.on_drag { event =>
+            let r = event.rect
+            let inside = event.x >= r.x && event.x < r.x + r.w && event.y >= r.y && event.y < r.y + r.h
+            match event.kind {
+                .Start => .Some(send(.Down))
+                .Move => if held != inside { .Some(send(if inside { .Down } else { .Cancel })) } else { .None }
+                .End => .Some(send(if inside { .Activate } else { .Cancel }))
+                .Cancel => .Some(send(.Cancel))
+            }
+        }
+    }
+}

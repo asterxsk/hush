@@ -1,0 +1,172 @@
+/// Boundary between the pure palette and Blood's linear GPU colors.
+namespace poraui
+
+/// Convert straight linear RGBA without a second transfer function.
+pub fn ink(c: poraui.core.RgbaColor) -> ui.Color { ui.Color { r: c.r, g: c.g, b: c.b, a: c.a } }
+
+/// Resolve the appearance enum accepted by ui.kit widgets.
+pub fn kit(t: poraui.theme.Theme) -> ui.tokens.Theme { if t.is_dark() { .Dark } else { .Light } }
+
+/// The seven-slot Blood palette. Subtle is a foreground fainter than muted, never a surface.
+pub fn ui_theme(t: poraui.theme.Theme) -> ui.Theme {
+    ui.Theme {
+        bg: ink(t.background), surface: ink(t.surface), border: ink(t.border)
+        text: ink(t.foreground), muted: ink(t.muted), subtle: ink(poraui.core.mix_oklab(t.muted, t.background, 0.25))
+        accent: ink(t.accent)
+    }
+}
+
+/// Resolve a primary control's height, in logical points.
+pub fn control_height(size: poraui.core.Size) -> f32 { match size { .Sm => 32.0, .Md => 36.0, .Lg => 40.0 } }
+
+priv fn control_font(t: poraui.theme.Theme, size: poraui.core.Size) -> f32 {
+    match size { .Sm => t.font_xs, .Md => t.font_sm, .Lg => t.font_md }
+}
+
+priv fn font(points: f32, face: u8) -> ui.Font { ui.Font { size_pt: points, face, explicit_face: true } }
+
+priv fn label_style(c: poraui.core.RgbaColor, points: f32, face: u8) -> ui.Style {
+    ui.Style { color: .Some(ink(c)), font: font(points, face) }
+}
+
+priv fn cap_label_style(c: poraui.core.RgbaColor, points: f32, face: u8) -> ui.Style {
+    ui.Style { text_trim: .Cap, ..label_style(c, points, face) }
+}
+
+priv fn range_fill(t: poraui.theme.Theme, role: poraui.core.Color) -> poraui.core.RgbaColor {
+    if role == .Default { t.default_foreground } else { t.role(role).color }
+}
+
+priv fn wrapped_lines<Msg>(mut v: ui.View<Msg>, text: str, face: ui.Font, avail: f32) -> f32 {
+    if text.is_empty() { return 0.0 }
+    let width = std.f32.max(1.0, avail)
+    let lines: f32 = 0.0
+    let start: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == '\n' {
+            let part = text[start..i]
+            lines += std.f32.max(1.0, std.f32.ceil(measure_ui_text(mut v, part, face) / width))
+            start = i + 1
+        }
+    }
+    let tail = text[start..text.len()]
+    lines + std.f32.max(1.0, std.f32.ceil(measure_ui_text(mut v, tail, face) / width))
+}
+
+// Always query the host's native measurement first so desktop backends cache real
+// CoreText/DirectWrite/Pango widths; fall back to proportional BloodInter tables only
+// when the host returns ui.OutlineText's monospace 7.8pt/glyph fallback ("iiii" >= 24pt).
+priv fn measure_ui_bytes<Msg>(mut v: ui.View<Msg>, bytes: [u8], face: ui.Font) -> f32 {
+    let raw = v.measure_bytes(bytes, face)
+    let probe = v.measure_text("iiii", font(13.0, ui.FACE_REGULAR))
+    if probe < 24.0 { return raw }
+    poraui.core.inter_advance_bytes(bytes, face.face, face.effective_scale(), face.letter_spacing)
+}
+
+priv fn measure_ui_text<Msg>(mut v: ui.View<Msg>, text: str, face: ui.Font) -> f32 {
+    let raw = v.measure_text(text, face)
+    let probe = v.measure_text("iiii", font(13.0, ui.FACE_REGULAR))
+    if probe < 24.0 { return raw }
+    poraui.core.inter_advance_str(text, face.face, face.effective_scale(), face.letter_spacing)
+}
+
+priv fn caption<Msg>(mut v: ui.View<Msg>, key: str, label: str, c: poraui.core.RgbaColor, points: f32, face: u8) {
+    v.text(key, label, v.style(label_style(c, points, face)))
+}
+
+priv fn disabled_flag(disabled: bool) -> u8 { if disabled { ui.DISABLED } else { 0 } }
+
+priv fn opacity(t: poraui.theme.Theme, disabled: bool) -> f32 { if disabled { t.disabled_opacity } else { 1.0 } }
+
+priv fn solid(c: poraui.core.RgbaColor, radius: f32) -> ui.Style { ui.Style { bg: .Some(ink(c)), radius } }
+
+priv fn rounded(c: poraui.core.RgbaColor) -> ui.Style { ui.Style { bg: .Some(ink(c)), corners: .Capsule } }
+
+priv fn square(side: f32, style: ui.StyleId) -> ui.Box { ui.Box { w: .Fixed(side), h: .Fixed(side), style } }
+
+priv fn clear() -> poraui.core.RgbaColor { poraui.core.RgbaColor { a: 0.0 } }
+
+// Keep a single scoped callback site on both axes. Match ui.View.row/col's
+// probe pruning so a key event only rebuilds the relevant branch.
+@inline
+priv fn axis<Msg>(mut v: ui.View<Msg>, key: str, vertical: bool, box: ui.Box, body: |mut ui.View<Msg>| -> ()) {
+    let group = if vertical { v.open_col(key, box) } else { v.open_row(key, box) }
+    defer v.end(move group)
+    if !v.is_probe || ui.engine.probe_enter(v) { body(mut v) }
+}
+
+priv fn press_scale(size: poraui.core.Size) -> f32 { match size { .Sm => 0.98, .Md => 0.97, .Lg => 0.96 } }
+
+priv fn srgb_light(c: poraui.core.RgbaColor) -> bool {
+    let packed = c.packed()
+    let r = ((packed >> 24) & 0xff).to_f32()
+    let g = ((packed >> 16) & 0xff).to_f32()
+    let b = ((packed >> 8) & 0xff).to_f32()
+    (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0 > 0.5
+}
+
+priv fn elevated(t: poraui.theme.Theme, c: poraui.core.RgbaColor, radius: f32, overlay: bool) -> ui.Style {
+    let levels = t.elevation(overlay)
+    if overlay && t.is_dark() {
+        return ui.Style {
+            bg: .Some(ink(c)), radius, shadow_blur: 0.0, shadow_dy: 0.0, shadow_alpha: 0.0
+            border: .Some(ink(for_blend(t.overlay_hairline, c))), border_w: t.border_width
+        }
+    }
+    let layer = if overlay { levels[2] } else { levels[0] }
+    ui.Style {
+        bg: .Some(ink(c)), radius, shadow_blur: layer.blur, shadow_dy: layer.y, shadow_alpha: layer.opacity
+        border: .Some(ink(for_blend(t.surface_ring(), c))), border_w: if overlay { 0.0 } else { t.border_width }
+    }
+}
+
+/// Root background with the current page color, including unused viewport space.
+pub fn page<Msg>(mut v: ui.View<Msg>, key: str, t: poraui.theme.Theme, body: (mut ui.View<Msg>) -> ()) {
+    v.col(key, ui.Box { h: .Fill, align: .Center, justify: .Center, style: v.style(solid(t.background, 0.0)) }) { mut v => body(mut v) }
+}
+
+priv fn minimum_alpha(bg: f32, result: f32) -> f32 {
+    if result < bg && bg > 0.0 { return (bg - result) / bg }
+    if result > bg && bg < 1.0 { return (result - bg) / (1.0 - bg) }
+    0.0
+}
+
+/// Convert a CSS translucent paint to an opaque linear-GPU color blended in sRGB over `ground`.
+priv fn opaque_over(c: poraui.core.RgbaColor, ground: poraui.core.RgbaColor) -> ui.Color {
+    let dest = ink(ground).over_srgb(ink(c), c.a)
+    ui.Color { r: dest.r, g: dest.g, b: dest.b, a: 1.0 }
+}
+
+/// Convert a CSS translucent paint to a linear-GPU source over the supplied background.
+/// Choose the smallest opacity that keeps all unassociated channels in gamut.
+pub fn for_blend(c: poraui.core.RgbaColor, ground: poraui.core.RgbaColor) -> poraui.core.RgbaColor {
+    if c.a <= 0.0 || c.a >= 1.0 { return c }
+    let dest = ink(ground).over_srgb(ink(c), c.a)
+    let a = std.f32.max(c.a, std.f32.max(minimum_alpha(ground.r, dest.r),
+        std.f32.max(minimum_alpha(ground.g, dest.g), minimum_alpha(ground.b, dest.b))))
+    poraui.core.RgbaColor {
+        r: poraui.core.unit(ground.r + (dest.r - ground.r) / a)
+        g: poraui.core.unit(ground.g + (dest.g - ground.g) / a)
+        b: poraui.core.unit(ground.b + (dest.b - ground.b) / a)
+        a
+    }
+}
+
+/// Resolve the native desktop pointer cursor for the scene's currently hovered control
+/// according to `t.cursor_policy`. `Auto` and `Default` keep the native desktop arrow
+/// (while `TextField` keeps the text I-beam); `Pointer` uses the pointing hand on enabled
+/// buttons, switches, list items, and selectable controls.
+@budget(max_heap_allocs: 0)
+pub fn resolve_cursor<Msg>(scene: ui.Scene<Msg>, t: poraui.theme.Theme) -> ui.PointerCursor {
+    let hovered = scene.hovered()
+    if hovered.is_none() { return .Default }
+    let .Some(node) = scene.a11y.node(hovered) else { return .Default }
+    if (node.flags & ui.DISABLED) != 0u8 || (node.flags & ui.READ_ONLY) != 0u8 { return .Default }
+    if node.role == ui.engine.Role.TextField { return .Text }
+    if t.cursor_policy != .Pointer { return .Default }
+    let interactive = node.role == ui.engine.Role.Button
+        || node.role == ui.engine.Role.Switch
+        || node.role == ui.engine.Role.ListItem
+        || (node.flags & ui.SELECTABLE) != 0u8
+    if interactive { .Pointer } else { .Default }
+}

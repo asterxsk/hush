@@ -19,6 +19,11 @@ on:
 permissions:
   contents: write
 
+env:
+  BLOOD_VERSION: "0.0.26"
+  TRANSCRIBE_VERSION: "0.6.0"
+  WGPU_NATIVE_VERSION: "v29.0.1.1"
+
 jobs:
   detect-changes:
     name: Detect Platform Changes
@@ -52,61 +57,120 @@ jobs:
             exit 0
           fi
 
-          changed="$(git diff --name-only "$prev_tag" HEAD -- android/ crates/hush-android/ crates/hush-core/ native/hush-cleanup/ build-android.sh || true)"
+          changed="$(git diff --name-only "$prev_tag" HEAD -- Cargo.toml android/ crates/hush-android/ crates/hush-core/ native/hush-cleanup/ build-android.sh || true)"
           if [[ -n "$changed" ]]; then
             echo "Android-relevant changes detected since $prev_tag:"
             echo "$changed"
             echo "android=true" >> "$GITHUB_OUTPUT"
           else
-            echo "No Android-relevant changes since $prev_tag; skipping Android APK so Android clients skip this desktop-only release."
+            echo "No Android-relevant changes since $prev_tag; skipping Android APK."
             echo "android=false" >> "$GITHUB_OUTPUT"
           fi
 
   build-windows:
-    name: Windows (x86_64)
+    name: Windows (x86_64 · Blood)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - name: Setup MSVC x64 Developer Environment
+        uses: ilammy/msvc-dev-cmd@v1.13.0
         with:
-          node-version: "22"
+          arch: x64
 
-      - name: Setup Rust (x86_64-pc-windows-gnu)
-        uses: dtolnay/rust-toolchain@master
+      - name: Setup Vulkan SDK
+        uses: humbletim/setup-vulkan-sdk@v1.2.1
         with:
-          toolchain: stable-x86_64-pc-windows-gnu
+          vulkan-version: "1.3.296.0"
+          vulkan-components: "Vulkan-Headers,Vulkan-Loader,Vulkan-Tools,Shader-Toolchain"
 
-      - name: Install MinGW-w64 UCRT & Inno Setup 6
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        shell: pwsh
+        run: |
+          $script = Join-Path $env:RUNNER_TEMP 'install-blood.ps1'
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$($env:BLOOD_VERSION)/tools/install/install.ps1" -OutFile $script
+          pwsh -NoProfile -ExecutionPolicy Bypass -File $script -Version $env:BLOOD_VERSION
+          $bloodBin = Join-Path $env:LOCALAPPDATA 'Programs\Blood\bin'
+          $bloodBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $clang = Get-Command clang.exe -ErrorAction SilentlyContinue
+          if (-not $clang -and (Test-Path 'C:\Program Files\LLVM\bin\clang.exe')) {
+            'C:\Program Files\LLVM\bin' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            "BLOOD_CC=C:\Program Files\LLVM\bin\clang.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          } elseif ($clang) {
+            "BLOOD_CC=$($clang.Source)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+          & (Join-Path $bloodBin 'blood.exe') --version
+
+      - name: Cache static transcribe.cpp v${{ env.TRANSCRIBE_VERSION }} (Windows Vulkan + CPU)
+        id: cache-transcribe
+        uses: actions/cache@v4
+        with:
+          path: third_party/transcribe/transcribe/lib
+          key: transcribe-win-x64-static-v${{ env.TRANSCRIBE_VERSION }}-v1
+
+      - name: Build static transcribe.cpp v${{ env.TRANSCRIBE_VERSION }} (Windows Vulkan + CPU)
+        if: steps.cache-transcribe.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP 'transcribe-build'
+          New-Item -ItemType Directory -Force $work | Out-Null
+          $tar = Join-Path $work "transcribe-v$($env:TRANSCRIBE_VERSION).tar.gz"
+          Invoke-WebRequest "https://github.com/handy-computer/transcribe.cpp/archive/refs/tags/v$($env:TRANSCRIBE_VERSION).tar.gz" -OutFile $tar
+          tar.exe -xzf $tar -C $work
+          $src = Join-Path $work "transcribe.cpp-$($env:TRANSCRIBE_VERSION)"
+          $bld = Join-Path $work 'build'
+          $pfx = Join-Path $work 'prefix'
+
+          & cmake -S $src -B $bld -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_INSTALL_PREFIX="$pfx" `
+            -DTRANSCRIBE_INSTALL=ON `
+            -DTRANSCRIBE_BUILD_SHARED=OFF `
+            -DTRANSCRIBE_BUILD_TESTS=OFF `
+            -DTRANSCRIBE_BUILD_EXAMPLES=OFF `
+            -DTRANSCRIBE_BUILD_TOOLS=OFF `
+            -DTRANSCRIBE_VULKAN=ON `
+            -DGGML_NATIVE=OFF
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure failed ($LASTEXITCODE)" }
+
+          & cmake --build $bld --parallel
+          if ($LASTEXITCODE -ne 0) { throw "CMake build failed ($LASTEXITCODE)" }
+
+          & cmake --install $bld
+          if ($LASTEXITCODE -ne 0) { throw "CMake install failed ($LASTEXITCODE)" }
+
+          $libOut = Join-Path $PWD 'third_party\transcribe\transcribe\lib'
+          New-Item -ItemType Directory -Force $libOut | Out-Null
+          Copy-Item (Join-Path $pfx 'lib\*.lib') -Destination $libOut -Force
+          $vkLib = Join-Path $env:VULKAN_SDK 'Lib\vulkan-1.lib'
+          if (-not (Test-Path -LiteralPath $vkLib)) {
+            throw "vulkan-1.lib not found at $vkLib"
+          }
+          Copy-Item $vkLib -Destination $libOut -Force
+          Get-ChildItem $libOut
+
+      - name: Install Inno Setup 6
         shell: pwsh
         run: |
           if (-not (Get-Command iscc.exe -ErrorAction SilentlyContinue)) {
             choco install innosetup -y --no-progress
           }
-          if (-not (Get-Command gendef.exe -ErrorAction SilentlyContinue)) {
-            winget install --id BrechtSanders.WinLibs.POSIX.UCRT --exact --accept-source-agreements --accept-package-agreements --silent
-          }
 
-      - name: Fetch Cargo dependencies
-        run: cargo fetch
+      - name: Run Blood unit tests
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File .\build.ps1 -Test
 
-      - name: Test shortcut recorder
-        working-directory: frontend
-        run: |
-          npm ci --no-audit --no-fund
-          npm test
-
-      - name: Build Windows Portable & Inno Setup Installer
+      - name: Build Windows Hush Binary & Inno Setup Installer
         shell: pwsh
         run: powershell -ExecutionPolicy Bypass -File .\build.ps1
 
       - name: Zip Windows Portable
         shell: pwsh
         run: |
-          $toml = Get-Content Cargo.toml -Raw
-          $ver = if ($toml -match '(?m)^version\s*=\s*"([^"]+)"') { $Matches[1] } else { '0.2.5' }
-          Compress-Archive -Path dist\Hush-Portable\* -DestinationPath "dist\Hush-Portable-$ver-windows-x86_64.zip" -Force
+          $pkg = Get-Content package.blood -Raw
+          $ver = if ($pkg -match '(?m)^\s*version\s*:\s*"([^"]+)"') { $Matches[1] } else { '0.2.6' }
+          Compress-Archive -Path dist\Hush-Blood\* -DestinationPath "dist\Hush-Portable-$ver-windows-x86_64.zip" -Force
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
@@ -117,70 +181,60 @@ jobs:
             dist/Hush-Portable-*.zip
 
   build-macos:
-    name: macOS (${{ matrix.arch }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            target: aarch64-apple-darwin
-            runner: macos-15
-          - arch: x86_64
-            target: x86_64-apple-darwin
-            runner: macos-15-intel
-    runs-on: ${{ matrix.runner }}
+    name: macOS (arm64 · Blood)
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: Install build tools (cmake, create-dmg)
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
         run: |
-          brew install cmake create-dmg || true
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" | sh -s -- --version "${BLOOD_VERSION}"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
 
       - name: Build macOS .app, .pkg installer & .dmg
         run: |
           chmod +x build-macos.sh installer/macos/scripts/preinstall installer/macos/scripts/postinstall installer/macos/uninstall.sh
-          ./build-macos.sh --arch ${{ matrix.arch }}
+          ./build-macos.sh --arch arm64
 
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: hush-macos-${{ matrix.arch }}
+          name: hush-macos-arm64
           path: |
             dist/Hush-Installer-*.pkg
             dist/Hush-*.dmg
 
   build-linux:
-    name: Linux (x86_64)
+    name: Linux (x86_64 · Blood)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Install Linux desktop dependencies
+      - name: Install Linux desktop & Blood UI dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            build-essential cmake pkg-config \
-            libgtk-3-dev libwebkit2gtk-4.1-dev \
-            libayatana-appindicator3-dev \
-            libasound2-dev libx11-dev curl tar
+            clang-19 lld-19 patchelf curl unzip tar dpkg-dev pkg-config \
+            libasound2-dev libcurl4-openssl-dev libssl-dev libvulkan-dev \
+            libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
+            libfreetype-dev libharfbuzz-dev libfontconfig1-dev libdbus-1-dev
+
+      - name: Install wgpu-native ${{ env.WGPU_NATIVE_VERSION }}
+        run: |
+          curl -fsSL "https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_NATIVE_VERSION}/wgpu-linux-x86_64-release.zip" -o /tmp/wgpu.zip
+          mkdir -p /tmp/wgpu-extract
+          unzip -q /tmp/wgpu.zip -d /tmp/wgpu-extract
+          sudo cp -r /tmp/wgpu-extract/include/* /usr/local/include/
+          sudo cp -a /tmp/wgpu-extract/lib/libwgpu_native.so /usr/local/lib/
+          sudo ldconfig
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" | sh -s -- --version "${BLOOD_VERSION}"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          echo "BLOOD_CC=clang-19" >> "$GITHUB_ENV"
+          "$HOME/.blood/bin/blood" --version
 
       - name: Build Linux .tar.gz & .deb
         run: |
@@ -196,7 +250,7 @@ jobs:
             dist/hush_*.deb
 
   build-android:
-    name: Android (arm64-v8a)
+    name: Android (arm64-v8a · Rust + Kotlin)
     needs: [detect-changes]
     if: needs.detect-changes.outputs.android == 'true'
     runs-on: ubuntu-24.04
@@ -208,6 +262,11 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
+
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-home-cache-cleanup: true
 
       - name: Install Android NDK & build tools
         run: |
@@ -243,10 +302,28 @@ jobs:
               printf '%s<<%s\n%s\n%s\n' "$key" "$delimiter" "${!key}" "$delimiter" >> "$GITHUB_ENV"
             done
           fi
-          # Without a release keystore, Gradle uses debug signing for an installable APK.
 
-      - name: Build Android release APK
-        run: chmod +x build-android.sh android/gradlew && ./build-android.sh
+      - name: Build Android native libraries
+        run: chmod +x build-android.sh android/gradlew && ./build-android.sh --native-only
+
+      - name: Assemble Android release APK (with retry for Maven Central 429)
+        run: |
+          APP_VERSION="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)"/\1/p' Cargo.toml | head -n 1)"
+          APP_VERSION="${APP_VERSION:-0.2.6}"
+          for attempt in 1 2 3; do
+            echo "==> Gradle assembleRelease attempt ${attempt}/3..."
+            if (cd android && ./gradlew assembleRelease --max-workers=2 --no-daemon); then
+              break
+            fi
+            if [[ "$attempt" -eq 3 ]]; then
+              exit 1
+            fi
+            sleep 25
+          done
+          APK_SRC="android/app/build/outputs/apk/release/app-release.apk"
+          [[ -f "$APK_SRC" ]] || APK_SRC="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          mkdir -p dist
+          cp -f "$APK_SRC" "dist/Hush-${APP_VERSION}-android.apk"
 
       - name: Verify Android APK signature
         env:
@@ -275,7 +352,7 @@ jobs:
 
       - name: Run Android unit tests
         working-directory: android
-        run: ./gradlew testDebugUnitTest
+        run: ./gradlew testDebugUnitTest --max-workers=2 --no-daemon
 
       - name: Upload Android artifact
         uses: actions/upload-artifact@v4

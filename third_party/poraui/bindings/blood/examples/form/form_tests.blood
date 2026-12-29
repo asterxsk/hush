@@ -1,0 +1,32 @@
+namespace form
+
+test "empty submit reports every field and reset clears errors without changing the theme" {
+    let h = poraui.scene.Harness.open<Model, Msg>(create(true, "empty", .Default), 580.0, 900.0, true)
+    h.redraw()
+    assert h.click("scroll/page/workspace/footer/submit/action")
+    assert h.settle(240)
+    assert !h.model.submitted
+    for name in ["name", "email", "address", "terms"] {
+        assert h.model.errors.get(name).is_some()
+    }
+    assert h.click("scroll/page/workspace/footer/reset/action")
+    assert h.settle(240)
+    assert h.model.errors.is_empty() && h.model.theme.is_dark()
+    assert h.model.name.is_empty() && !h.model.accepted
+}
+
+test "submission checks invalid fields and cannot be submitted twice while unchanged" {
+    let h = poraui.scene.Harness.open<Model, Msg>(create(false, "filled", .Default), 580.0, 900.0, false)
+    h.redraw()
+    assert h.click("scroll/page/workspace/footer/submit/action")
+    assert h.settle(240)
+    assert h.model.submitted
+    let flags = h.flags("scroll/page/workspace/footer/submit/action") ?? 0
+    assert (flags & ui.DISABLED) != 0
+    h.model.email = "not@@example.org"
+    h.model.address = "-wrong"
+    validate(mut h.model)
+    assert h.model.errors.get("email").is_some()
+    assert h.model.errors.get("address").is_some()
+    assert !h.model.submitted
+}

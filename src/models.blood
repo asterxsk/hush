@@ -1,0 +1,219 @@
+namespace hush.models
+
+// Curated sub-1 GB speech models for Hush (Blood Edition).
+// All URLs, exact byte counts, and SHA-256 digests are verified from Hugging Face.
+
+pub const DEFAULT_MODEL_FILE: str = "cohere-transcribe-2.0-nano-Q8_0.gguf"
+
+pub struct ModelSpec {
+    pub id: str
+    pub name: str
+    pub badge: str
+    pub filename: str
+    pub size_bytes: u64
+    pub size_label: str
+    pub wer_label: str
+    pub languages_label: str
+    pub license: str
+    pub summary: str
+    pub url: str
+    pub sha256: str
+    pub supports_clean_style: bool
+    pub supports_vocab: bool
+    pub is_recommended: bool
+}
+
+pub struct LocalModel {
+    pub filename: str
+    pub full_path: str
+    pub size_bytes: u64
+    pub spec_id: str
+    pub display_name: str
+}
+
+pub fn catalog() -> Vec<ModelSpec> {
+    let list: Vec<ModelSpec> = []
+
+    list.push(ModelSpec {
+        id: "cohere-nano-q8",
+        name: "Cohere Transcribe 2.0 Nano (Q8_0)",
+        badge: "Recommended · 528 MB",
+        filename: "cohere-transcribe-2.0-nano-Q8_0.gguf",
+        size_bytes: 527797280u64,
+        size_label: "528 MB",
+        wer_label: "1.59% WER",
+        languages_label: "14 languages + auto",
+        license: "Apache 2.0",
+        summary: "Lightest & highest-accuracy sub-1 GB model. 456M params, 0% silence hallucinations, native Clean/Verbatim output.",
+        url: "https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/main/cohere-transcribe-2.0-nano-Q8_0.gguf",
+        sha256: "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89",
+        supports_clean_style: true,
+        supports_vocab: true,
+        is_recommended: true,
+    })
+
+    list.push(ModelSpec {
+        id: "parakeet-en-q8",
+        name: "Parakeet Unified EN 0.6B (Q8_0)",
+        badge: "Fast EN · 731 MB",
+        filename: "parakeet-unified-en-0.6b-Q8_0.gguf",
+        size_bytes: 731357568u64,
+        size_label: "731 MB",
+        wer_label: "1.60% WER",
+        languages_label: "English (streaming)",
+        license: "CC-BY-4.0",
+        summary: "Fast English FastConformer-TDT model. Ultra-low latency streaming & punctuation.",
+        url: "https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf/resolve/main/parakeet-unified-en-0.6b-Q8_0.gguf",
+        sha256: "4b50b6dd862bf6e346929aaf4f5eaacec003bfa3f56462d6c874b41ef2f38795",
+        supports_clean_style: false,
+        supports_vocab: true,
+        is_recommended: false,
+    })
+
+    list.push(ModelSpec {
+        id: "nemotron-eu-q8",
+        name: "Nemotron Labs Unified ASR 0.6B (Q8_0)",
+        badge: "25 EU Langs · 740 MB",
+        filename: "nemotron-labs-unified-asr-0.6b-Q8_0.gguf",
+        size_bytes: 740361088u64,
+        size_label: "740 MB",
+        wer_label: "1.69% WER",
+        languages_label: "25 European languages",
+        license: "CC-BY-4.0",
+        summary: "Fast multilingual streaming ASR across 25 European languages with built-in punctuation and casing.",
+        url: "https://huggingface.co/handy-computer/nemotron-labs-unified-asr-0.6b-gguf/resolve/main/nemotron-labs-unified-asr-0.6b-Q8_0.gguf",
+        sha256: "53af479a0b724cf53a4c60931bac1808f5cee6d3c0fe52bbd29a310ad8fd662c",
+        supports_clean_style: false,
+        supports_vocab: true,
+        is_recommended: false,
+    })
+
+    list.push(ModelSpec {
+        id: "fluid-speech-pro-q8",
+        name: "Fluid Speech Pro (Q8_0)",
+        badge: "Legacy Hush · 705 MB",
+        filename: "fluid-speech-pro-Q8_0.gguf",
+        size_bytes: 739508704u64,
+        size_label: "705 MB",
+        wer_label: "Multilingual",
+        languages_label: "25 European languages",
+        license: "CC-BY-4.0",
+        summary: "Classic Hush default model. Compatible with existing local Hush model libraries.",
+        url: "https://huggingface.co/Straylight-dev/fluid-speech-pro-gguf/resolve/main/fluid-speech-pro-Q8_0.gguf",
+        sha256: "c9bd4f57cebbaef056bb2bd69568e7897084e6ed70bf46c6834b7b4bbadc25d4",
+        supports_clean_style: false,
+        supports_vocab: true,
+        is_recommended: false,
+    })
+
+    list
+}
+
+pub fn find_spec_by_filename(filename: str) -> Option<ModelSpec> {
+    let cats = catalog()
+    let lower = filename.lower()
+    for s in cats {
+        if s.filename.lower() == lower {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+pub fn join_path(dir: str, leaf: str) -> str {
+    if dir.len() == 0u64 { return leaf.clone() }
+    let out = dir.clone()
+    let last = dir.byte(dir.len() - 1u64)
+    if last != 92u8 && last != 47u8 {
+        out.push(if std.os.windows() { "\\" } else { "/" })
+    }
+    out.push(leaf)
+    out
+}
+
+pub fn format_bytes(bytes: u64) -> str {
+    if bytes >= 1073741824u64 {
+        let gb10 = (bytes * 10u64) / 1073741824u64
+        let whole = gb10 / 10u64
+        let frac = gb10 % 10u64
+        "${whole}.${frac} GB"
+    } else if bytes >= 1048576u64 {
+        let mb = bytes / 1048576u64
+        "${mb} MB"
+    } else if bytes >= 1024u64 {
+        let kb = bytes / 1024u64
+        "${kb} KB"
+    } else {
+        "${bytes} B"
+    }
+}
+
+pub fn scan_local_models(models_dir: str) -> Vec<LocalModel> needs { hush.ffi.HushNative } {
+    let out: Vec<LocalModel> = []
+    if models_dir.len() == 0u64 { return out }
+    let entries = hush.ffi.sys_scan_gguf_dir(models_dir)
+    for entry in entries {
+        // Format from native scanner: "filename|size_bytes"
+        let pipe_idx: Option<u64> = try { .Some(entry.find("|")?) } catch { _ => .None }
+        let fname = entry.clone()
+        let sz: u64 = 0u64
+        if pipe_idx is .Some(idx) {
+            fname = entry[0u64..idx].clone()
+            let sz_str = entry[(idx + 1u64)..entry.len()]
+            sz = parse_u64_simple(sz_str)
+        }
+        // Skip Silero VAD model files in ASR list
+        let lower = fname.lower()
+        if lower.contains("silero") || lower.contains("vad") {
+            continue
+        }
+        let spec_id = "custom"
+        let display = fname.clone()
+        if find_spec_by_filename(fname) is .Some(sp) {
+            spec_id = sp.id.clone()
+            display = sp.name.clone()
+        }
+        out.push(LocalModel {
+            filename: fname.clone(),
+            full_path: join_path(models_dir, fname),
+            size_bytes: sz,
+            spec_id,
+            display_name: display,
+        })
+    }
+    out
+}
+
+pub fn is_model_installed(local: [LocalModel], filename: str) -> bool {
+    let lower = filename.lower()
+    for m in local {
+        if m.filename.lower() == lower {
+            return true
+        }
+    }
+    false
+}
+
+pub fn parse_u64_simple(s: str) -> u64 {
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            acc = acc * 10u64 + (b - 48u8).to_u64()
+        }
+        i += 1u64
+    }
+    acc
+}
+
+test "catalog models are all under 1GB" {
+    let cats = catalog()
+    assert cats.len() == 4u64
+    assert cats[0u64].filename == DEFAULT_MODEL_FILE
+    assert cats[0u64].is_recommended
+    for m in cats {
+        assert m.size_bytes < 1073741824u64
+        assert m.sha256.len() == 64u64
+    }
+}

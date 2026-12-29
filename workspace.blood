@@ -1,0 +1,8 @@
+Workspace {
+    members: [
+        "."
+        "third_party/poraui/bindings/blood/packages/core"
+        "third_party/poraui/bindings/blood/packages/theme"
+        "third_party/poraui/bindings/blood/packages/components"
+    ]
+}

@@ -1,0 +1,616 @@
+namespace hush.settings
+
+// Persistent JSON settings for Hush (Blood Edition), backward-compatible with
+// legacy %APPDATA%\hush\settings.json from Rust Hush while adding all Blood Hex QoL features.
+
+pub struct VocabReplacement {
+    pub spoken: str
+    pub typed: str
+}
+
+pub struct VocabSnippet {
+    pub trigger: str
+    pub expansion: str
+}
+
+pub struct AppModeRule {
+    pub app_match: str
+    pub label: str
+    pub cleanup_mode: str     // "inherit" | "off" | "local" | "cloud"
+    pub auto_submit: bool
+    pub submit_key: str       // "enter" | "ctrl_enter" | "shift_enter"
+    pub custom_prompt: str
+}
+
+pub struct Settings {
+    // Shortcuts & dictation trigger
+    pub transcribe_shortcut: str
+    pub cancel_shortcut: str
+    pub paste_last_shortcut: str
+    pub activation_mode: str      // "hold_or_double_tap" | "hold" | "tap" | "double_tap"
+    pub alt_side: str             // "left" | "either" | "right"
+
+    // Speech model & engine
+    pub selected_model: str
+    pub models_dir: str
+    pub language: str             // "auto" | "en" | "es" | "fr" | "de" | ...
+    pub backend_mode: str         // "auto" | "vulkan" | "cpu"
+    pub vad_enabled: bool
+    pub auto_unload_model: bool   // unload model from GPU/RAM immediately after each transcription
+    pub transcript_style: str     // "default" | "clean" | "verbatim"
+
+    // Audio & mic QoL
+    pub mic_device: str           // "" = system default
+    pub avoid_bluetooth_mic: bool
+    pub other_audio_mode: str     // "off" | "duck" | "mute" | "pause"
+    pub sound_effect: str         // "marimba" | "pop" | "soft" | "tick" | "off"
+    pub sound_volume: f32
+
+    // Output & delivery
+    pub paste_method: str         // "ctrl_v" | "ctrl_shift_v" | "shift_insert" | "direct" | "clipboard_only"
+    pub trailing_space: bool      // append a space after dictation so consecutive dictations never stick
+    pub restore_clipboard: bool
+    pub paste_delay_ms: i32
+    pub paste_after_ms: i32
+    pub auto_submit: bool
+    pub submit_key: str           // "enter" | "ctrl_enter" | "shift_enter"
+
+    // Appearance & HUD
+    pub theme: str                // "dark" | "blood"
+    pub hud_style: str            // "blood_pulse" | "hex_pearl" | "hex_ember" | "ghost_matrix" | "silk_braid" | "horizon_line"
+    pub hud_position: str         // "bottom" | "top" | "hidden"
+
+    // Autocorrect / Smart Cleanup
+    pub cleanup_mode: str         // "local" | "off" | "cloud_groq" | "cloud_custom"
+    pub remove_fillers: bool
+    pub remove_repeats: bool
+    pub self_corrections: bool
+    pub format_lists: bool
+    pub paired_quotes: bool
+    pub strip_asterisks: bool
+    pub auto_capitalize: bool
+
+    // Cloud AI cleanup (optional, with auto local fallback)
+    pub cloud_provider: str       // "groq" | "openai" | "anthropic"
+    pub cloud_endpoint: str
+    pub cloud_model: str
+    pub cloud_system_prompt: str
+
+    // Vocabulary
+    pub vocab_terms: Vec<str>
+    pub vocab_replacements: Vec<VocabReplacement>
+    pub vocab_snippets: Vec<VocabSnippet>
+
+    // Per-App Modes
+    pub app_modes: Vec<AppModeRule>
+
+    // History & System
+    pub history_retention: str    // "off" | "24h" | "7d" | "30d" | "forever"
+    pub launch_at_login: bool
+    pub start_hidden: bool
+    pub onboarding_completed: bool
+}
+
+pub fn default_settings(default_models_dir: str) -> Settings {
+    let terms: Vec<str> = []
+    let reps: Vec<VocabReplacement> = []
+    let snips: Vec<VocabSnippet> = []
+    let modes: Vec<AppModeRule> = []
+
+    Settings {
+        transcribe_shortcut: "alt_right",
+        cancel_shortcut: "escape",
+        paste_last_shortcut: "ctrl+alt+v",
+        activation_mode: "hold_or_double_tap",
+        alt_side: "right",
+
+        selected_model: hush.models.DEFAULT_MODEL_FILE,
+        models_dir: default_models_dir.clone(),
+        language: "auto",
+        backend_mode: "auto",
+        vad_enabled: true,
+        auto_unload_model: true,
+        transcript_style: "default",
+
+        mic_device: "",
+        avoid_bluetooth_mic: true,
+        other_audio_mode: "duck",
+        sound_effect: "glass",
+        sound_volume: 0.35,
+
+        paste_method: "ctrl_v",
+        trailing_space: true,
+        restore_clipboard: true,
+        paste_delay_ms: 55,
+        paste_after_ms: 80,
+        auto_submit: false,
+        submit_key: "enter",
+
+        theme: "blood",
+        hud_style: "blood_pulse",
+        hud_position: "bottom",
+
+        cleanup_mode: "local",
+        remove_fillers: true,
+        remove_repeats: true,
+        self_corrections: true,
+        format_lists: true,
+        paired_quotes: true,
+        strip_asterisks: true,
+        auto_capitalize: false,
+
+        cloud_provider: "groq",
+        cloud_endpoint: "https://api.groq.com/openai/v1/chat/completions",
+        cloud_model: "llama-3.3-70b-versatile",
+        cloud_system_prompt: "Clean up dictated speech into natural, accurate prose. Fix grammar, punctuation, and spoken self-corrections without changing meaning or adding commentary. Output only the cleaned text.",
+
+        vocab_terms: terms,
+        vocab_replacements: reps,
+        vocab_snippets: snips,
+        app_modes: modes,
+
+        history_retention: "30d",
+        launch_at_login: false,
+        start_hidden: false,
+        onboarding_completed: false,
+    }
+}
+
+pub fn alt_side_code(side: str) -> i32 {
+    if side == "left" { 0 }
+    else if side == "right" { 2 }
+    else { 1 }
+}
+
+pub fn other_audio_code(mode: str) -> i32 {
+    if mode == "duck" { 1 }
+    else if mode == "mute" { 2 }
+    else if mode == "pause" { 3 }
+    else { 0 }
+}
+
+pub fn backend_code(mode: str) -> i32 {
+    if mode == "vulkan" { 1 }
+    else if mode == "cpu" { 2 }
+    else { 0 }
+}
+
+pub fn transcript_style_code(style: str) -> i32 {
+    if style == "verbatim" { 1 }
+    else if style == "clean" { 2 }
+    else { 0 }
+}
+
+pub fn paste_method_code(m: str) -> i32 {
+    if m == "ctrl_shift_v" { 1 }
+    else if m == "shift_insert" { 2 }
+    else if m == "direct" { 3 }
+    else if m == "clipboard_only" { 4 }
+    else { 0 }
+}
+
+pub fn submit_key_code(k: str) -> i32 {
+    if k == "ctrl_enter" { 1 }
+    else if k == "shift_enter" { 2 }
+    else { 0 }
+}
+
+pub fn match_app_mode(s: Settings, foreground_exe: str) -> Option<AppModeRule> {
+    if foreground_exe.len() == 0u64 { return .None }
+    let fg = foreground_exe.lower()
+    for rule in s.app_modes {
+        let needle = rule.app_match.trim().lower()
+        if needle.len() > 0u64 && fg.contains(needle) {
+            return .Some(rule.clone())
+        }
+    }
+    .None
+}
+
+// ---- Minimal self-contained JSON serialization & deserialization ----
+
+pub fn json_escape(s: str) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34u8 { out.push("\\\"") }
+        else if b == 92u8 { out.push("\\\\") }
+        else if b == 10u8 { out.push("\\n") }
+        else if b == 13u8 { out.push("\\r") }
+        else if b == 9u8  { out.push("\\t") }
+        else { out.push(s[i..(i + 1u64)]) }
+        i += 1u64
+    }
+    out
+}
+
+fn push_kv_str(mut out: str, key: str, val: str, comma: bool) {
+    out.push("  \"")
+    out.push(key)
+    out.push("\": \"")
+    out.push(json_escape(val))
+    out.push(if comma { "\",\n" } else { "\"\n" })
+}
+
+fn push_kv_bool(mut out: str, key: str, val: bool, comma: bool) {
+    out.push("  \"")
+    out.push(key)
+    out.push("\": ")
+    out.push(if val { "true" } else { "false" })
+    out.push(if comma { ",\n" } else { "\n" })
+}
+
+fn push_kv_int(mut out: str, key: str, val: i32, comma: bool) {
+    out.push("  \"")
+    out.push(key)
+    out.push("\": ${val}")
+    out.push(if comma { ",\n" } else { "\n" })
+}
+
+pub fn to_json(s: Settings) -> str {
+    let out = "{\n"
+    push_kv_str(mut out, "transcribe_shortcut", s.transcribe_shortcut, true)
+    push_kv_str(mut out, "cancel_shortcut", s.cancel_shortcut, true)
+    push_kv_str(mut out, "paste_last_shortcut", s.paste_last_shortcut, true)
+    push_kv_str(mut out, "activation_mode", s.activation_mode, true)
+    push_kv_str(mut out, "alt_side", s.alt_side, true)
+
+    push_kv_str(mut out, "selected_model", s.selected_model, true)
+    push_kv_str(mut out, "models_dir", s.models_dir, true)
+    push_kv_str(mut out, "language", s.language, true)
+    push_kv_str(mut out, "backend_mode", s.backend_mode, true)
+    push_kv_bool(mut out, "vad_enabled", s.vad_enabled, true)
+    push_kv_bool(mut out, "auto_unload_model", s.auto_unload_model, true)
+    push_kv_str(mut out, "transcript_style", s.transcript_style, true)
+
+    push_kv_str(mut out, "mic_device", s.mic_device, true)
+    push_kv_bool(mut out, "avoid_bluetooth_mic", s.avoid_bluetooth_mic, true)
+    push_kv_str(mut out, "other_audio_mode", s.other_audio_mode, true)
+    push_kv_str(mut out, "sound_effect", s.sound_effect, true)
+    let vol_pct = (s.sound_volume * 100.0).to_i32()
+    push_kv_int(mut out, "sound_volume_pct", vol_pct, true)
+
+    push_kv_str(mut out, "paste_method", s.paste_method, true)
+    push_kv_bool(mut out, "trailing_space", s.trailing_space, true)
+    push_kv_bool(mut out, "restore_clipboard", s.restore_clipboard, true)
+    push_kv_int(mut out, "paste_delay_ms", s.paste_delay_ms, true)
+    push_kv_int(mut out, "paste_after_ms", s.paste_after_ms, true)
+    push_kv_bool(mut out, "auto_submit", s.auto_submit, true)
+    push_kv_str(mut out, "submit_key", s.submit_key, true)
+
+    push_kv_str(mut out, "theme", s.theme, true)
+    push_kv_str(mut out, "hud_style", s.hud_style, true)
+    push_kv_str(mut out, "hud_position", s.hud_position, true)
+
+    push_kv_str(mut out, "cleanup_mode", s.cleanup_mode, true)
+    push_kv_bool(mut out, "remove_fillers", s.remove_fillers, true)
+    push_kv_bool(mut out, "remove_repeats", s.remove_repeats, true)
+    push_kv_bool(mut out, "self_corrections", s.self_corrections, true)
+    push_kv_bool(mut out, "format_lists", s.format_lists, true)
+    push_kv_bool(mut out, "paired_quotes", s.paired_quotes, true)
+    push_kv_bool(mut out, "strip_asterisks", s.strip_asterisks, true)
+    push_kv_bool(mut out, "auto_capitalize", s.auto_capitalize, true)
+
+    push_kv_str(mut out, "cloud_provider", s.cloud_provider, true)
+    push_kv_str(mut out, "cloud_endpoint", s.cloud_endpoint, true)
+    push_kv_str(mut out, "cloud_model", s.cloud_model, true)
+    push_kv_str(mut out, "cloud_system_prompt", s.cloud_system_prompt, true)
+
+    // Serialize vocabulary lists as compact newline-packed strings for rock-solid zero-dep parsing
+    let terms_packed = ""
+    for i in 0u64..s.vocab_terms.len() {
+        if i > 0u64 { terms_packed.push("\n") }
+        terms_packed.push(s.vocab_terms[i])
+    }
+    push_kv_str(mut out, "vocab_terms_lines", terms_packed, true)
+
+    let reps_packed = ""
+    for i in 0u64..s.vocab_replacements.len() {
+        if i > 0u64 { reps_packed.push("\n") }
+        reps_packed.push(s.vocab_replacements[i].spoken)
+        reps_packed.push("=>")
+        reps_packed.push(s.vocab_replacements[i].typed)
+    }
+    push_kv_str(mut out, "vocab_replacements_lines", reps_packed, true)
+
+    let snips_packed = ""
+    for i in 0u64..s.vocab_snippets.len() {
+        if i > 0u64 { snips_packed.push("\n") }
+        snips_packed.push(s.vocab_snippets[i].trigger)
+        snips_packed.push("=>")
+        snips_packed.push(json_escape(s.vocab_snippets[i].expansion))
+    }
+    push_kv_str(mut out, "vocab_snippets_lines", snips_packed, true)
+
+    let modes_packed = ""
+    for i in 0u64..s.app_modes.len() {
+        if i > 0u64 { modes_packed.push("\n") }
+        let m = s.app_modes[i]
+        modes_packed.push(m.app_match)
+        modes_packed.push("|")
+        modes_packed.push(m.label)
+        modes_packed.push("|")
+        modes_packed.push(m.cleanup_mode)
+        modes_packed.push("|")
+        modes_packed.push(if m.auto_submit { "1" } else { "0" })
+        modes_packed.push("|")
+        modes_packed.push(m.submit_key)
+        modes_packed.push("|")
+        modes_packed.push(json_escape(m.custom_prompt))
+    }
+    push_kv_str(mut out, "app_modes_lines", modes_packed, true)
+
+    push_kv_str(mut out, "history_retention", s.history_retention, true)
+    push_kv_bool(mut out, "launch_at_login", s.launch_at_login, true)
+    push_kv_bool(mut out, "start_hidden", s.start_hidden, true)
+    push_kv_bool(mut out, "onboarding_completed", s.onboarding_completed, false)
+    out.push("}\n")
+    out
+}
+
+pub fn json_unescape(s: str) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 92u8 && i + 1u64 < s.len() {
+            let nx = s.byte(i + 1u64)
+            if nx == 110u8 { out.push("\n") }
+            else if nx == 114u8 { out.push("\r") }
+            else if nx == 116u8 { out.push("\t") }
+            else if nx == 34u8 { out.push("\"") }
+            else if nx == 92u8 { out.push("\\") }
+            else { out.push(s[(i + 1u64)..(i + 2u64)]) }
+            i += 2u64
+        } else {
+            out.push(s[i..(i + 1u64)])
+            i += 1u64
+        }
+    }
+    out
+}
+
+fn str_find_opt(s: str, pat: str) -> Option<u64> {
+    try { .Some(s.find(pat)?) } catch { _ => .None }
+}
+
+pub fn json_find_string(doc: str, key: str) -> Option<str> {
+    let needle = "\""
+    needle.push(key)
+    needle.push("\"")
+    let pos_opt = str_find_opt(doc, needle)
+    let pos = match pos_opt {
+        .Some(p) => p + needle.len()
+        .None => return .None
+    }
+    while pos < doc.len() && (doc.byte(pos) == 32u8 || doc.byte(pos) == 9u8 || doc.byte(pos) == 10u8 || doc.byte(pos) == 13u8 || doc.byte(pos) == 58u8) {
+        pos += 1u64
+    }
+    if pos >= doc.len() || doc.byte(pos) != 34u8 { return .None }
+    pos += 1u64
+    let start = pos
+    while pos < doc.len() {
+        let b = doc.byte(pos)
+        if b == 92u8 {
+            pos += 2u64
+            continue
+        }
+        if b == 34u8 {
+            return .Some(json_unescape(doc[start..pos]))
+        }
+        pos += 1u64
+    }
+    .None
+}
+
+pub fn json_find_bool(doc: str, key: str) -> Option<bool> {
+    let needle = "\""
+    needle.push(key)
+    needle.push("\"")
+    let pos_opt = str_find_opt(doc, needle)
+    let pos = match pos_opt {
+        .Some(p) => p + needle.len()
+        .None => return .None
+    }
+    while pos < doc.len() && (doc.byte(pos) == 32u8 || doc.byte(pos) == 9u8 || doc.byte(pos) == 58u8) {
+        pos += 1u64
+    }
+    if pos + 4u64 <= doc.len() && doc[pos..(pos + 4u64)] == "true" { return .Some(true) }
+    if pos + 5u64 <= doc.len() && doc[pos..(pos + 5u64)] == "false" { return .Some(false) }
+    .None
+}
+
+pub fn json_find_i32(doc: str, key: str) -> Option<i32> {
+    let needle = "\""
+    needle.push(key)
+    needle.push("\"")
+    let pos_opt = str_find_opt(doc, needle)
+    let pos = match pos_opt {
+        .Some(p) => p + needle.len()
+        .None => return .None
+    }
+    while pos < doc.len() && (doc.byte(pos) == 32u8 || doc.byte(pos) == 9u8 || doc.byte(pos) == 58u8) {
+        pos += 1u64
+    }
+    if pos >= doc.len() { return .None }
+    let neg = false
+    if doc.byte(pos) == 45u8 {
+        neg = true
+        pos += 1u64
+    }
+    let saw = false
+    let acc: i32 = 0
+    while pos < doc.len() {
+        let b = doc.byte(pos)
+        if b >= 48u8 && b <= 57u8 {
+            saw = true
+            acc = acc * 10 + (b - 48u8).to_i32()
+            pos += 1u64
+        } else {
+            break
+        }
+    }
+    if !saw { return .None }
+    .Some(if neg { -acc } else { acc })
+}
+
+pub fn from_json(doc: str, default_models_dir: str) -> Settings {
+    let s = default_settings(default_models_dir)
+    if json_find_string(doc, "transcribe_shortcut") is .Some(v) { if v.len() > 0u64 { s.transcribe_shortcut = v } }
+    if json_find_string(doc, "cancel_shortcut") is .Some(v) { if v.len() > 0u64 { s.cancel_shortcut = v } }
+    if json_find_string(doc, "paste_last_shortcut") is .Some(v) { s.paste_last_shortcut = v }
+    if json_find_string(doc, "activation_mode") is .Some(v) { s.activation_mode = v }
+    if json_find_string(doc, "alt_side") is .Some(v) { s.alt_side = v }
+
+    if json_find_string(doc, "selected_model") is .Some(v) { if v.len() > 0u64 { s.selected_model = v } }
+    if json_find_string(doc, "models_dir") is .Some(v) { if v.len() > 0u64 { s.models_dir = v } }
+    if json_find_string(doc, "language") is .Some(v) { s.language = v }
+    if json_find_string(doc, "backend_mode") is .Some(v) { s.backend_mode = v }
+    if json_find_bool(doc, "vad_enabled") is .Some(v) { s.vad_enabled = v }
+    if json_find_bool(doc, "auto_unload_model") is .Some(v) { s.auto_unload_model = v }
+    if json_find_string(doc, "transcript_style") is .Some(v) { s.transcript_style = v }
+
+    if json_find_string(doc, "mic_device") is .Some(v) { s.mic_device = v }
+    if json_find_bool(doc, "avoid_bluetooth_mic") is .Some(v) { s.avoid_bluetooth_mic = v }
+    if json_find_string(doc, "other_audio_mode") is .Some(v) { s.other_audio_mode = v }
+    if json_find_string(doc, "sound_effect") is .Some(v) { s.sound_effect = v }
+    if json_find_i32(doc, "sound_volume_pct") is .Some(v) {
+        let clamped = if v < 0 { 0 } else if v > 100 { 100 } else { v }
+        s.sound_volume = clamped.to_f32() / 100.0
+    }
+
+    if json_find_string(doc, "paste_method") is .Some(v) { s.paste_method = v }
+    if json_find_bool(doc, "trailing_space") is .Some(v) { s.trailing_space = v }
+    if json_find_bool(doc, "restore_clipboard") is .Some(v) { s.restore_clipboard = v }
+    if json_find_i32(doc, "paste_delay_ms") is .Some(v) { s.paste_delay_ms = v }
+    if json_find_i32(doc, "paste_after_ms") is .Some(v) { s.paste_after_ms = v }
+    if json_find_bool(doc, "auto_submit") is .Some(v) { s.auto_submit = v }
+    if json_find_string(doc, "submit_key") is .Some(v) { s.submit_key = v }
+
+    if json_find_string(doc, "theme") is .Some(v) { s.theme = v }
+    if json_find_string(doc, "hud_style") is .Some(v) { s.hud_style = v }
+    if json_find_string(doc, "hud_position") is .Some(v) { s.hud_position = v }
+
+    if json_find_string(doc, "cleanup_mode") is .Some(v) { s.cleanup_mode = v }
+    if json_find_bool(doc, "remove_fillers") is .Some(v) { s.remove_fillers = v }
+    if json_find_bool(doc, "remove_repeats") is .Some(v) { s.remove_repeats = v }
+    if json_find_bool(doc, "self_corrections") is .Some(v) { s.self_corrections = v }
+    if json_find_bool(doc, "format_lists") is .Some(v) { s.format_lists = v }
+    if json_find_bool(doc, "paired_quotes") is .Some(v) { s.paired_quotes = v }
+    if json_find_bool(doc, "strip_asterisks") is .Some(v) { s.strip_asterisks = v }
+    if json_find_bool(doc, "auto_capitalize") is .Some(v) { s.auto_capitalize = v }
+
+    if json_find_string(doc, "cloud_provider") is .Some(v) { s.cloud_provider = v }
+    if json_find_string(doc, "cloud_endpoint") is .Some(v) { s.cloud_endpoint = v }
+    if json_find_string(doc, "cloud_model") is .Some(v) { s.cloud_model = v }
+    if json_find_string(doc, "cloud_system_prompt") is .Some(v) { s.cloud_system_prompt = v }
+
+    if json_find_string(doc, "vocab_terms_lines") is .Some(packed) {
+        let terms: Vec<str> = []
+        for line in packed.split("\n") {
+            let t = line.trim()
+            if t.len() > 0u64 { terms.push(t) }
+        }
+        s.vocab_terms = terms
+    }
+
+    if json_find_string(doc, "vocab_replacements_lines") is .Some(packed) {
+        let reps: Vec<VocabReplacement> = []
+        for line in packed.split("\n") {
+            if str_find_opt(line, "=>") is .Some(idx) {
+                let sp = line[0u64..idx].trim()
+                let ty = line[(idx + 2u64)..line.len()].trim()
+                if sp.len() > 0u64 {
+                    reps.push(VocabReplacement { spoken: sp, typed: ty })
+                }
+            }
+        }
+        s.vocab_replacements = reps
+    }
+
+    if json_find_string(doc, "vocab_snippets_lines") is .Some(packed) {
+        let snips: Vec<VocabSnippet> = []
+        for line in packed.split("\n") {
+            if str_find_opt(line, "=>") is .Some(idx) {
+                let tr = line[0u64..idx].trim()
+                let ex = json_unescape(line[(idx + 2u64)..line.len()])
+                if tr.len() > 0u64 {
+                    snips.push(VocabSnippet { trigger: tr, expansion: ex })
+                }
+            }
+        }
+        s.vocab_snippets = snips
+    }
+
+    if json_find_string(doc, "app_modes_lines") is .Some(packed) {
+        let modes: Vec<AppModeRule> = []
+        for line in packed.split("\n") {
+            let parts: Vec<str> = []
+            for p in line.split("|") { parts.push(p.clone()) }
+            if parts.len() >= 5u64 && parts[0u64].trim().len() > 0u64 {
+                modes.push(AppModeRule {
+                    app_match: parts[0u64].trim().clone(),
+                    label: parts[1u64].clone(),
+                    cleanup_mode: parts[2u64].clone(),
+                    auto_submit: parts[3u64] == "1",
+                    submit_key: parts[4u64].clone(),
+                    custom_prompt: if parts.len() >= 6u64 { json_unescape(parts[5u64]) } else { "" },
+                })
+            }
+        }
+        if modes.len() > 0u64 { s.app_modes = modes }
+    }
+
+    if json_find_string(doc, "history_retention") is .Some(v) { s.history_retention = v }
+    if json_find_bool(doc, "launch_at_login") is .Some(v) { s.launch_at_login = v }
+    if json_find_bool(doc, "start_hidden") is .Some(v) { s.start_hidden = v }
+    // Existing settings.json without onboarding_completed belongs to an existing user upgrading: skip onboarding
+    s.onboarding_completed = true
+    if json_find_bool(doc, "onboarding_completed") is .Some(v) { s.onboarding_completed = v }
+    s
+}
+
+pub fn settings_path() -> str needs { hush.ffi.HushNative } {
+    let dir = hush.ffi.sys_appdata_dir()
+    hush.models.join_path(dir, "settings.json")
+}
+
+pub fn load_settings() -> Settings needs { std.sys.Fs, hush.ffi.HushNative } {
+    let app_dir = hush.ffi.sys_appdata_dir()
+    let def_models = hush.models.join_path(app_dir, "models")
+    let path = hush.models.join_path(app_dir, "settings.json")
+    let txt = try { std.sys.Fs.read_text(path)? } catch { _ => return default_settings(def_models) }
+    from_json(txt, def_models)
+}
+
+pub fn save_settings(s: Settings) -> bool needs { std.sys.Fs, hush.ffi.HushNative } {
+    let path = settings_path()
+    let data = to_json(s)
+    try {
+        std.sys.write_text(path, data)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+test "settings json roundtrip" {
+    let s = default_settings("D:\\Models")
+    s.transcribe_shortcut = "win+space"
+    s.hud_style = "blood_pulse"
+    s.avoid_bluetooth_mic = true
+    s.other_audio_mode = "pause"
+    let j = to_json(s)
+    let r = from_json(j, "C:\\Fallback")
+    assert r.transcribe_shortcut == "win+space"
+    assert r.hud_style == "blood_pulse"
+    assert r.models_dir == "D:\\Models"
+    assert r.other_audio_mode == "pause"
+    assert r.auto_unload_model == true
+    assert r.trailing_space == true
+    assert r.selected_model == hush.models.DEFAULT_MODEL_FILE
+    assert r.transcript_style == "default"
+    assert r.vocab_terms.len() == s.vocab_terms.len()
+    assert r.vocab_replacements.len() == s.vocab_replacements.len()
+}

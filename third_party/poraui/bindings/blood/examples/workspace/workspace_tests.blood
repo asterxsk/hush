@@ -1,0 +1,54 @@
+namespace workspace
+
+priv fn dashboard() -> poraui.scene.Harness<Model, Msg> {
+    let model = create(poraui.capture.Options { scene: "projects" })
+    let h = poraui.scene.Harness.open<Model, Msg>(move model, 1040.0, 720.0, false)
+    h.redraw()
+    move h
+}
+
+test "new projects reject empty and duplicate names and publish only a validated row" {
+    let h = dashboard()
+    let trigger = "root/layout/content/header/create/action"
+    let confirm = "root/create/place/panel/footer/save/action"
+    assert h.click(trigger)
+    assert h.settle(240)
+    assert h.scene.focused() == poraui.scene.id("root/create/place/panel/name/project/edit")
+    assert h.click(confirm)
+    assert h.settle(240)
+    assert !h.model.error.is_empty() && h.model.source.len() == 5
+    h.model.name = " aTlAs "
+    h.redraw()
+    assert h.click(confirm)
+    assert h.settle(240)
+    assert !h.model.error.is_empty() && h.model.source.len() == 5
+    h.model.name = " Preview "
+    h.redraw()
+    assert h.click(confirm)
+    assert h.settle(240)
+    assert h.model.source.len() == 6 && h.model.projects.total() == 6
+    assert h.model.source[5].label == "Preview"
+    assert h.model.notices.len() == 1
+    assert h.model.panel == .None && h.model.name.is_empty()
+    assert h.scene.focused() == poraui.scene.id(trigger)
+}
+
+test "command search can hand off to a modal and Escape returns to the original owner" {
+    let h = dashboard()
+    let trigger = "root/layout/content/header/commands/action"
+    assert h.click(trigger)
+    assert h.settle(240)
+    assert h.scene.focused() == poraui.command_query_id(ui.key("root").child("commands"))
+    h.input(.Commit { text: "create" })
+    h.redraw()
+    h.key(.Enter)
+    assert h.settle(240)
+    assert h.model.panel == .Create && !h.model.commands.overlay.open
+    assert h.scene.focused() == poraui.scene.id("root/create/place/panel/name/project/edit")
+    h.input(.Commit { text: "unsaved" })
+    h.key(.Escape)
+    assert h.settle(240)
+    assert h.model.panel == .None && h.model.name.is_empty()
+    assert h.model.projects.total() == 5
+    assert h.scene.focused() == poraui.scene.id(trigger)
+}

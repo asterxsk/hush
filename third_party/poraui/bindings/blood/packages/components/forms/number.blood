@@ -1,0 +1,117 @@
+/// Numeric editing retains intermediate spellings and commits a valid value on blur.
+namespace poraui
+
+/// Numeric editing intent.
+pub enum NumberEvent {
+    /// New draft text, which may be incomplete.
+    Edit { text: str }
+    /// Commit the draft, restoring the last valid value on failure.
+    Commit
+    /// Increment or decrement by a number of steps.
+    Step { amount: i64 }
+    /// Roll back uncommitted changes.
+    Cancel
+}
+
+/// Last committed value, draft and bounds.
+pub struct NumberFieldState {
+    /// Committed numeric value, initially zero.
+    pub value: f32 = 0.0
+    /// Draft, absent until editing starts.
+    pub draft: Option<str> = .None
+    /// Minimum, default zero.
+    pub min: f32 = 0.0
+    /// Maximum, default one million.
+    pub max: f32 = 1000000.0
+    /// Step, default one.
+    pub step: f32 = 1.0
+}
+
+priv fn number_range(s: NumberFieldState) -> ui.kit.SliderSpec {
+    ui.kit.SliderSpec { min: s.min, max: s.max, step: s.step }
+}
+
+/// Apply a step or confirm the draft. Invalid or nonfinite text restores the last valid value.
+pub fn NumberFieldState.apply(mut s: NumberFieldState, event: NumberEvent) {
+    if event is .Edit(text) { s.draft = .Some(text.clone())
+        return }
+    let range = number_range(s)
+    if !(event is .Cancel) {
+        if s.draft is .Some(raw) {
+            let value = std.num.parse_f32(raw.trim()) ?? s.value
+            if value.is_finite() { s.value = ui.kit.slider_snap(value, range) }
+        }
+        if event is .Step(amount) { s.value = ui.kit.slider_step_by(s.value, amount, range) }
+    }
+    s.draft = .None
+}
+
+// A plain input uses at most three fractional digits and no grouping. Avoid
+// constructing general-purpose decimal buffers on every thumb or field frame.
+priv fn decimal_label(value: f32) -> str {
+    let result = ""
+    if value.is_finite() { result.push_f64_trimmed(value.to_f64(), 3) }
+    move result
+}
+
+priv fn number_stepper<Msg>(
+    mut v: ui.View<Msg>, key: str, label: str, icon: poraui.theme.IconName, width: f32, height: f32,
+    radii: ui.CornerRadii, ground: poraui.core.RgbaColor, disabled: bool, t: poraui.theme.Theme, move press: Msg
+) {
+    let rest_bg = ui.Color.clear()
+    let hover_bg = ink(for_blend(t.default, ground))
+    let down_bg = ink(for_blend(t.pressed(.Default), ground))
+    let tint = opacity(t, disabled)
+    let owner = v.scope_id().child(key).child("action")
+    let style = ui.Style {
+        corners: .Rounded, radii: .Some(radii), focus_for: owner
+        bg: .Some(rest_bg), hover_bg: .Some(if disabled { rest_bg } else { hover_bg })
+        pressed_bg: .Some(if disabled { rest_bg } else { down_bg })
+        color: .Some(ui.Color.clear()), pad: ui.Insets.all(0.0), opacity: tint
+        transition: .Curve(motion.SNAP.enter)
+    }
+    if disabled {
+        icon_action(mut v, key, label, width, height, style, icon, 16.0, t.foreground, move press) { mut v =>
+            v.describe(ui.DISABLED, "")
+        }
+    } else {
+        icon_action(mut v, key, label, width, height, style, icon, 16.0, t.foreground, move press) { mut _v => () }
+    }
+}
+
+/// Editable number with step buttons, Up and Down, Enter to commit and Escape to revert.
+pub fn number_field<Msg>(mut v: ui.View<Msg>, key: str, name: str, s: NumberFieldState, t: poraui.theme.Theme, spec: Input, send: (move NumberEvent) -> Msg) {
+    let h = control_height(spec.size)
+    let step_w: f32 = if spec.size == .Sm { 36.0 } else { 40.0 }
+    let r = t.field_radius
+    let rtl = v.rtl()
+    let dec_radii = if rtl { ui.CornerRadii { tr: r, br: r } } else { ui.CornerRadii { tl: r, bl: r } }
+    let inc_radii = if rtl { ui.CornerRadii { tl: r, bl: r } } else { ui.CornerRadii { tr: r, br: r } }
+    let bound_scale = std.f32.max(1.0, std.f32.max(s.min.abs(), s.max.abs()))
+    let step_tol = if s.step > 0.0 { s.step * 0.001 } else { (s.max - s.min).abs() * 0.000001 }
+    let eps = std.f32.min(step_tol, bound_scale * 0.000001)
+    let ground = if spec.secondary { for_blend(t.fill, t.surface) } else { t.field }
+    let base = input_style(t, spec)
+    let group_style = ui.Style { pad: ui.Insets.all(0.0), clip_children: true, ..base }
+    v.row(key, ui.Box { w: spec.width, h: .Fixed(h), align: .Center, style: v.style(group_style) }) { mut v =>
+        let divider = v.style(ui.Style { bg: .Some(ink(for_blend(poraui.core.soft_mix(t.field_placeholder, 0.18), ground))) })
+        number_stepper(mut v, "decrement", "Decrease", .Minus, step_w, h, dec_radii, ground, spec.disabled || s.value <= s.min + eps, t, send(.Step(-1)))
+        v.rect("div_start", ui.Box { w: .Fixed(1.0), h: .Fill, style: divider })
+        let style = ui.Style { color: .Some(ink(t.field_foreground)), caret_ink: base.caret_ink, bg: .Some(ui.Color.clear()), text_align: .Some(.Center), font: base.font, pad: ui.Insets.all(0.0) }
+        if s.draft is .Some(draft) {
+            field_leaf_ex(mut v, "edit", name, draft, style, Input { width: .Fill, ..spec }, ui.Id.none(), ink(t.field_placeholder)) { move raw => send(.Edit(move raw)) }
+        } else {
+            let display = decimal_label(s.value)
+            field_leaf_ex(mut v, "edit", name, display, style, Input { width: .Fill, ..spec }, ui.Id.none(), ink(t.field_placeholder)) { move raw => send(.Edit(move raw)) }
+        }
+        if !spec.disabled {
+            v.on_key(.Up, ui.Mods {}, send(.Step(1)))
+            v.on_key(.Down, ui.Mods {}, send(.Step(-1)))
+            v.on_key(.Enter, ui.Mods {}, send(.Commit))
+            v.on_key(.Escape, ui.Mods {}, send(.Cancel))
+            v.on_input { move event => if event.kind is .Blur && s.draft.is_some() { .Send(send(.Commit)) } else { .Pass } }
+        }
+        v.rect("div_end", ui.Box { w: .Fixed(1.0), h: .Fill, style: divider })
+        number_stepper(mut v, "increment", "Increase", .Plus, step_w, h, inc_radii, ground, spec.disabled || s.value >= s.max - eps, t, send(.Step(1)))
+    }
+}

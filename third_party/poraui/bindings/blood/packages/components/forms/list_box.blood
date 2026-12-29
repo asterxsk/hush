@@ -1,0 +1,299 @@
+/// Constant-height projection shared by list boxes, tables and searchable pickers.
+namespace poraui
+
+/// Virtual list geometry and interaction options.
+@derive(Copy)
+pub struct ListBox {
+    /// Width, default fill parent.
+    pub width: ui.Sizing = .Fill
+    /// Row height in points, default 40.
+    pub row_height: f32 = 40.0
+    /// Visible row count, default 6. Only the visible range plus overscan is emitted.
+    pub rows: u64 = 6
+    /// Draw selection ticks, enabled by default.
+    pub checkmarks: bool = true
+    /// Disable all row gestures and focus, off by default.
+    pub disabled: bool = false
+    /// Draw a surrounding surface, enabled by default.
+    pub surface: bool = true
+    /// Select on arrow movement, disabled by default.
+    pub follow_focus: bool = false
+    /// Highlight the active row or first available action, off by default.
+    pub highlight_active: bool = false
+    /// Optional memo revision covering caller-owned content, callbacks and configuration.
+    pub revision: Option<u64> = .None
+}
+
+@derive(Copy)
+priv struct RowStyles {
+    normal: ui.StyleId
+    danger_normal: ui.StyleId
+    danger_picked: ui.StyleId
+    picked: ui.StyleId
+    highlighted: ui.StyleId
+    heading: ui.StyleId
+    disabled: ui.StyleId
+    title: ui.StyleId
+    danger_title: ui.StyleId
+    detail: ui.StyleId
+    selected_detail: ui.StyleId
+    hint: ui.StyleId
+    selected: ui.StyleId
+}
+
+priv fn item_corner_radius(t: poraui.theme.Theme, surface: bool, is_table: bool) -> f32 {
+    if is_table { return std.f32.max(0.0, t.capped(t.radius * 2.0) - 4.0) }
+    if surface { return std.f32.max(0.0, t.capped(t.radius * 2.5) - 6.0) }
+    // Concentric with PoraUI overlay popovers (24pt outer - 8pt pad = 16pt item).
+    std.f32.max(0.0, t.capped(t.radius * 3.0) - 8.0)
+}
+
+priv fn row_styles<Msg>(mut v: ui.View<Msg>, t: poraui.theme.Theme, surface: bool, is_table: bool) -> RowStyles {
+    let ground = if surface || is_table { t.surface } else { t.overlay }
+    let r = item_corner_radius(t, surface, is_table)
+    let base = ui.Style {
+        radius: r, bg: .Some(ui.Color.clear()), hover_bg: .Some(ink(t.default))
+        pressed_bg: .Some(ink(t.hover(.Default))), inherit_hover: true, transition: .Curve(motion.SNAP.enter)
+    }
+    let danger_bg = for_blend(t.soft(.Danger, false), ground)
+    let danger_hover = for_blend(t.soft(.Danger, true), ground)
+    let picked_bg = for_blend(t.soft(.Accent, false), ground)
+    let picked_hover = for_blend(t.soft(.Accent, true), ground)
+    RowStyles {
+        normal: v.style(base)
+        danger_normal: v.style(ui.Style { hover_bg: .Some(ink(danger_bg)), pressed_bg: .Some(ink(danger_hover)), ..base })
+        danger_picked: v.style(ui.Style { bg: .Some(ink(danger_bg)), hover_bg: .Some(ink(danger_hover)), pressed_bg: .Some(ink(danger_hover)), ..base })
+        highlighted: v.style(ui.Style { bg: .Some(ink(t.default)), ..base })
+        heading: v.style(label_style(t.muted, t.font_xs, ui.FACE_SEMIBOLD))
+        picked: v.style(ui.Style { bg: .Some(ink(picked_bg)), hover_bg: .Some(ink(picked_hover)), ..base })
+        disabled: v.style(ui.Style { opacity: t.disabled_opacity })
+        title: v.style(cap_label_style(t.foreground, t.font_sm, ui.FACE_MEDIUM))
+        danger_title: v.style(cap_label_style(t.soft_foreground(.Danger), t.font_sm, ui.FACE_MEDIUM))
+        detail: v.style(label_style(t.muted, t.font_xs, ui.FACE_REGULAR))
+        selected_detail: v.style(label_style(if t.is_dark() { t.muted } else { poraui.core.mix_oklab(t.muted, t.foreground, 0.35) }, t.font_xs, ui.FACE_REGULAR))
+        hint: v.style(label_style(t.muted, t.font_xs, ui.FACE_MEDIUM))
+        selected: v.style(cap_label_style(t.soft_foreground(.Accent), t.font_sm, ui.FACE_MEDIUM))
+    }
+}
+
+priv fn inset_focus_ring<Msg>(mut v: ui.View<Msg>, ring: ui.StyleId, inset: ui.Insets) {
+    v.row("inset", ui.Box { h: .Fill, pad: inset }) { mut v =>
+        v.decorative()
+        v.rect("focus", ui.Box { h: .Fill, style: ring })
+    }
+}
+
+priv struct Projection {
+    height: f32
+    stride: f32
+    offset: f32
+    max: f32
+    at: ui.ListAt
+}
+
+priv fn project_at(c: Collection, spec: ListBox, raw_offset: f32) -> Projection {
+    let n = c.len()
+    let stride = if spec.row_height.is_finite() { std.f32.clamp(spec.row_height, 24.0, 256.0) } else { 40.0 }
+    let count = std.num.max(1u64, std.num.min(spec.rows, n))
+    let max = (n - std.num.min(n, count)).to_f32() * stride
+    let offset = std.f32.clamp(raw_offset, 0.0, max)
+    let anchor = std.num.min(n, (offset / stride).to_u64())
+    let first = if anchor > 0 { anchor - 1 } else { 0 }
+    let end = std.num.min(n, anchor + count + 2)
+    let at = ui.ListAt { first, end, anchor, top: anchor.to_f32() * stride - offset, sticky: .None, count: n }
+    Projection { height: count.to_f32() * stride, stride, offset, max, at }
+}
+
+priv fn project(c: Collection, spec: ListBox) -> Projection { project_at(c, spec, c.offset) }
+
+priv fn reveal(p: Projection, position: u64) -> f32 {
+    let start = position.to_f32() * p.stride
+    let end = start + p.stride
+    if start < p.offset { start } else if end > p.offset + p.height { end - p.height } else { p.offset }
+}
+
+priv fn navigate(c: Collection, p: Projection, parent: ui.Id, from: u64, key: ui.KeyIn, follow: bool) -> Option<ListEvent> {
+    let n = c.len()
+    if n == 0 { return .None }
+    let back = key == .Up || key == .Left || key == .End || key == .PageUp
+    let page = std.num.max(1u64, (p.height / p.stride).to_u64())
+    let i = match key {
+        .Home => 0u64, .End => n - 1
+        .PageUp => if from > page { from - page } else { 0 }
+        .PageDown => std.num.min(n - 1, from + page)
+        .Up => if from == 0 { n - 1 } else { from - 1 }
+        .Left => if from == 0 { n - 1 } else { from - 1 }
+        .Down => (from + 1) % n
+        .Right => (from + 1) % n
+        _ => return .None
+    }
+    for _ in 0..n {
+        let source = c.visible[i]
+        if !c.items[source].disabled {
+            return .Some(.Navigate { index: source, target: parent.index(source), offset: reveal(p, i), follow })
+        }
+        i = if back { if i == 0 { n - 1 } else { i - 1 } } else { (i + 1) % n }
+    }
+    .None
+}
+
+// Points a row needs before its second line can wrap instead of being shortened.
+priv const WRAPPED_ROW: f32 = 60.0
+
+priv fn row_content<Msg>(mut v: ui.View<Msg>, item: Item, styles: RowStyles, t: poraui.theme.Theme, picked: bool, marks: bool, stride: f32) {
+    if item.icon is .Some(icon) { pora_icon(mut v, "icon", icon, 16.0, if item.danger { t.danger } else { t.muted }, "") }
+    v.col("body", ui.Box { gap: 2.0 }) { mut v =>
+        let title_style = if item.danger { styles.danger_title } else if picked { styles.selected } else { styles.title }
+        v.text_box("label", item.label, .Fill, .Hug, title_style)
+        // Inter's own line height, so a short detail sits where it would without a fixed box.
+        let tall: ui.Sizing = if stride < WRAPPED_ROW { .Fixed(t.font_xs * 1.21) } else { .Hug }
+        if !item.detail.is_empty() { v.text_box("detail", item.detail, .Fill, tall, if picked && !item.danger { styles.selected_detail } else { styles.detail }) }
+    }
+    if !item.hint.is_empty() { v.text("hint", item.hint, styles.hint) }
+    if picked && marks { pora_icon(mut v, "tick", .Check, 16.0, if item.danger { t.danger } else { t.accent }, "") }
+}
+
+priv fn row_window<Msg>(
+    mut v: ui.View<Msg>, c: Collection, t: poraui.theme.Theme, spec: ListBox, p: Projection, columns: [TableColumn], send: (ListEvent) -> Msg
+) {
+    let is_table = columns.len() > 0
+    let styles = row_styles(mut v, t, spec.surface, is_table)
+    let badges = table_styles(mut v, t, is_table)
+    if c.len() == 0 {
+        v.row("empty", ui.Box { h: .Fixed(p.height), justify: .Center, align: .Center }) { mut v =>
+            v.text("hint", "No results", styles.detail)
+        }
+        return
+    }
+    let item_r = item_corner_radius(t, spec.surface, is_table)
+    v.list("rows", ui.Box { h: .Fixed(p.height), style: v.style(ui.Style { clip_children: true, snap_children: true }) }, p.at) { mut v =>
+        let parent = v.scope_id()
+        // A Blood focus ring requires a concrete ID. Bind the last focused source once,
+        // outside the visible-row loop, so arbitrary scrolling never interns a style per row.
+        let highlighted: Option<u64> = if c.current.is_some() { c.current }
+            else if c.first_enabled is .Some(at) { Option.Some(c.visible[at]) } else { .None }
+        let ring = if c.focus_row is .Some(index) {
+            v.style(ui.Style { radius: std.f32.max(0.0, item_r - 4.0), focus_for: parent.index(index) })
+        } else { ui.StyleId.none() }
+        let line = ui.Box {
+            h: if is_table { .Fixed(p.stride) } else { .Fill }
+            pad: if is_table { ui.Insets.all(0.0) } else { ui.Insets.xy(10.0, 0.0) }
+            align: .Center
+            gap: if is_table { t.border_width } else { 8.0 }
+        }
+        let row_gap = ui.Insets.xy(0.0, 2.0)
+        let focus_inset = if is_table { ui.Insets.all(4.0) } else { ui.Insets.xy(4.0, 2.0) }
+        for i in p.at.first..p.at.end {
+            let source = c.visible[i]
+            let row = c.items[source]
+            if row.heading {
+                v.row_ix(source, ui.Box { h: .Fixed(p.stride), pad: ui.Insets.xy(10.0, 0.0), align: .Center }) { mut v =>
+                    v.text("section", row.label, styles.heading)
+                    v.describe_heading()
+                }
+                continue
+            }
+            let picked = c.selected.contains(row.key)
+            let cursor = spec.highlight_active && highlighted == .Some(source)
+            let disabled = spec.disabled || row.disabled
+            let style = if disabled { styles.disabled }
+                else if picked { if row.danger { styles.danger_picked } else { styles.picked } }
+                else if cursor { styles.highlighted }
+                else if row.danger { styles.danger_normal }
+                else { styles.normal }
+            let layout = ui.Box { style, ..line }
+            let focused = !disabled && c.focus_row == .Some(source)
+            if !is_table {
+                // Keep constant-height stride for virtualization while giving items PoraUI's 4pt gap (2pt top + 2pt bottom).
+                v.stack_ix(source, ui.Box { h: .Fixed(p.stride), pad: row_gap }) { mut v =>
+                    v.row("line", layout) { mut v =>
+                        row_content(mut v, row, styles, t, picked, spec.checkmarks, p.stride)
+                    }
+                    if focused { inset_focus_ring(mut v, ring, focus_inset) }
+                }
+            } else if focused {
+                // Blood expands its native ring by 3.5 pt. An inset guide keeps each edge
+                // inside the viewport, including the first and last visible rows.
+                v.stack_ix(source, ui.Box { h: .Fixed(p.stride) }) { mut v =>
+                    v.row("line", layout) { mut v =>
+                        table_cells(mut v, row, styles, columns, badges, picked)
+                    }
+                    inset_focus_ring(mut v, ring, focus_inset)
+                }
+            } else {
+                v.row_ix(source, layout) { mut v =>
+                    table_cells(mut v, row, styles, columns, badges, picked)
+                }
+            }
+            if !disabled && c.mode != .None { v.on_click(send(.Pick(source))) }
+            if !spec.disabled && (p.max > 0.0 || (!row.disabled && c.mode != .None)) {
+                v.on_input { move e =>
+                    if e.kind is .Focus && !row.disabled && c.focus_row != .Some(source) {
+                        return .Send(send(.Focus { index: source }))
+                    }
+                    if e.kind is .Wheel { dy, precise, .. } {
+                        let next = std.f32.clamp(c.offset + dy, 0.0, p.max)
+                        if next != c.offset {
+                            let smooth = !precise && dy.abs() <= p.height
+                            return .Send(send(.Scroll { offset: next, smooth }))
+                        }
+                    }
+                    if e.kind is .Key { key, .. } {
+                        if !row.disabled {
+                            if navigate(c, p, parent, i, key, spec.follow_focus) is .Some(next) { return .Send(send(next)) }
+                        }
+                    }
+                    .Pass
+                }
+            }
+            let flags = disabled_flag(disabled) | (if c.mode == .None { 0u8 } else { ui.SELECTABLE }) | (if picked { ui.SELECTED } else { 0u8 })
+            v.describe(flags, row.label)
+        }
+    }
+}
+
+@derive(Eq, Hash)
+priv struct ListStamp {
+    caller: u64
+    theme: u64
+    data: u64
+    selected: u64
+    cursor: Option<u64>
+    ring: Option<u64>
+    offset: f32
+    mode: poraui.core.SelectionMode
+    height: f32
+    stride: f32
+    disabled: bool
+    checkmarks: bool
+    follow: bool
+    highlight: bool
+    surface: bool
+}
+
+priv fn collection_view<Msg: std.Clone>(
+    mut v: ui.View<Msg>, key: str, c: Collection, t: poraui.theme.Theme, spec: ListBox, columns: [TableColumn], send: (ListEvent) -> Msg
+) {
+    let raw_p = project(c, spec)
+    let smooth_active = t.scroll_behavior == .Smooth && c.smooth_scroll && continuous(v)
+    let vis_offset = if smooth_active { v.spring("scroll", raw_p.offset, motion.GLIDE) } else { raw_p.offset }
+    let p = if smooth_active && vis_offset != raw_p.offset { project_at(c, spec, vis_offset) } else { raw_p }
+    let base = if spec.surface { elevated(t, t.surface, t.capped(2.5 * t.radius), false) } else { ui.Style {} }
+    let layout = ui.Box { w: spec.width, pad: ui.Insets.all(if spec.surface { 6.0 } else { 0.0 }), style: v.style(base) }
+    if spec.revision is .Some(revision) {
+        let stamp = ListStamp { caller: revision, theme: t.hash(), data: c.revision, selected: c.selected.revision(),
+            cursor: if spec.highlight_active { c.current } else { .None }, ring: c.focus_row, offset: p.offset,
+            mode: c.mode, height: p.height, stride: p.stride, disabled: spec.disabled, checkmarks: spec.checkmarks,
+            follow: spec.follow_focus, highlight: spec.highlight_active, surface: spec.surface }.hash()
+        let _ = stamp
+        v.col(key, layout) { mut v => row_window(mut v, c, t, spec, p, columns, send) }
+    } else {
+        v.col(key, layout) { mut v => row_window(mut v, c, t, spec, p, columns, send) }
+    }
+
+}
+
+/// Render a virtualized, selectable list. Route events to Collection.apply.
+pub fn list_box<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, c: Collection, t: poraui.theme.Theme, spec: ListBox, send: (ListEvent) -> Msg) {
+    collection_view(mut v, key, c, t, spec, [], send)
+}

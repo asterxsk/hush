@@ -1,0 +1,327 @@
+/// Scale, curve and label math for charts. Everything here is pure and allocation-free when warm.
+namespace poraui.core
+
+/// How chart axes, tooltips and summaries spell a value.
+@derive(Copy, Eq, Hash, Show, std.Name)
+pub enum ChartFormat {
+    /// Up to three significant digits with K, M, B and T suffixes.
+    Compact
+    /// Grouped thousands with up to two decimals.
+    Decimal
+    /// A fraction shown as a percentage: 0.42 reads 42%.
+    Percent
+    /// Compact US dollars.
+    Currency
+    /// Grouped thousands with exactly this many decimals, up to six: 1,204.50.
+    Fixed { places: u8 }
+}
+
+/// Path between neighboring points.
+@derive(Copy, Eq, Hash, Show, std.Name)
+pub enum ChartCurve {
+    /// Monotone cubic. It never overshoots a data point.
+    Smooth
+    /// Straight segments.
+    Linear
+    /// Level steps that change halfway between two points, for values that switch instead of drift.
+    Step
+}
+
+/// A value axis whose ends and gridlines land on round numbers.
+@derive(Copy, Eq, Show)
+pub struct ChartScale {
+    /// Bottom of the axis.
+    pub lo: f64 = 0.0
+    /// Top of the axis, always above lo.
+    pub hi: f64 = 1.0
+    /// Distance between gridlines.
+    pub step: f64 = 0.25
+}
+
+priv fn power_of_ten(exponent: i64) -> f64 {
+    let n = std.num.clamp(exponent, -308i64, 308i64)
+    let result: f64 = 1.0
+    let base: f64 = 10.0
+    let k = n.abs().to_u64()
+    while k > 0 {
+        if k % 2 == 1 { result *= base }
+        k /= 2
+        if k > 0 { base *= base }
+    }
+    if n < 0 { 1.0 / result } else { result }
+}
+
+priv fn magnitude(x: f64) -> i64 {
+    // log10 can land a hair below an exact power, so settle it against the real one.
+    let e = std.f64.floor(std.f64.log10(x)).to_i64()
+    if e < 308 && x >= power_of_ten(e + 1) { e + 1 } else if e > -308 && x < power_of_ten(e) { e - 1 } else { e }
+}
+
+priv fn nice_step(span: f64, count: u64) -> f64 {
+    let raw = span / std.num.max(1, count).to_f64()
+    let unit = power_of_ten(magnitude(raw))
+    let ratio = raw / unit
+    unit * (if ratio <= 1.0 { 1.0 } else if ratio <= 2.0 { 2.0 } else if ratio <= 2.5 { 2.5 } else if ratio <= 5.0 { 5.0 } else { 10.0 })
+}
+
+/// Widen a data range to round ends with about count gridline intervals. An empty, reversed or
+/// non-finite range falls back to one that can still be drawn.
+pub fn ChartScale.nice(lo: f64, hi: f64, count: u64) -> ChartScale {
+    // Leave headroom so hi - lo cannot overflow.
+    let bound: f64 = 1.0e300
+    let a = if lo.is_finite() { std.f64.clamp(lo, -bound, bound) } else { 0.0 }
+    let b = if hi.is_finite() { std.f64.clamp(hi, -bound, bound) } else { 1.0 }
+    if b < a {
+        let c = a
+        a = b
+        b = c
+    }
+    // Below this the difference is rounding noise and would print identical tick labels.
+    let floor = std.f64.max(1.0e-300, std.f64.max(a.abs(), b.abs()) * 1.0e-12)
+    if b - a <= floor {
+        if a == 0.0 { return ChartScale {} }
+        let pad = a.abs() * 0.5
+        if a > 0.0 { a = a - pad } else { b = b + pad }
+        if a > 0.0 { b = b + pad } else { a = a - pad }
+    }
+    let step = nice_step(b - a, count)
+    let start = std.f64.floor(a / step + 1.0e-9) * step
+    let end = std.f64.ceil(b / step - 1.0e-9) * step
+    ChartScale { lo: start, hi: if end > start { end } else { start + step }, step }
+}
+
+/// Keep the gridlines but end the axis exactly at min or max. Bounds that leave no room, or are not
+/// finite, are ignored.
+pub fn ChartScale.within(s: ChartScale, min: Option<f64>, max: Option<f64>) -> ChartScale {
+    let lo = if min is .Some(x) && x.is_finite() { x } else { s.lo }
+    let hi = if max is .Some(x) && x.is_finite() { x } else { s.hi }
+    if lo < hi && (hi - lo).is_finite() { ChartScale { lo, hi, step: s.step } } else { s }
+}
+
+// Steps from zero to the first gridline inside the axis. A quotient within rounding noise of a whole
+// step is that step.
+priv fn ChartScale.first(s: ChartScale) -> f64 {
+    let q = s.lo / s.step
+    let whole = std.f64.round(q)
+    if (q - whole).abs() <= std.f64.max(1.0e-6, q.abs() * 4.0e-16) { whole } else { std.f64.ceil(q) }
+}
+
+/// Number of gridlines inside the axis, counting an end that falls on one.
+pub fn ChartScale.ticks(s: ChartScale) -> u64 {
+    let q = s.hi / s.step
+    let whole = std.f64.round(q)
+    let last = if (q - whole).abs() <= std.f64.max(1.0e-6, q.abs() * 4.0e-16) { whole } else { std.f64.floor(q) }
+    let n = last - s.first()
+    if !(n >= 0.0) || n > 64.0 { return 0 }
+    n.to_u64() + 1
+}
+
+/// Value of one gridline, counted from the bottom. Zero is exact.
+pub fn ChartScale.tick(s: ChartScale, index: u64) -> f64 {
+    let x = s.first() + index.to_f64()
+    if x == 0.0 { 0.0 } else { x * s.step }
+}
+
+/// Position in the axis, zero at lo and one at hi. Out-of-range values extrapolate.
+pub fn ChartScale.ratio(s: ChartScale, value: f64) -> f32 {
+    let span = s.hi - s.lo
+    if !(span > 0.0) || !value.is_finite() { return 0.0 }
+    ((value - s.lo) / span).to_f32()
+}
+
+/// Nearest of count evenly spaced points to a pixel offset. The first is at 0 and the last at width.
+pub fn chart_nearest(x: f32, width: f32, count: u64) -> u64 {
+    if count < 2 || !(width > 0.0) || !x.is_finite() { return 0 }
+    let last = (count - 1).to_f32()
+    std.f32.round(unit(x / width) * last).to_u64()
+}
+
+/// Which of count equal bands holds a pixel offset. Offsets outside clamp to an end band.
+pub fn chart_band(x: f32, width: f32, count: u64) -> u64 {
+    if count < 2 || !(width > 0.0) || !x.is_finite() { return 0 }
+    std.num.min(count - 1, std.f32.floor(unit(x / width) * count.to_f32()).to_u64())
+}
+
+/// Tangent at the middle of three evenly spaced points that keeps a cubic monotone (Fritsch-Carlson).
+/// A local extremum is flat, so the curve never rises above its data.
+pub fn chart_tangent(before: f32, at: f32, after: f32, dx: f32) -> f32 {
+    let a = (at - before) / dx
+    let b = (after - at) / dx
+    if !(a * b > 0.0) { return 0.0 }
+    let limit = std.f32.min(2.0 * std.f32.min(a.abs(), b.abs()), (a + b).abs() * 0.5)
+    if a > 0.0 { limit } else { -limit }
+}
+
+/// Tangent at an end point, given the segment slope and the tangent at its other end.
+pub fn chart_end_tangent(slope: f32, other: f32) -> f32 {
+    let m = (3.0 * slope - other) * 0.5
+    if !(m * slope > 0.0) { return 0.0 }
+    let limit = 3.0 * slope.abs()
+    if m.abs() > limit { if m > 0.0 { limit } else { -limit } } else { m }
+}
+
+/// Evaluate a cubic Hermite segment at t between two heights and their tangents.
+pub fn chart_hermite(y0: f32, m0: f32, y1: f32, m1: f32, dx: f32, t: f32) -> f32 {
+    let t2 = t * t
+    let t3 = t2 * t
+    (2.0 * t3 - 3.0 * t2 + 1.0) * y0 + (t3 - 2.0 * t2 + t) * dx * m0
+        + (3.0 * t2 - 2.0 * t3) * y1 + (t3 - t2) * dx * m1
+}
+
+/// Slope of the same Hermite segment at t.
+pub fn chart_hermite_slope(y0: f32, m0: f32, y1: f32, m1: f32, dx: f32, t: f32) -> f32 {
+    let t2 = t * t
+    (6.0 * t2 - 6.0 * t) * (y0 - y1) / dx + (3.0 * t2 - 4.0 * t + 1.0) * m0 + (3.0 * t2 - 2.0 * t) * m1
+}
+
+// The mask only proves to the compiler that a digit is ASCII.
+priv fn push_numeral(mut out: str, digit: u64) { out.push_byte(((digit % 10).to_u8() + '0') & 127) }
+
+priv fn push_whole(mut out: str, value: u64, grouped: bool) {
+    let digits: [u64; 20] = [0u64; 20]
+    let n: u64 = 0
+    let x = value
+    loop {
+        digits[n] = x % 10
+        n += 1
+        x /= 10
+        if x == 0 { break () }
+    }
+    for i in 0..n {
+        let left = n - i
+        if grouped && i > 0 && left % 3 == 0 { out.push_byte(',') }
+        push_numeral(mut out, digits[left - 1])
+    }
+}
+
+// Round to `places` decimals (at most two) and drop trailing zeros.
+priv fn push_places(mut out: str, value: f64, places: u64, grouped: bool) {
+    let scale: u64 = if places == 0 { 1 } else if places == 1 { 10 } else { 100 }
+    let n = std.f64.round(value * scale.to_f64()).to_u64()
+    push_whole(mut out, n / scale, grouped)
+    let rest = n % scale
+    if rest == 0 { return }
+    out.push_byte('.')
+    if scale == 10 {
+        push_numeral(mut out, rest)
+        return
+    }
+    push_numeral(mut out, rest / 10)
+    if rest % 10 != 0 { push_numeral(mut out, rest) }
+}
+
+priv fn push_small(mut out: str, value: f64) {
+    // Two significant digits below 0.1, for axes such as error rates.
+    let places = std.num.min(12, (1 - magnitude(value)).to_u64())
+    let n = std.f64.round(value * power_of_ten(places.to_i64())).to_u64()
+    if n == 0 {
+        out.push_byte('0')
+        return
+    }
+    let digits = places
+    while n % 10 == 0 {
+        n /= 10
+        digits -= 1
+    }
+    out.push("0.")
+    let width: u64 = if n >= 100 { 3 } else if n >= 10 { 2 } else { 1 }
+    for _ in width..digits { out.push_byte('0') }
+    push_whole(mut out, n, false)
+}
+
+priv fn push_compact(mut out: str, value: f64) {
+    if value == 0.0 {
+        out.push_byte('0')
+        return
+    }
+    if value < 0.0995 {
+        push_small(mut out, value)
+        return
+    }
+    let x = value
+    let tier: u64 = 0
+    while tier < 4 && x >= 999.5 {
+        x /= 1000.0
+        tier += 1
+    }
+    if x >= 999.5 {
+        // Past a quadrillion, fall back to an exponent instead of an unbounded label.
+        let e = magnitude(value)
+        push_places(mut out, value / power_of_ten(e), 1, false)
+        out.push_byte('e')
+        push_whole(mut out, e.to_u64(), false)
+        return
+    }
+    push_places(mut out, x, if x >= 99.95 { 0 } else if x >= 9.995 { 1 } else { 2 }, false)
+    match tier { 1 => out.push_byte('K'), 2 => out.push_byte('M'), 3 => out.push_byte('B'), 4 => out.push_byte('T'), _ => () }
+}
+
+// Exactly `places` decimals, or compact once the digits no longer fit a label.
+priv fn push_exact(mut out: str, value: f64, places: u8) {
+    let count = std.num.min(6, places.to_u64())
+    let scale = power_of_ten(count.to_i64())
+    if value * scale >= 1.0e15 {
+        push_compact(mut out, value)
+        return
+    }
+    let n = std.f64.round(value * scale).to_u64()
+    let unit = scale.to_u64()
+    push_whole(mut out, n / unit, true)
+    if count == 0 { return }
+    out.push_byte('.')
+    let place = unit / 10
+    while place > 0 {
+        push_numeral(mut out, n / place)
+        place /= 10
+    }
+}
+
+// `size` is never negative. The sign goes in front of any prefix.
+priv fn ChartFormat.push(f: ChartFormat, mut out: str, size: f64) {
+    match f {
+        .Compact => push_compact(mut out, size)
+        .Currency => {
+            out.push_byte('$')
+            push_compact(mut out, size)
+        }
+        .Decimal => if size >= 1.0e12 || (size > 0.0 && size < 0.005) { push_compact(mut out, size) } else { push_places(mut out, size, 2, true) }
+        .Percent => {
+            if size >= 1.0e6 || (size > 0.0 && size < 0.05) { push_compact(mut out, size) } else { push_places(mut out, size, 1, true) }
+            out.push_byte('%')
+        }
+        .Fixed { places } => push_exact(mut out, size, places)
+    }
+}
+
+// Blood keeps this many bytes inline.
+priv const LABEL_BYTES: u64 = 23
+
+/// Spell a value in at most 23 bytes, which Blood keeps inline, so a warm label never allocates.
+/// A missing value reads as an en dash.
+pub fn ChartFormat.text(f: ChartFormat, value: f64) -> str { f.text_with(value, "", "") }
+
+/// Spell a value between a prefix and a suffix, such as a currency sign or a unit. A minus sign goes
+/// first. A number too long to share 23 bytes with its unit turns compact.
+pub fn ChartFormat.text_with(f: ChartFormat, value: f64, prefix: str, suffix: str) -> str {
+    let out = ""
+    if !value.is_finite() {
+        out.push("–")
+        return move out
+    }
+    // Clamp the shifted value, since a finite fraction can exceed the range as a percentage.
+    let x = if f == .Percent { std.f64.clamp(value * 100.0, -1.0e308, 1.0e308) } else { value }
+    let size = x.abs()
+    let minus = x < 0.0 && size >= 1.0e-12
+    let number = ""
+    f.push(mut number, size)
+    let room = LABEL_BYTES - (if minus { 1 } else { 0 })
+    if prefix.len() + number.len() + suffix.len() > room && (f == .Decimal || f is .Fixed { .. }) {
+        number = ""
+        push_compact(mut number, size)
+    }
+    if minus { out.push_byte('-') }
+    out.push(prefix)
+    out.push(number)
+    out.push(suffix)
+    move out
+}

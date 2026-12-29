@@ -1,0 +1,117 @@
+/// Device-independent Lucide strokes. The read-only table lives in the pure theme package.
+namespace poraui
+
+priv fn coordinate(data: str, i: u64, scale: f32) -> f32 {
+    let n = (data.byte(i).to_u32() - 48) * 64 + (data.byte(i + 1).to_u32() - 48)
+    (n.to_f32() * (1.0 / 128.0) - 4.0) * scale
+}
+
+priv fn point(data: str, i: u64, scale: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(coordinate(data, i, scale), coordinate(data, i + 2, scale))
+}
+
+@inline
+priv fn rot_sincos(degrees: f32) -> (f32, f32) {
+    if !degrees.is_finite() { return (0.0, 1.0) }
+    let norm = std.f32.rem_euclid(degrees, 360.0)
+    if norm == 0.0 { return (0.0, 1.0) }
+    if norm == 90.0 { return (1.0, 0.0) }
+    if norm == 180.0 { return (0.0, -1.0) }
+    if norm == 270.0 { return (-1.0, 0.0) }
+    std.f32.sin_cos(norm * (std.f32.PI / 180.0))
+}
+
+@inline
+priv fn rot_pt(p: ui.canvas.Pt, center: f32, sin_a: f32, cos_a: f32) -> ui.canvas.Pt {
+    if sin_a == 0.0 && cos_a == 1.0 { return p }
+    let dx = p.x - center
+    let dy = p.y - center
+    ui.canvas.Pt.new(center + dx * cos_a - dy * sin_a, center + dx * sin_a + dy * cos_a)
+}
+
+priv fn emit_path_rotated(mut ctx: ui.canvas.Ctx, stream: str, scale: f32, center: f32, sin_a: f32, cos_a: f32, stroke: ui.canvas.StrokeStyle) {
+    let i: u64 = 0
+    while i < stream.len() {
+        let op = stream.byte(i)
+        i += 1
+        let p = rot_pt(point(stream, i, scale), center, sin_a, cos_a)
+        i += 4
+        if op == 'O' {
+            ctx.arc(p, coordinate(stream, i, scale), 0.0, std.f32.TAU, stroke)
+            i += 2
+        } else {
+            let b = rot_pt(point(stream, i, scale), center, sin_a, cos_a)
+            i += 4
+            if op == 'L' {
+                ctx.line(p, b, stroke)
+            } else {
+                let c = rot_pt(point(stream, i, scale), center, sin_a, cos_a)
+                i += 4
+                if op == 'Q' {
+                    ctx.quad_bezier(p, b, c, stroke)
+                } else {
+                    let d = rot_pt(point(stream, i, scale), center, sin_a, cos_a)
+                    ctx.cubic_bezier(p, b, c, d, stroke)
+                    i += 4
+                }
+            }
+        }
+    }
+}
+
+/// Draw Lucide rotated clockwise around its center in canvas coordinates without heap allocations.
+pub fn paint_icon_rotated(mut ctx: ui.canvas.Ctx, name: poraui.theme.IconName, size: f32, tint: poraui.core.RgbaColor, degrees: f32) {
+    let scale = size / 24.0
+    let center = size * 0.5
+    let (sin_a, cos_a) = rot_sincos(degrees)
+    let stroke = ui.canvas.StrokeStyle { width: 2.0 * scale, ink: ink(tint), caps: ui.CAP_ROUND }
+    name.with_path { stream => emit_path_rotated(mut ctx, stream, scale, center, sin_a, cos_a, stroke) }
+}
+
+/// Draw Lucide into an existing canvas without a texture, a font or a per-frame SVG parser.
+pub fn paint_icon(mut ctx: ui.canvas.Ctx, name: poraui.theme.IconName, size: f32, tint: poraui.core.RgbaColor) {
+    paint_icon_rotated(mut ctx, name, size, tint, 0.0)
+}
+
+/// Emit a square Lucide glyph. Pass an empty label only for a decorative glyph in a named control.
+pub fn pora_icon<Msg>(mut v: ui.View<Msg>, key: str, name: poraui.theme.IconName, size: f32, tint: poraui.core.RgbaColor, label: str) {
+    let side = if size.is_finite() { std.f32.clamp(size, 1.0, 2048.0) } else { 16.0 }
+    if label.is_empty() {
+        v.canvas_static(key, ui.Size { w: side, h: side }) { mut ctx => paint_icon(mut ctx, name, side, tint) }
+    } else {
+        // The native accessibility tree omits standalone canvas nodes.
+        v.stack(key, ui.Box { w: .Fixed(side), h: .Fixed(side) }) { mut v =>
+            v.canvas_static("vector", ui.Size { w: side, h: side }) { mut ctx => paint_icon(mut ctx, name, side, tint) }
+        }
+        v.describe(ui.READ_ONLY, label)
+    }
+}
+
+/// Emit a square Lucide glyph rotated clockwise by degrees around its center.
+/// Use this instead of ui.Style.rotation so rotation renders identically on GPU backends that disable node rotation.
+/// Pass an empty label only for a decorative glyph in a named control.
+pub fn pora_icon_rotated<Msg>(mut v: ui.View<Msg>, key: str, name: poraui.theme.IconName, size: f32, tint: poraui.core.RgbaColor, degrees: f32, label: str) {
+    let side = if size.is_finite() { std.f32.clamp(size, 1.0, 2048.0) } else { 16.0 }
+    if label.is_empty() {
+        v.canvas_static(key, ui.Size { w: side, h: side }) { mut ctx => paint_icon_rotated(mut ctx, name, side, tint, degrees) }
+    } else {
+        v.stack(key, ui.Box { w: .Fixed(side), h: .Fixed(side) }) { mut v =>
+            v.canvas_static("vector", ui.Size { w: side, h: side }) { mut ctx => paint_icon_rotated(mut ctx, name, side, tint, degrees) }
+        }
+        v.describe(ui.READ_ONLY, label)
+    }
+}
+
+/// Rasterize the original SVG with pkg/svg for export or a cached window texture.
+pub fn raster_icon(name: poraui.theme.IconName, side_px: u64, tint: poraui.core.RgbaColor) -> svg.Surface fails { svg.Error } {
+    let source = name.svg().replace("currentColor", "#${std.text.fmt_hex_u64((tint.packed() >> 8).to_u64(), 6)}")
+    let surface = svg.render(source, side_px, side_px)?
+    if tint.a < 1.0 {
+        let alpha = poraui.core.unit(tint.a)
+        for i in 0..surface.pixels.len() / 4 {
+            let at = i * 4 + 3
+            surface.pixels[at] = std.f32.round(surface.pixels[at].to_f32() * alpha).to_u8()
+        }
+    }
+    move surface
+}

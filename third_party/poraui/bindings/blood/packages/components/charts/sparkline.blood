@@ -1,0 +1,80 @@
+/// Word-sized trend without axes or input.
+namespace poraui
+
+/// Sparkline options.
+@derive(Copy)
+pub struct Sparkline {
+    /// Width in points, default 120. Narrower containers shrink it.
+    pub width: f32 = 120.0
+    /// Grow to the container's full width instead of stopping at width, off by default.
+    pub stretch: bool = false
+    /// Height in points, default 32.
+    pub height: f32 = 32.0
+    /// Path between points, default Smooth.
+    pub curve: poraui.core.ChartCurve = .Smooth
+    /// Semantic color. None by default, which follows the theme's first chart color.
+    pub color: Option<poraui.core.Color> = .None
+    /// Wash the area under the line, on by default.
+    pub fill: bool = true
+    /// Mark the latest value, on by default.
+    pub endpoint: bool = true
+    /// Draw in once and glide between data updates, on by default. Reduced motion skips both.
+    pub animate: bool = true
+    /// Color behind the sparkline, used for the endpoint's ring. Defaults to the theme's surface.
+    pub ground: Option<poraui.core.RgbaColor> = .None
+}
+
+/// The first series as a read-only trend scaled to its own range. Assistive technology hears the
+/// label and a summary, so pair it with the number it explains.
+pub fn sparkline<Msg>(mut v: ui.View<Msg>, key: str, label: str, data: ChartData, t: poraui.theme.Theme, spec: Sparkline) {
+    let w = chart_width(mut v, spec.width, spec.stretch, 120.0, 16.0)
+    let h = sane(spec.height, 32.0, 8.0)
+    let rtl = v.rtl()
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { direction: .LeftToRight }) }) { mut v =>
+        let range: Option<(f64, f64)> = if data.series() == 0 { .None } else { sparkline_range(data) }
+        let (lo, hi) = range ?? (0.0, 1.0)
+        // Keep the round caps and the endpoint's ring inside the box.
+        let pad: f32 = if spec.endpoint { 5.0 } else { 2.0 }
+        let g = Plot {
+            w, h, left: pad, top: pad, iw: std.f32.max(1.0, w - pad * 2.0), ih: std.f32.max(1.0, h - pad * 2.0), count: data.len(), rtl
+            floor: .Some(h - pad), smooth: spec.curve == .Smooth, step: spec.curve == .Step, ground: spec.ground ?? t.surface, phase: morph_phase(mut v, data, spec.animate)
+            lo: axis_end(mut v, "lo", lo), hi: axis_end(mut v, "hi", hi)
+        }
+        let enter = entrance(mut v, "enter", spec.animate, motion.DRIFT)
+        if range.is_some() {
+            let c = if spec.color is .Some(role) { range_fill(t, role) } else { series_color(data, t, 0) }
+            let path = plot_path(g, data, 0)
+            if spec.fill {
+                paint_area(mut v, data, g, path, 0, t.chart_wash(c), Wash { near: 0.0, far: if t.is_dark() { 0.2 } else { 0.28 }, zero: h - pad, reach: g.ih }, enter)
+            }
+            paint_line(mut v, data, g, path, 0, c, 1.75, enter)
+            if spec.endpoint { paint_endpoint(mut v, data, g, c, enter) }
+        }
+    }
+    let out: [u8; 512] = [0u8; 512]
+    let at: u64 = 0
+    // The label always fits or stands alone. A summary too long for the buffer is left out whole.
+    if !label.is_empty() && push_clipped(mut out, mut at, label) && push_clipped(mut out, mut at, ". ") && push_clipped(mut out, mut at, data.summary) {
+        v.describe_bytes(ui.READ_ONLY, out[0..at])
+    } else { v.describe(ui.READ_ONLY, if label.is_empty() { data.summary } else { label }) }
+}
+
+priv fn sparkline_range(data: ChartData) -> Option<(f64, f64)> {
+    let lo = std.f64.INFINITY
+    let hi = -std.f64.INFINITY
+    for x in data.columns[0].now {
+        if !x.is_finite() { continue }
+        lo = std.f64.min(lo, x)
+        hi = std.f64.max(hi, x)
+    }
+    if lo > hi { return .None }
+    // Center a flat line instead of dividing by nothing.
+    if lo == hi { .Some((lo - 1.0, hi + 1.0)) } else { .Some((lo, hi)) }
+}
+
+priv fn paint_endpoint<Msg>(mut v: ui.View<Msg>, data: ChartData, g: Plot, c: poraui.core.RgbaColor, reveal: f32) {
+    let i = data.len()
+    while i > 0 && !data.columns[0].now[i - 1].is_finite() { i -= 1 }
+    if i == 0 || reveal < 0.98 { return }
+    v.canvas_static("end", ui.Size { w: g.w, h: g.h }) { mut ctx => dot(mut ctx, g, plot_x(g, i - 1), plot_edge(g, data, 0, i - 1, false), 6.0, c) }
+}

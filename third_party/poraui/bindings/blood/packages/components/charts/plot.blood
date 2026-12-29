@@ -1,0 +1,609 @@
+/// Plot geometry and painters shared by line, area, bar and sparkline charts.
+///
+/// Every number here is derived per frame from the retained [[ChartData]] and a handful of springs,
+/// so a morph, a legend toggle and an axis change can overlap without storing animated copies.
+namespace poraui
+
+priv struct Plot {
+    w: f32
+    h: f32
+    left: f32 = 0.0
+    top: f32 = 0.0
+    iw: f32
+    ih: f32
+    // Animated value axis.
+    lo: f64 = 0.0
+    hi: f64 = 1.0
+    count: u64
+    // Part of the categories on show, once zoomed in.
+    zoomed: bool = false
+    from: f32 = 0.0
+    span: f32 = 1.0
+    rtl: bool = false
+    // Categories run down the plot and values across it.
+    flip: bool = false
+    // Series that sit on top as lines. See overlay_bits.
+    over: u64 = 0
+    // Width of the names beside sideways bars.
+    names: f32 = 0.0
+    // Bars center categories in bands. Lines put the first and last on the edges.
+    bands: bool = false
+    stacked: bool = false
+    // Stacks fill the axis, and every value counts as its share of the category.
+    share: bool = false
+    // Fixed floor for fills, overriding zero.
+    floor: Option<f32> = .None
+    smooth: bool = false
+    step: bool = false
+    // The axis has a fixed end, so marks can run past it and must be cut off there.
+    cut: bool = false
+    bar_width: f32 = 24.0
+    bar_radius: f32 = 4.0
+    phase: f32 = 0.0
+    ground: poraui.core.RgbaColor
+    // How present each series is, from 0 (hidden) to 1.
+    vis: [f32; 64] = [1.0; 64]
+}
+
+// Position of a category along its axis, from 0 to 1 while it is on show.
+priv fn plot_ratio(g: Plot, index: u64) -> f32 {
+    let i = index.to_f32()
+    if g.zoomed {
+        return if g.bands { (i + 0.5 - g.from) / std.f32.max(1.0, g.span) } else { (i - g.from) / std.f32.max(1.0, g.span - 1.0) }
+    }
+    if g.bands { (i + 0.5) / std.num.max(1, g.count).to_f32() } else if g.count < 2 { 0.5 } else { i / (g.count - 1).to_f32() }
+}
+
+priv fn plot_x(g: Plot, index: u64) -> f32 {
+    let r = plot_ratio(g, index)
+    g.left + g.iw * (if g.rtl { 1.0 - r } else { r })
+}
+
+// Center of a category along its axis, whichever way that runs.
+priv fn plot_middle(g: Plot, index: u64) -> f32 { if g.flip { g.top + g.ih * plot_ratio(g, index) } else { plot_x(g, index) } }
+
+// Length of the category axis, and the share of it each category gets.
+priv fn plot_length(g: Plot) -> f32 { if g.flip { g.ih } else { g.iw } }
+
+priv fn plot_slot(g: Plot) -> f32 { plot_length(g) / (if g.zoomed { std.f32.max(1.0, g.span) } else { std.num.max(1, g.count).to_f32() }) }
+
+// Categories worth drawing. One extra on each side carries a line to the edge of the plot.
+priv fn plot_range(g: Plot) -> (u64, u64) {
+    if !g.zoomed { return (0, g.count) }
+    let first = std.f32.max(0.0, std.f32.floor(g.from) - 1.0).to_u64()
+    let last = std.num.min(g.count, (std.f32.ceil(g.from + g.span) + 1.0).to_u64())
+    (std.num.min(first, last), last)
+}
+
+// Whether a category's center is on show.
+priv fn plot_shows(g: Plot, index: u64) -> bool {
+    if !g.zoomed { return true }
+    let r = plot_ratio(g, index)
+    r >= -0.001 && r <= 1.001
+}
+
+priv fn value_ratio(g: Plot, value: f64) -> f32 {
+    let span = g.hi - g.lo
+    if !(span > 0.0) || !value.is_finite() { return 0.0 }
+    // A value can leave the axis for a moment while the axis is still catching up.
+    std.f64.clamp((value - g.lo) / span, -1.0, 2.0).to_f32()
+}
+
+priv fn plot_y(g: Plot, value: f64) -> f32 { g.top + g.ih * (1.0 - value_ratio(g, value)) }
+
+// Position of a value along its axis, whichever way that runs.
+priv fn plot_value(g: Plot, value: f64) -> f32 {
+    if !g.flip { return plot_y(g, value) }
+    let r = value_ratio(g, value)
+    g.left + g.iw * (if g.rtl { 1.0 - r } else { r })
+}
+
+// Whether a mark centered here on the value axis belongs on the plot.
+priv fn plot_holds(g: Plot, at: f32) -> bool {
+    let (low, high) = if g.flip { (g.left, g.left + g.iw) } else { (g.top, g.top + g.ih) }
+    !g.cut || (at >= low - 0.5 && at <= high + 0.5)
+}
+
+// A point from its place along the categories and along the values.
+@inline
+priv fn plot_point(g: Plot, along: f32, across: f32) -> ui.canvas.Pt { if g.flip { ui.canvas.Pt.new(across, along) } else { ui.canvas.Pt.new(along, across) } }
+
+priv fn plot_baseline(g: Plot) -> f32 {
+    if g.floor is .Some(y) { return y }
+    plot_value(g, std.f64.clamp(0.0, g.lo, std.f64.max(g.lo, g.hi)))
+}
+
+priv fn plot_index(g: Plot, x: f32, y: f32) -> u64 {
+    if !g.zoomed { return if g.bands { poraui.core.chart_band(plot_local(g, x, y), plot_length(g), g.count) } else { poraui.core.chart_nearest(plot_local(g, x, y), plot_length(g), g.count) } }
+    let at = plot_position(g, x, y)
+    let i = if g.bands { std.f32.floor(at) } else { std.f32.round(at) }
+    // Only whole categories, so hovering a sliver at the edge never moves the window.
+    let low = std.f32.ceil(g.from - WINDOW_SLACK)
+    let high = std.f32.max(low, std.f32.floor(g.from + g.span + WINDOW_SLACK) - 1.0)
+    std.num.min(g.count - 1, std.f32.clamp(i, low, high).to_u64())
+}
+
+// How far along the categories a pointer is, in points from the first one.
+priv fn plot_local(g: Plot, x: f32, y: f32) -> f32 { if g.flip { y - g.top } else if g.rtl { g.left + g.iw - x } else { x - g.left } }
+
+// Fractional category under a pointer. It stays inside the window however far the pointer strays.
+priv fn plot_position(g: Plot, x: f32, y: f32) -> f32 {
+    let local = plot_local(g, x, y)
+    let r = if plot_length(g) > 0.0 && local.is_finite() { poraui.core.unit(local / plot_length(g)) } else { 0.0 }
+    g.from + r * (if g.bands { g.span } else { std.f32.max(1.0, g.span - 1.0) })
+}
+
+/// Launch from zero on the first draw. Blood starts a new spring at its target, so seed the track
+/// first. Reduced and instant motion land at once.
+priv fn entrance<Msg>(mut v: ui.View<Msg>, name: str, animate: bool, token: motion.Token) -> f32 {
+    if !animate { return 1.0 }
+    if !v.springs.probing && continuous(v) {
+        let id = v.scope_id().child(name)
+        let known = false
+        for s in v.springs.items { if s.id == id { known = true } }
+        if !known { v.springs.items.push(ui.engine.NamedSpring { id, track: ui.motion.Track.rest(0.0) }) }
+    }
+    poraui.core.unit(v.spring(name, 1.0, token))
+}
+
+// Blood stops a spring within 0.01 of its target, which suits points and fractions. On an axis in the
+// thousands that is a long invisible tail of frames, so aim again with a tolerance that fits the trip.
+priv fn land_in_proportion<Msg>(mut v: ui.View<Msg>, name: str, aim: f32) {
+    if v.springs.probing || !continuous(v) { return }
+    let id = v.scope_id().child(name)
+    let now = v.now_ns
+    for s in mut v.springs.items {
+        if s.id != id { continue }
+        if s.before is .Some(old) && old.target() != aim {
+            let span = (aim - old.sample(now).x).abs()
+            if span > 10.0 {
+                let token = motion.REFLOW
+                s.track = old
+                s.track.retarget(aim, .Spring(if aim > old.target() { token.enter } else { token.exit }), now, span * 0.001)
+            }
+        }
+        return
+    }
+}
+
+// Spring an axis end. Values that f32 cannot hold jump instead of turning into infinity.
+priv fn axis_end<Msg>(mut v: ui.View<Msg>, name: str, target: f64) -> f64 {
+    let limit: f64 = 1.0e30
+    let aim = std.f64.clamp(target, -limit, limit).to_f32()
+    let now = v.spring(name, aim, motion.REFLOW)
+    land_in_proportion(mut v, name, aim)
+    if now == aim || target.abs() >= limit { target } else { now.to_f64() }
+}
+
+priv fn series_presence<Msg>(mut v: ui.View<Msg>, count: u64, state: ChartState, mut vis: [f32; 64]) {
+    for i in 0..std.num.min(count, CHART_LIMIT) {
+        vis[i] = poraui.core.unit(v.spring("vis$i", if state.is_visible(i) { 1.0 } else { 0.0 }, motion.REFLOW))
+    }
+}
+
+priv fn morph_phase<Msg>(mut v: ui.View<Msg>, data: ChartData, animate: bool) -> f32 {
+    let target = data.generation.to_f32()
+    if !animate { return 0.0 }
+    std.f32.min(0.0, v.spring("morph", target, motion.REFLOW) - target)
+}
+
+// One bit per series drawn as a line on top of bars or areas. Loops over every point ask this, so it
+// is worked out once per frame.
+priv fn overlay_bits(data: ChartData, share: bool) -> u64 {
+    let bits: u64 = 0
+    // A line has no share of the whole, so there it joins the stack like any other series.
+    if share { return bits }
+    for s in 0..std.num.min(CHART_LIMIT, data.series()) { if data.columns[s].line { bits = bits | (1u64 << s) } }
+    bits
+}
+
+// Such a series never joins a group or a stack.
+@inline
+priv fn is_overlay(g: Plot, series: u64) -> bool { (g.over >> series) & 1 != 0 }
+
+/// Lowest and highest visible values of the settled data between two categories, or None when nothing
+/// can be drawn. `over` marks the series that stay out of the stacks.
+priv fn chart_extent(data: ChartData, state: ChartState, stacked: bool, over: u64, from: u64, to: u64) -> Option<(f64, f64)> {
+    let lo = std.f64.INFINITY
+    let hi = -std.f64.INFINITY
+    // Which series add up, as bits, so the long loop below only tests a number.
+    let sums: u64 = 0
+    for s in 0..std.num.min(CHART_LIMIT, data.series()) {
+        if !state.is_visible(s) { continue }
+        if stacked && (over >> s) & 1 == 0 {
+            sums = sums | (1u64 << s)
+            continue
+        }
+        // Stored values are finite or NaN, and a comparison with NaN is false, so gaps skip themselves.
+        for x in data.columns[s].now[from..to] {
+            if x < lo { lo = x }
+            if x > hi { hi = x }
+        }
+    }
+    if sums != 0 {
+        for i in from..to {
+            let up: f64 = 0.0
+            let down: f64 = 0.0
+            let any = false
+            for s in 0..data.series() {
+                if (sums >> s) & 1 == 0 { continue }
+                let x = data.columns[s].now[i]
+                if x >= 0.0 {
+                    up += x
+                    any = true
+                } else if x < 0.0 {
+                    down += x
+                    any = true
+                }
+            }
+            if any {
+                if down < lo { lo = down }
+                if up > hi { hi = up }
+            }
+        }
+    }
+    if lo <= hi { .Some((lo, hi)) } else { .None }
+}
+
+// What one unit of value adds to the axis: one, or in a chart of shares the reciprocal of the whole.
+priv fn plot_weight(g: Plot, data: ChartData, index: u64) -> f64 {
+    if !g.share { return 1.0 }
+    let whole: f64 = 0.0
+    for s in 0..data.series() {
+        let x = chart_sample(data, s, index, g.phase).abs()
+        if x.is_finite() { whole += x * g.vis[s].to_f64() }
+    }
+    if whole > 0.0 { 1.0 / whole } else { 0.0 }
+}
+
+@inline
+priv fn plot_stack(g: Plot, data: ChartData, upto: u64, index: u64) -> f64 {
+    let sum = plot_sum(g, data, upto, index)
+    if g.share { sum * plot_weight(g, data, index) } else { sum }
+}
+
+// Sum of the first `upto` stacked series, weighted by presence so a toggle folds shut.
+priv fn plot_sum(g: Plot, data: ChartData, upto: u64, index: u64) -> f64 {
+    let sum: f64 = 0.0
+    // Settled stacks without lines are the common case, and large data asks this for every point.
+    if g.over == 0 && g.phase >= 0.0 {
+        for s in 0..upto {
+            let x = data.columns[s].now[index]
+            if x == x { sum += x * g.vis[s].to_f64() }
+        }
+        return sum
+    }
+    for s in 0..upto {
+        if is_overlay(g, s) { continue }
+        let x = chart_sample(data, s, index, g.phase)
+        if x.is_finite() { sum += x * g.vis[s].to_f64() }
+    }
+    sum
+}
+
+// Top of a series, resting on every series beneath it when stacked.
+priv fn plot_level(g: Plot, data: ChartData, series: u64, index: u64) -> f64 {
+    if g.stacked && !is_overlay(g, series) { plot_stack(g, data, series + 1, index) } else { chart_sample(data, series, index, g.phase) }
+}
+
+// Two points per column, and one column per two points of width up to 4096.
+priv const PATH_LIMIT: u64 = 4096
+
+/// The points one series' path visits, chosen once per frame. Past one point per pixel, each column
+/// keeps its lowest and highest, so peaks survive and later passes never look at the full data.
+priv struct Path {
+    len: u64
+    dense: bool = false
+    // First category on the path. Unused by dense paths, which list theirs.
+    base: u64 = 0
+    at: [u32; 4096] = [0u32; 4096]
+}
+
+priv fn Plot.columns(g: Plot) -> u64 { std.num.min(PATH_LIMIT / 2, std.f32.max(16.0, g.iw * 0.5).to_u64()) }
+
+priv fn plot_dense(g: Plot) -> bool {
+    let (first, last) = plot_range(g)
+    last - first > 2 * g.columns()
+}
+
+@inline
+priv fn path_point(p: Path, k: u64) -> u64 { if p.dense { p.at[k].to_u64() } else { p.base + k } }
+
+priv fn plot_path(g: Plot, data: ChartData, series: u64) -> Path {
+    let (first, last) = plot_range(g)
+    let count = last - first
+    if !plot_dense(g) { return Path { len: count, base: first } }
+    let columns = g.columns()
+    let path = Path { len: 2 * columns, dense: true }
+    // Stacked bands share edges, so every series must visit the same categories.
+    let stacked = g.stacked && !is_overlay(g, series)
+    // Settled values need no blending, and this loop sees every point.
+    let plain = !stacked && g.phase >= 0.0
+    // Shares always add up to the same height, so their first edge is the one with peaks.
+    let edge: u64 = if g.share { 1 } else { data.series() }
+    for c in 0..columns {
+        let from = first + c * count / columns
+        let to = std.num.max(from + 1, first + (c + 1) * count / columns)
+        let low = from
+        let high = from
+        let low_value = std.f64.INFINITY
+        let high_value = -std.f64.INFINITY
+        for i in from..to {
+            let x = if plain { data.columns[series].now[i] } else if stacked { plot_stack(g, data, edge, i) } else { chart_sample(data, series, i, g.phase) }
+            if x < low_value {
+                low = i
+                low_value = x
+            }
+            if x > high_value {
+                high = i
+                high_value = x
+            }
+        }
+        path.at[2 * c] = std.num.min(low, high).to_u32()
+        path.at[2 * c + 1] = std.num.max(low, high).to_u32()
+    }
+    move path
+}
+
+@derive(Copy)
+priv struct Segment {
+    x0: f32 = 0.0
+    y0: f32 = 0.0
+    m0: f32 = 0.0
+    x1: f32 = 0.0
+    y1: f32 = 0.0
+    m1: f32 = 0.0
+    straight: bool = false
+    step: bool = false
+    drawn: bool = false
+}
+
+// Height of a path point, or NaN at a gap. `floor` reads the edge under a stacked band.
+priv fn plot_edge(g: Plot, data: ChartData, series: u64, index: u64, floor: bool) -> f32 {
+    if floor && (!g.stacked || series == 0) { return plot_baseline(g) }
+    let x = if floor { plot_stack(g, data, series, index) } else { plot_level(g, data, series, index) }
+    if x.is_finite() { plot_value(g, x) } else { std.f32.NAN }
+}
+
+priv fn Plot.segment(g: Plot, data: ChartData, path: Path, series: u64, k: u64, floor: bool) -> Segment {
+    let a = path_point(path, k)
+    let b = path_point(path, k + 1)
+    let y0 = plot_edge(g, data, series, a, floor)
+    let y1 = plot_edge(g, data, series, b, floor)
+    if !y0.is_finite() || !y1.is_finite() { return Segment {} }
+    let x0 = plot_middle(g, a)
+    let x1 = plot_middle(g, b)
+    let dx = x1 - x0
+    if dx == 0.0 { return Segment { x0, y0, x1, y1, straight: true, drawn: true } }
+    if g.step && !path.dense { return Segment { x0, y0, x1, y1, step: true, drawn: true } }
+    let slope = (y1 - y0) / dx
+    if !g.smooth || path.dense { return Segment { x0, y0, m0: slope, x1, y1, m1: slope, straight: true, drawn: true } }
+    let before = if a > 0 { plot_edge(g, data, series, a - 1, floor) } else { std.f32.NAN }
+    let after = if b + 1 < g.count { plot_edge(g, data, series, b + 1, floor) } else { std.f32.NAN }
+    let starts = !before.is_finite()
+    let ends = !after.is_finite()
+    let m0 = if starts { slope } else { poraui.core.chart_tangent(before, y0, y1, dx) }
+    let m1 = if ends { slope } else { poraui.core.chart_tangent(y0, y1, after, dx) }
+    if starts && !ends { m0 = poraui.core.chart_end_tangent(slope, m1) }
+    if ends && !starts { m1 = poraui.core.chart_end_tangent(slope, m0) }
+    Segment { x0, y0, m0, x1, y1, m1, drawn: true }
+}
+
+// Heights at both ends of one slice. A step is level on each side of its middle.
+priv fn segment_ends(s: Segment, t0: f32, t1: f32) -> (f32, f32) {
+    if !s.step { return (s.y(t0), s.y(t1)) }
+    let y = if t0 + t1 < 1.0 { s.y0 } else { s.y1 }
+    (y, y)
+}
+
+priv fn Segment.y(s: Segment, t: f32) -> f32 { poraui.core.chart_hermite(s.y0, s.m0, s.y1, s.m1, s.x1 - s.x0, t) }
+
+priv fn Segment.slope(s: Segment, t: f32) -> f32 { poraui.core.chart_hermite_slope(s.y0, s.m0, s.y1, s.m1, s.x1 - s.x0, t) }
+
+// Subdivision depends on spacing alone. If it followed the shape, a morph through a curvier state
+// would need more primitives than any earlier frame and grow the renderer's buffers mid-animation.
+priv fn Segment.pieces(s: Segment) -> u64 {
+    if !s.drawn { return 0 }
+    if s.step { return 3 }
+    let dx = (s.x1 - s.x0).abs()
+    if dx < 3.0 || s.straight { 1 } else { std.f32.clamp(std.f32.ceil(dx / 6.0), 2.0, 8.0).to_u64() }
+}
+
+// Straight slices that keep a fill hidden under its two-point line.
+priv fn Segment.slices(s: Segment) -> u64 {
+    let dx = (s.x1 - s.x0).abs()
+    if !s.drawn || dx == 0.0 { return 0 }
+    if s.step { 2 } else if s.straight { 1 } else { std.f32.clamp(std.f32.ceil(dx / 4.0), 1.0, 16.0).to_u64() }
+}
+
+priv const DASH: f32 = 8.0
+
+// One dashed piece that carries on the pattern of the piece before it. The pattern always starts at
+// the beginning of a stroke, so begin earlier and hide the extra length.
+priv fn dash_piece(mut ctx: ui.canvas.Ctx, a: ui.canvas.Pt, b: ui.canvas.Pt, mut run: f32, style: ui.canvas.StrokeStyle) {
+    let length = ui.canvas.Pt.dist(a, b)
+    if !(length > 0.01) { return }
+    let phase = run % DASH
+    let back = phase / length
+    let from = ui.canvas.Pt.new(a.x - (b.x - a.x) * back, a.y - (b.y - a.y) * back)
+    ctx.line(from, b, ui.canvas.StrokeStyle { s0: phase / (length + phase), ..style })
+    run += length
+}
+
+// `run` is the length drawn so far, or None for a solid line.
+priv fn stroke_segment(mut ctx: ui.canvas.Ctx, g: Plot, s: Segment, mut run: Option<f32>, style: ui.canvas.StrokeStyle) {
+    if s.step {
+        let middle = (s.x0 + s.x1) * 0.5
+        let corners = [plot_point(g, s.x0, s.y0), plot_point(g, middle, s.y0), plot_point(g, middle, s.y1), plot_point(g, s.x1, s.y1)]
+        for j in 0..3 {
+            if run is .Some(before) {
+                let now = before
+                dash_piece(mut ctx, corners[j], corners[j + 1], mut now, style)
+                run = .Some(now)
+            } else { ctx.line(corners[j], corners[j + 1], style) }
+        }
+        return
+    }
+    let pieces = s.pieces()
+    let dx = s.x1 - s.x0
+    for j in 0..pieces {
+        let t0 = j.to_f32() / pieces.to_f32()
+        let t1 = (j + 1).to_f32() / pieces.to_f32()
+        let a = ui.canvas.Pt.new(s.x0 + dx * t0, s.y(t0))
+        let b = ui.canvas.Pt.new(s.x0 + dx * t1, s.y(t1))
+        let half = (b.x - a.x) * 0.5
+        let bend = (a.y + s.slope(t0) * half + b.y - s.slope(t1) * half) * 0.5
+        let start = plot_point(g, a.x, a.y)
+        let end = plot_point(g, b.x, b.y)
+        if run is .Some(before) {
+            let now = before
+            dash_piece(mut ctx, start, end, mut now, style)
+            run = .Some(now)
+        } else if (bend - (a.y + b.y) * 0.5).abs() < 0.02 { ctx.line(start, end, style) }
+        else { ctx.quad_bezier(start, plot_point(g, a.x + half, bend), end, style) }
+    }
+}
+
+// `bleed` is how far a mark may reach past a fixed end of the axis.
+priv fn clip_reveal(mut ctx: ui.canvas.Ctx, g: Plot, reveal: f32, bleed: f32) {
+    if reveal >= 1.0 && !g.cut && !g.zoomed { return }
+    // Leave room for the round cap at the leading edge. A zoomed line runs on past the plot instead.
+    let pad: f32 = if g.zoomed { 0.0 } else { 4.0 }
+    if g.flip {
+        let (x, w) = if g.cut { (g.left - bleed, g.iw + bleed * 2.0) } else { (0.0f32, g.w) }
+        ctx.set_clip(ui.Rect.new(x, g.top - pad, w, (g.ih + pad * 2.0) * reveal))
+        return
+    }
+    let w = g.iw + pad * 2.0
+    let x = if g.rtl { g.left + g.iw + pad - w * reveal } else { g.left - pad }
+    let (y, h) = if g.cut { (g.top - bleed, g.ih + bleed * 2.0) } else { (0.0f32, g.h) }
+    ctx.set_clip(ui.Rect.new(x, y, w * reveal, h))
+}
+
+/// Stroke one series. Paint stays opaque and fades toward the ground, so overlapping round joints
+/// never show. A canvas holds 256 strokes, so long paths continue in the next one.
+priv fn paint_line<Msg>(mut v: ui.View<Msg>, data: ChartData, g: Plot, path: Path, series: u64, color: poraui.core.RgbaColor, width: f32, reveal: f32) {
+    let len = path.len
+    let solid = ui.canvas.StrokeStyle { width, ink: ink(poraui.core.mix_oklab(g.ground, color, g.vis[series])), caps: ui.CAP_ROUND }
+    // Past one point per pixel, dashes would only be noise.
+    let dashed = data.columns[series].dashed && !path.dense
+    let style = if dashed { ui.canvas.StrokeStyle { caps: ui.CAP_DASH, dash_period: DASH, dash_duty: 0.6, ..solid } } else { solid }
+    let from: u64 = 0
+    let part: u64 = 0
+    while from < len {
+        let to = from
+        let used: u64 = 0
+        while to < len {
+            let next = if to + 1 < len { g.segment(data, path, series, to, false).pieces() } else { 0 }
+            // One spare stroke covers the dot of a point with gaps on both sides.
+            if used + next + 1 > ui.canvas.CTX_STROKES { break }
+            used += next + 1
+            to += 1
+        }
+        let first = from
+        let last = to
+        v.canvas_static("line$series-$part", ui.Size { w: g.w, h: g.h }) { mut ctx =>
+            clip_reveal(mut ctx, g, reveal, width)
+            let run: Option<f32> = if dashed { .Some(0.0) } else { .None }
+            for k in first..last {
+                let segment = if k + 1 < len { g.segment(data, path, series, k, false) } else { Segment {} }
+                if segment.drawn {
+                    stroke_segment(mut ctx, g, segment, mut run, style)
+                    continue
+                }
+                let i = path_point(path, k)
+                let y = plot_edge(g, data, series, i, false)
+                let joined = k > 0 && g.segment(data, path, series, k - 1, false).drawn
+                if y.is_finite() && !joined {
+                    let at = plot_point(g, plot_middle(g, i), y)
+                    ctx.line(at, at, ui.canvas.StrokeStyle { width: width * 2.0, ..solid })
+                }
+            }
+        }
+        from = to
+        part += 1
+    }
+}
+
+priv fn fade(c: poraui.core.RgbaColor, alpha: f32) -> ui.Color { ui.Color { r: c.r, g: c.g, b: c.b, a: alpha } }
+
+/// How opaque a fill is at a height: strongest at the far end of the axis, nearly gone at zero.
+@derive(Copy)
+priv struct Wash { near: f32, far: f32, zero: f32, reach: f32 }
+
+priv fn Wash.alpha(w: Wash, y: f32) -> f32 {
+    w.near + (w.far - w.near) * poraui.core.unit((y - w.zero).abs() / std.f32.max(1.0, w.reach))
+}
+
+priv fn paint_slice(mut ctx: ui.canvas.Ctx, x0: f32, x1: f32, top0: f32, top1: f32, low0: f32, low1: f32, c: poraui.core.RgbaColor, wash: Wash) {
+    // Internal edges must be covered exactly once, or a translucent mesh shows its seams.
+    let sharp = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA
+    let a = ui.canvas.Pt.new(x0, top0)
+    let b = ui.canvas.Pt.new(x1, top1)
+    let d = ui.canvas.Pt.new(x0, low0)
+    let e = ui.canvas.Pt.new(x1, low1)
+    let ia = fade(c, wash.alpha(top0))
+    let ib = fade(c, wash.alpha(top1))
+    let id = fade(c, wash.alpha(low0))
+    let ie = fade(c, wash.alpha(low1))
+    let left = top0 - low0
+    let right = top1 - low1
+    if left * right < 0.0 {
+        // The curve crosses its floor inside this slice. Two triangles meet at the crossing.
+        let t = left / (left - right)
+        let m = ui.canvas.Pt.new(x0 + (x1 - x0) * t, low0 + (low1 - low0) * t)
+        let im = fade(c, wash.alpha(m.y))
+        ctx.tri(a, m, d, ia, im, id, sharp)
+        ctx.tri(m, b, e, im, ib, ie, sharp)
+        return
+    }
+    if left == 0.0 && right == 0.0 { return }
+    ctx.tri(a, b, e, ia, ib, ie, sharp)
+    ctx.tri(a, e, d, ia, ie, id, sharp)
+}
+
+/// Fill between a series and its floor with GPU triangles.
+priv fn paint_area<Msg>(mut v: ui.View<Msg>, data: ChartData, g: Plot, path: Path, series: u64, color: poraui.core.RgbaColor, wash: Wash, reveal: f32) {
+    let len = path.len
+    let shown = g.vis[series]
+    if len < 2 || shown <= 0.0 { return }
+    let paint = Wash { near: wash.near * shown, far: wash.far * shown, ..wash }
+    let from: u64 = 0
+    let part: u64 = 0
+    while from + 1 < len {
+        let to = from
+        let used: u64 = 0
+        while to + 1 < len {
+            let cost = 2 * std.num.max(g.segment(data, path, series, to, false).slices(), g.segment(data, path, series, to, true).slices())
+            if used + cost > ui.canvas.CTX_TRIS { break }
+            used += cost
+            to += 1
+        }
+        let first = from
+        let last = to
+        v.canvas_static("fill$series-$part", ui.Size { w: g.w, h: g.h }) { mut ctx =>
+            clip_reveal(mut ctx, g, reveal, 0.0)
+            for k in first..last {
+                let top = g.segment(data, path, series, k, false)
+                let low = g.segment(data, path, series, k, true)
+                if !top.drawn || !low.drawn { continue }
+                let slices = std.num.max(top.slices(), low.slices())
+                for j in 0..slices {
+                    let t0 = j.to_f32() / slices.to_f32()
+                    let t1 = (j + 1).to_f32() / slices.to_f32()
+                    let (high0, high1) = segment_ends(top, t0, t1)
+                    let (low0, low1) = segment_ends(low, t0, t1)
+                    paint_slice(mut ctx, top.x0 + (top.x1 - top.x0) * t0, top.x0 + (top.x1 - top.x0) * t1, high0, high1, low0, low1, color, paint)
+                }
+            }
+        }
+        from = to
+        part += 1
+    }
+}
+
+// Position one child inside a stack in physical points.
+@inline
+priv fn place<Msg>(mut v: ui.View<Msg>, name: str, index: u64, x: f32, y: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.row_at(name, index, ui.Box { w: .Hug, pad: ui.Insets { left: std.f32.max(0.0, x), top: std.f32.max(0.0, y) } }) { mut v => body(mut v) }
+}

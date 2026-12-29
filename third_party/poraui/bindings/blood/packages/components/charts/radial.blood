@@ -1,0 +1,219 @@
+/// Values as arcs around a readout: a gauge, a progress ring or several rings to compare.
+namespace poraui
+
+/// Radial chart options.
+@derive(Copy)
+pub struct Radial {
+    /// Diameter in points, default 220. Narrower containers shrink it.
+    pub size: f32 = 220.0
+    /// Degrees the rings cover, from 90 to 360, default 360. Less leaves an opening at the bottom, so
+    /// 270 reads as a gauge and 180 as a half circle.
+    pub sweep: f32 = 360.0
+    /// Widest a ring gets in points, default 16. Many rings share the room and get thinner.
+    pub thickness: f32 = 16.0
+    /// Space between rings in points, default 4.
+    pub gap: f32 = 4.0
+    /// Width available to the legend, default 260.
+    pub width: f32 = 260.0
+    /// Legend switches, on by default. A single ring never needs one.
+    pub legend: bool = true
+    /// Sweep in once and glide between data updates, on by default. Reduced motion skips both.
+    pub animate: bool = true
+    /// Color behind the chart. Defaults to the theme's surface.
+    pub ground: Option<poraui.core.RgbaColor> = .None
+    /// Dim the chart and ignore input, off by default.
+    pub disabled: bool = false
+}
+
+// Part of the radius the rings leave free for the readout.
+priv const DIAL_HOLE: f32 = 0.42
+
+priv struct Dial {
+    w: f32
+    h: f32
+    // Center of the circle, which a gauge pushes below the middle of its box.
+    cx: f32
+    cy: f32
+    outer: f32
+    sweep: f32
+    count: u64
+    phase: f32
+    lo: f64
+    hi: f64
+    band: f32 = 0.0
+    gap: f32
+    rtl: bool
+    ground: poraui.core.RgbaColor
+    vis: [f32; 64] = [1.0; 64]
+}
+
+// Angle at a share of the sweep, clockwise in left-to-right layouts. A full ring starts at the top.
+priv fn Dial.angle(d: Dial, share: f32) -> f32 {
+    let quarter = std.f32.TAU * 0.25
+    let start = if d.sweep >= std.f32.TAU - 0.001 { -quarter } else { quarter + (std.f32.TAU - d.sweep) * 0.5 }
+    let a = start + d.sweep * share
+    if d.rtl { std.f32.TAU * 0.5 - a } else { a }
+}
+
+// Distance from the center to the middle of a ring. Hidden rings give their room to the rest.
+priv fn Dial.radius(d: Dial, index: u64) -> f32 {
+    let before: f32 = 0.0
+    for i in 0..index { before += d.vis[i] }
+    d.outer - before * (d.band + d.gap) - d.band * 0.5
+}
+
+priv fn Dial.level(d: Dial, data: ChartData, index: u64) -> f32 {
+    let x = chart_sample(data, 0, index, d.phase)
+    if !x.is_finite() || !(d.hi > d.lo) { return 0.0 }
+    poraui.core.unit(((x - d.lo) / (d.hi - d.lo)).to_f32())
+}
+
+/// Ring under a point, or None in the hole, between the ends of a gauge and outside.
+priv fn Dial.hit(d: Dial, x: f32, y: f32) -> Option<u64> {
+    let dx = (x - d.cx) * (if d.rtl { -1.0 } else { 1.0 })
+    let dy = y - d.cy
+    let far = std.f32.hypot(dx, dy)
+    let turn = (std.f32.atan2(dy, dx) / std.f32.TAU + 1.25) % 1.0
+    let open = 0.5 - d.sweep / std.f32.TAU * 0.5
+    // Count from the top, so the opening is what lies around half a turn.
+    if d.sweep < std.f32.TAU - 0.001 && (turn - 0.5).abs() < open - 0.02 { return .None }
+    let reach = (d.band + d.gap) * 0.5
+    for i in 0..d.count {
+        if d.vis[i] < 0.5 { continue }
+        if (far - d.radius(i)).abs() <= std.f32.max(reach, 4.0) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn paint_dial(mut ctx: ui.canvas.Ctx, d: Dial, data: ChartData, enter: f32, dim: f32, active: Option<u64>, t: poraui.theme.Theme) {
+    let center = ui.canvas.Pt.new(d.cx, d.cy)
+    let whole = d.sweep >= std.f32.TAU - 0.001
+    for i in 0..d.count {
+        let shown = d.vis[i]
+        if shown <= 0.001 { continue }
+        let radius = d.radius(i)
+        if radius <= 0.0 { continue }
+        let width = d.band * shown
+        let own = slice_color(data, t, i)
+        let lit = if active == .Some(i) || dim <= 0.0 { own } else { poraui.core.mix_oklab(own, d.ground, 0.55 * dim) }
+        let track = ui.canvas.StrokeStyle { width, ink: ink(poraui.core.mix_oklab(d.ground, lit, 0.16 * shown)), caps: if whole { 0u32 } else { ui.CAP_ROUND } }
+        ctx.arc(center, radius, d.angle(0.0), d.angle(1.0), track)
+        let level = d.level(data, i) * enter
+        // A round end on an empty ring would claim a value that is not there.
+        if level <= 0.0 { continue }
+        ctx.arc(center, radius, d.angle(0.0), d.angle(level), ui.canvas.StrokeStyle { width, ink: ink(poraui.core.mix_oklab(d.ground, lit, shown)), caps: ui.CAP_ROUND })
+    }
+}
+
+priv fn step_ring(state: ChartState, at: Option<u64>, count: u64, forward: bool) -> u64 {
+    if count == 0 { return 0 }
+    let i = at ?? (if forward { count - 1 } else { 0 })
+    for _ in 0..count {
+        i = if forward { (i + 1) % count } else { (i + count - 1) % count }
+        if state.is_visible(i) { return i }
+    }
+    i
+}
+
+priv fn describe_ring<Msg>(mut v: ui.View<Msg>, data: ChartData, index: u64) {
+    let out: [u8; 512] = [0u8; 512]
+    let at: u64 = 0
+    let x = data.columns[0].now[index]
+    let whole = push_clipped(mut out, mut at, data.labels[index]) && push_clipped(mut out, mut at, ": ")
+        && push_clipped(mut out, mut at, if x.is_finite() { data.text(x) } else { "no data" })
+    if whole && data.max is .Some(top) && x.is_finite() { push_phrase(mut out, mut at, " of ", data.text(top), "") }
+    if whole && !data.note(index).is_empty() { push_phrase(mut out, mut at, ". ", data.note(index), "") }
+    if whole { v.describe_bytes(0, out[0..at]) } else { v.describe(0, data.labels[index]) }
+}
+
+// The value of a full ring. Fractions fill it at 100%, and other values at the next round number.
+priv fn dial_range(data: ChartData, state: ChartState, count: u64) -> Option<(f64, f64)> {
+    let top: Option<f64> = .None
+    for i in 0..count {
+        let x = data.columns[0].now[i]
+        if state.is_visible(i) && x.is_finite() { top = .Some(std.f64.max(top ?? x, x)) }
+    }
+    let high = top?
+    let lo = data.min ?? 0.0
+    let hi = data.max ?? if data.format == .Percent && high <= 1.0 { 1.0 } else { poraui.core.ChartScale.nice(std.f64.min(lo, high), high, 4).hi }
+    .Some((lo, if hi > lo { hi } else { lo + 1.0 }))
+}
+
+/// One arc per category, each measured against the same full ring. Set what a full ring stands for
+/// with [[ChartData.with_range]], and give a ring its own color with [[ChartData.with_colors]].
+///
+/// The first series holds the values. A single ring reads its value in the center, and several show
+/// the one being inspected. Up to about six rings stay easy to compare.
+pub fn radial_chart<Msg>(mut v: ui.View<Msg>, key: str, title: str, data: ChartData, state: ChartState, t: poraui.theme.Theme, spec: Radial, send: (ChartEvent) -> Msg) {
+    let size = chart_width(mut v, spec.size, false, 220.0, 48.0)
+    let width = std.f32.max(size, chart_width(mut v, spec.width, false, 260.0, 48.0))
+    let rtl = v.rtl()
+    let count = if data.series() == 0 { 0 } else { std.num.min(CHART_LIMIT, data.len()) }
+    let degrees = if spec.sweep.is_finite() { std.f32.clamp(spec.sweep, 90.0, 360.0) } else { 360.0 }
+    let sweep = degrees / 360.0 * std.f32.TAU
+    let wide = sane(spec.thickness, 16.0, 2.0)
+    let outer = size * 0.5 - 1.0
+    // How far the ends of a gauge reach below its center.
+    let below = if degrees >= 359.9 { outer } else { std.f32.clamp(std.f32.cos((std.f32.TAU - sweep) * 0.5) * outer + wide * 0.5, wide * 0.5, outer) }
+    let h = std.f32.ceil(outer + below + 2.0)
+    v.col(key, ui.Box { w: .Fixed(width), gap: 12.0, align: .Center, style: v.style(ui.Style { opacity: opacity(t, spec.disabled) }) }) { mut v =>
+        v.stack("plot", ui.Box { w: .Fixed(size), h: .Fixed(h), style: v.style(ui.Style { direction: .LeftToRight }) }) { mut v =>
+            let at: Option<u64> = if spec.disabled { .None } else { inspected(state, count) }
+            // A hidden ring cannot be inspected, even if it was when it was switched off.
+            if at is .Some(i) && !state.is_visible(i) { at = .None }
+            let range: Option<(f64, f64)> = if count == 0 { .None } else { dial_range(data, state, count) }
+            let (lo, hi) = range ?? (0.0, 1.0)
+            let d = Dial {
+                w: size, h, cx: size * 0.5, cy: outer + 1.0, outer, sweep, count, phase: morph_phase(mut v, data, spec.animate)
+                lo: axis_end(mut v, "lo", lo), hi: axis_end(mut v, "hi", hi), gap: std.f32.clamp(if spec.gap.is_finite() { spec.gap } else { 4.0 }, 0.0, 32.0)
+                rtl, ground: spec.ground ?? t.surface
+            }
+            series_presence(mut v, count, state, mut d.vis)
+            let rings: f32 = 0.0
+            for i in 0..count { rings += d.vis[i] }
+            d.band = std.f32.clamp((outer * (1.0 - DIAL_HOLE) + d.gap) / std.f32.max(1.0, rings) - d.gap, 1.0, wide)
+            let dim = poraui.core.unit(v.spring("dim", if at.is_some() { 1.0 } else { 0.0 }, motion.SNAP))
+            let enter = entrance(mut v, "enter", spec.animate, motion.DRIFT)
+            let only: Option<u64> = .None
+            let visible: u64 = 0
+            for i in 0..count {
+                if !state.is_visible(i) { continue }
+                visible += 1
+                only = .Some(i)
+            }
+            if range.is_some() {
+                v.stack("marks", ui.Box { h: .Fill }) { mut v =>
+                    v.decorative()
+                    v.canvas_static("rings", ui.Size { w: size, h }) { mut ctx => paint_dial(mut ctx, d, data, enter, dim, at, t) }
+                }
+                let shown = if at.is_some() { at } else if visible == 1 { only } else { Option<u64>.None }
+                if shown is .Some(i) { dial_center(mut v, data, d, i, rings, t) }
+            } else { chart_notice(mut v, if count > 0 && state.hidden != 0 { "Every ring is hidden" } else { "No data" }, t) }
+            v.rect("ring_focus", ui.Box { h: .Fill, style: v.style(ui.Style { focus_for: v.scope_id().child("action"), radius: 12.0 }) })
+            let off = spec.disabled || range.is_none()
+            let turn = Turn {
+                at, first: step_ring(state, .None, count, true), last: step_ring(state, .None, count, false)
+                next: step_ring(state, at, count, true), back: step_ring(state, at, count, false), rtl, wide: size, disabled: off
+            }
+            dial_action(mut v, title, turn, d, send)
+            if at is .Some(i) { describe_ring(mut v, data, i) } else { v.describe(disabled_flag(off), data.summary) }
+        }
+        if spec.legend && count > 1 { let _ = chart_legend(mut v, data, true, state, width, .Block, true, t, spec.disabled, send) }
+    }
+}
+
+priv fn dial_action<Msg>(mut v: ui.View<Msg>, title: str, turn: Turn, d: Dial, send: (ChartEvent) -> Msg) {
+    turn_action(mut v, title, turn, { x, y => d.hit(x, y) }, send)
+}
+
+priv fn dial_center<Msg>(mut v: ui.View<Msg>, data: ChartData, d: Dial, index: u64, rings: f32, t: poraui.theme.Theme) {
+    let inner = d.outer - std.f32.max(1.0, rings) * (d.band + d.gap)
+    if inner < 18.0 { return }
+    let room = inner * 1.7
+    let big = std.f32.clamp(inner * 0.46, 14.0, 40.0)
+    let tall = big * 1.25 + 2.0 + TICK_HEIGHT
+    // A half circle has no room below its center, so the readout rests on the floor instead.
+    let y = std.f32.min(d.cy - tall * 0.5, d.h - tall)
+    let x = data.columns[0].now[index]
+    place(mut v, "center", 0, d.cx - room * 0.5, y) { mut v => center_readout(mut v, data.text(x), data.labels[index], room, big, t) }
+}

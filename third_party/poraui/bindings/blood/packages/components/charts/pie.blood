@@ -1,0 +1,282 @@
+/// Part-to-whole rings. Categories are the slices and the first series holds their sizes.
+namespace poraui
+
+/// Pie and donut options.
+@derive(Copy)
+pub struct Pie {
+    /// Diameter in points, default 220. Narrower containers shrink it.
+    pub size: f32 = 220.0
+    /// Ring thickness for a donut as a share of the radius, default 0.36.
+    pub thickness: f32 = 0.36
+    /// Width available to the legend, default 260.
+    pub width: f32 = 260.0
+    /// Write each slice's share on it where the slice has room. Off by default.
+    pub labels: bool = false
+    /// Legend switches, on by default.
+    pub legend: bool = true
+    /// Value and share beside the inspected slice, on by default. A donut reads out in its center instead.
+    pub tooltip: bool = true
+    /// Sweep in once and glide between data updates, on by default. Reduced motion skips both.
+    pub animate: bool = true
+    /// Color behind the chart, used for the gaps. Defaults to the theme's surface.
+    pub ground: Option<poraui.core.RgbaColor> = .None
+    /// Dim the chart and ignore input, off by default.
+    pub disabled: bool = false
+}
+
+// Room for a slice to grow outward without leaving the box.
+priv const SLICE_LIFT: f32 = 5.0
+
+priv struct Ring {
+    size: f32
+    outer: f32
+    // Zero for a pie.
+    inner: f32
+    count: u64
+    phase: f32
+    total: f64
+    rtl: bool
+    ground: poraui.core.RgbaColor
+    vis: [f32; 64] = [1.0; 64]
+}
+
+// Slices cannot be negative or missing.
+priv fn slice_size(data: ChartData, index: u64, phase: f32) -> f64 {
+    let x = chart_sample(data, 0, index, phase)
+    if x > 0.0 { x } else { 0.0 }
+}
+
+priv fn Ring.share(r: Ring, data: ChartData, index: u64) -> f32 {
+    if !(r.total > 0.0) { return 0.0 }
+    (slice_size(data, index, r.phase) * r.vis[index].to_f64() / r.total).to_f32()
+}
+
+// Sweep from twelve o'clock, clockwise in left-to-right layouts.
+priv fn Ring.angle(r: Ring, turn: f32) -> f32 { (if r.rtl { -turn } else { turn }) * std.f32.TAU - std.f32.TAU * 0.25 }
+
+/// Slice under a point, or None in the hole and outside the ring.
+priv fn Ring.hit(r: Ring, data: ChartData, x: f32, y: f32) -> Option<u64> {
+    let dx = x - r.size * 0.5
+    let dy = y - r.size * 0.5
+    let far = std.f32.hypot(dx, dy)
+    if far > r.outer + SLICE_LIFT || far < r.inner { return .None }
+    let turn = std.f32.atan2(dy, dx) / std.f32.TAU + 0.25
+    if r.rtl { turn = -turn }
+    if turn < 0.0 { turn += 1.0 }
+    let edge: f32 = 0.0
+    let last: Option<u64> = .None
+    for i in 0..r.count {
+        let share = r.share(data, i)
+        if share <= 0.0 { continue }
+        edge += share
+        last = .Some(i)
+        if turn < edge { return last }
+    }
+    // Rounding can leave the final edge a hair below a full turn.
+    last
+}
+
+priv fn paint_ring(mut ctx: ui.canvas.Ctx, r: Ring, data: ChartData, enter: f32, lift: [f32; 64], dim: f32, active: Option<u64>, t: poraui.theme.Theme) {
+    let center = ui.canvas.Pt.new(r.size * 0.5, r.size * 0.5)
+    let turn: f32 = 0.0
+    let shown: u64 = 0
+    for i in 0..r.count {
+        let share = r.share(data, i) * enter
+        if share <= 0.0 { continue }
+        shown += 1
+        let outer = r.outer + SLICE_LIFT * lift[i]
+        let weight = outer - r.inner
+        let own = slice_color(data, t, i)
+        let c = if active == .Some(i) || dim <= 0.0 { own } else { poraui.core.mix_oklab(own, r.ground, 0.45 * dim) }
+        ctx.arc(center, r.inner + weight * 0.5, r.angle(turn), r.angle(turn + share), ui.canvas.StrokeStyle { width: weight, ink: ink(c) })
+        turn += share
+    }
+    if shown < 2 { return }
+    // Cut the gaps last, so they stay two points wide from the hole to the rim.
+    turn = 0.0
+    let gap = ui.canvas.StrokeStyle { width: 2.0, ink: ink(r.ground) }
+    for i in 0..r.count {
+        let share = r.share(data, i) * enter
+        if share <= 0.0 { continue }
+        let (sin, cos) = std.f32.sin_cos(r.angle(turn))
+        let far = r.outer + SLICE_LIFT + 1.0
+        ctx.line(ui.canvas.Pt.new(center.x + cos * r.inner, center.y + sin * r.inner), ui.canvas.Pt.new(center.x + cos * far, center.y + sin * far), gap)
+        turn += share
+    }
+}
+
+// Shares on the slices themselves. A slice too small for its number leaves it to the legend and readout.
+priv fn slice_labels<Msg>(mut v: ui.View<Msg>, data: ChartData, r: Ring, enter: f32, t: poraui.theme.Theme) {
+    let face = font(t.font_xs, ui.FACE_SEMIBOLD)
+    let middle = if r.inner > 0.0 { (r.inner + r.outer) * 0.5 } else { r.outer * 0.66 }
+    v.stack("labels", ui.Box { h: .Fill, style: v.style(ui.Style { opacity: enter }) }) { mut v =>
+        v.decorative()
+        let turn: f32 = 0.0
+        for i in 0..r.count {
+            let share = r.share(data, i)
+            let (sin, cos) = std.f32.sin_cos(r.angle(turn + share * 0.5))
+            turn += share
+            let label = poraui.core.ChartFormat.Percent.text(std.f64.round(share.to_f64() * 100.0) / 100.0)
+            let w = std.f32.ceil(measure_ui_text(mut v, label, face)) + 2.0
+            // Half a turn or more always has room along the arc.
+            let along = if share >= 0.5 { r.outer } else { 2.0 * middle * std.f32.sin(share * std.f32.TAU * 0.5) }
+            if along < w + 6.0 || (r.inner > 0.0 && r.outer - r.inner < TICK_HEIGHT + 4.0) || (r.inner > 0.0 && cos.abs() > 0.5 && r.outer - r.inner < w + 6.0) { continue }
+            place(mut v, "share", i, r.size * 0.5 + cos * middle - w * 0.5, r.size * 0.5 + sin * middle - TICK_HEIGHT * 0.5) { mut v =>
+                let style = ui.Style { text_align: .Some(.Center), ..label_style(poraui.core.readable_color(slice_color(data, t, i)), t.font_xs, ui.FACE_SEMIBOLD) }
+                v.text_box("text", label, .Fixed(w), .Fixed(TICK_HEIGHT), v.style(style))
+            }
+        }
+    }
+}
+
+priv fn ring_center<Msg>(mut v: ui.View<Msg>, data: ChartData, r: Ring, at: Option<u64>, total: f64, title: str, t: poraui.theme.Theme) {
+    let room = r.inner * 1.6
+    let label = if at is .Some(i) { data.labels[i] } else { title }
+    let value = data.text(if at is .Some(i) { data.columns[0].now[i] } else { total })
+    let big = std.f32.clamp(r.inner * 0.42, 14.0, 34.0)
+    v.col("center", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => center_readout(mut v, value, label, room, big, t) }
+}
+
+// A big value over its small name. A name too long for the hole is left to the legend.
+priv fn center_readout<Msg>(mut v: ui.View<Msg>, value: str, label: str, room: f32, big: f32, t: poraui.theme.Theme) {
+    v.col("reading", ui.Box { w: .Fixed(room), gap: 2.0, align: .Center }) { mut v =>
+        v.decorative()
+        let strong = ui.Style { text_align: .Some(.Center), ..label_style(t.foreground, big, ui.FACE_SEMIBOLD) }
+        v.text_box("value", value, .Fixed(room), .Fixed(big * 1.25), v.style(strong))
+        if measure_ui_text(mut v, label, font(t.font_xs, ui.FACE_REGULAR)) <= room {
+            let quiet = ui.Style { text_align: .Some(.Center), ..label_style(t.muted, t.font_xs, ui.FACE_REGULAR) }
+            v.text_box("label", label, .Fixed(room), .Fixed(TICK_HEIGHT), v.style(quiet))
+        }
+    }
+}
+
+priv fn describe_slice<Msg>(mut v: ui.View<Msg>, data: ChartData, index: u64, total: f64) {
+    let out: [u8; 512] = [0u8; 512]
+    let at: u64 = 0
+    let size = slice_size(data, index, 0.0)
+    let whole = push_clipped(mut out, mut at, data.labels[index]) && push_clipped(mut out, mut at, ": ")
+        && push_clipped(mut out, mut at, data.text(size)) && push_clipped(mut out, mut at, ", ")
+        && push_clipped(mut out, mut at, slice_share(data, index, total))
+    if whole && !data.note(index).is_empty() { push_phrase(mut out, mut at, ". ", data.note(index), "") }
+    if whole { v.describe_bytes(0, out[0..at]) } else { v.describe(0, data.labels[index]) }
+}
+
+priv fn round_chart<Msg>(
+    mut v: ui.View<Msg>, key: str, title: str, data: ChartData, state: ChartState, t: poraui.theme.Theme,
+    spec: Pie, hole: f32, send: (ChartEvent) -> Msg
+) {
+    let size = chart_width(mut v, spec.size, false, 220.0, 32.0)
+    let width = std.f32.max(size, chart_width(mut v, spec.width, false, 260.0, 32.0))
+    let rtl = v.rtl()
+    let count = if data.series() == 0 { 0 } else { std.num.min(CHART_LIMIT, data.len()) }
+    let total: f64 = 0.0
+    for i in 0..count { if state.is_visible(i) { total += slice_size(data, i, 0.0) } }
+    v.col(key, ui.Box { w: .Fixed(width), gap: 12.0, align: .Center, style: v.style(ui.Style { opacity: opacity(t, spec.disabled) }) }) { mut v =>
+        v.stack("plot", ui.Box { w: .Fixed(size), h: .Fixed(size), style: v.style(ui.Style { direction: .LeftToRight }) }) { mut v =>
+            let at: Option<u64> = if spec.disabled { .None } else { inspected(state, count) }
+            // A hidden slice cannot be inspected, even if it was when it was switched off.
+            if at is .Some(i) && !state.is_visible(i) { at = .None }
+            let outer = size * 0.5 - SLICE_LIFT
+            let r = Ring { size, outer, inner: outer * hole, count, phase: morph_phase(mut v, data, spec.animate), total: 0.0, rtl, ground: spec.ground ?? t.surface }
+            series_presence(mut v, count, state, mut r.vis)
+            for i in 0..count { r.total += slice_size(data, i, r.phase) * r.vis[i].to_f64() }
+            let lift: [f32; 64] = [0.0; 64]
+            for i in 0..count { lift[i] = v.spring("lift$i", if at == .Some(i) { 1.0 } else { 0.0 }, motion.SNAP) }
+            let dim = poraui.core.unit(v.spring("dim", if at.is_some() { 1.0 } else { 0.0 }, motion.SNAP))
+            let enter = entrance(mut v, "enter", spec.animate, motion.DRIFT)
+            if r.total > 0.0 {
+                v.stack("marks", ui.Box { h: .Fill }) { mut v =>
+                    v.decorative()
+                    v.canvas_static("ring", ui.Size { w: size, h: size }) { mut ctx => paint_ring(mut ctx, r, data, enter, lift, dim, at, t) }
+                }
+                if spec.labels { slice_labels(mut v, data, r, enter, t) }
+                if hole > 0.0 { ring_center(mut v, data, r, at, total, title, t) }
+            } else {
+                chart_notice(mut v, if count == 0 || total == 0.0 && state.hidden == 0 { "No data" } else { "Every slice is hidden" }, t)
+            }
+            v.rect("ring_focus", ui.Box { h: .Fill, style: v.style(ui.Style { focus_for: v.scope_id().child("action"), radius: 12.0 }) })
+            slice_action(mut v, title, data, state, at, total, r, spec.disabled || !(total > 0.0), send)
+            if at is .Some(i) && spec.tooltip && hole == 0.0 {
+                let before: f32 = 0.0
+                for k in 0..i { before += r.share(data, k) }
+                let (sin, cos) = std.f32.sin_cos(r.angle(before + r.share(data, i) * 0.5))
+                chart_tip(mut v, data, true, state, i, size * 0.5 + cos * outer * 0.62, size * 0.5 + sin * outer * 0.62 - 18.0, 0.0, size, size, .Block, rtl, .Off, t)
+            }
+        }
+        if spec.legend && count > 0 { let _ = chart_legend(mut v, data, true, state, width, .Block, true, t, spec.disabled, send) }
+    }
+}
+
+// Next visible slice in reading order, wrapping around the ring.
+priv fn step_slice(data: ChartData, state: ChartState, at: Option<u64>, count: u64, forward: bool) -> u64 {
+    if count == 0 { return 0 }
+    let i = at ?? (if forward { count - 1 } else { 0 })
+    for _ in 0..count {
+        i = if forward { (i + 1) % count } else { (i + count - 1) % count }
+        if state.is_visible(i) && slice_size(data, i, 0.0) > 0.0 { return i }
+    }
+    i
+}
+
+priv fn slice_action<Msg>(
+    mut v: ui.View<Msg>, title: str, data: ChartData, state: ChartState, at: Option<u64>, total: f64,
+    r: Ring, disabled: bool, send: (ChartEvent) -> Msg
+) {
+    let turn = Turn {
+        at, first: step_slice(data, state, .None, r.count, true), last: step_slice(data, state, .None, r.count, false)
+        next: step_slice(data, state, at, r.count, true), back: step_slice(data, state, at, r.count, false), rtl: r.rtl, wide: r.size, disabled
+    }
+    turn_action(mut v, title, turn, { x, y => r.hit(data, x, y) }, send)
+    if at is .Some(i) { describe_slice(mut v, data, i, total) } else { v.describe(disabled_flag(disabled), data.summary) }
+}
+
+/// Where the keys go from the inspected entry of a round chart.
+@derive(Copy)
+priv struct Turn {
+    at: Option<u64>
+    first: u64
+    last: u64
+    next: u64
+    back: u64
+    rtl: bool
+    // Width the hit test works in.
+    wide: f32
+    disabled: bool
+}
+
+/// The one focus target of a round chart. `pick` names the entry under a point. Describe it afterwards.
+priv fn turn_action<Msg>(mut v: ui.View<Msg>, title: str, turn: Turn, pick: (f32, f32) -> Option<u64>, send: (ChartEvent) -> Msg) {
+    let at = turn.at
+    let clear_ink = ui.Color.clear()
+    let style = ui.Style { color: .Some(clear_ink), bg: .Some(clear_ink), hover_bg: .Some(clear_ink), pressed_bg: .Some(clear_ink), pad: ui.Insets.all(0.0) }
+    v.button_box("action", title, .Fill, .Fill, v.style(style), send(if turn.disabled { .Leave } else { .Inspect { index: at ?? turn.first } }))
+    if turn.disabled { return }
+    v.on_key(.Right, ui.Mods {}, send(.Inspect { index: if turn.rtl { turn.back } else { turn.next } }))
+    v.on_key(.Left, ui.Mods {}, send(.Inspect { index: if turn.rtl { turn.next } else { turn.back } }))
+    v.on_key(.Down, ui.Mods {}, send(.Inspect { index: turn.next }))
+    v.on_key(.Up, ui.Mods {}, send(.Inspect { index: turn.back }))
+    v.on_key(.Home, ui.Mods {}, send(.Inspect { index: turn.first }))
+    v.on_key(.End, ui.Mods {}, send(.Inspect { index: turn.last }))
+    // Claim Escape only while there is something to close, so dialogs still receive it.
+    if at.is_some() { v.on_key(.Escape, ui.Mods {}, send(.Leave)) }
+    v.on_input { move e =>
+        let pressed = e.kind is .Down { button: .Left, .. }
+        let hit: Option<u64> = if pressed || e.kind is .Move {
+            let k = if e.rect.w > 0.0 { turn.wide / e.rect.w } else { 1.0 }
+            pick(e.x * k, e.y * k)
+        } else if e.kind is .Leave || e.kind is .Blur || e.kind is .Cancel { .None } else { return .Pass }
+        if hit == at { return if pressed { .Take } else { .Pass } }
+        .Send(send(if hit is .Some(index) { .Inspect { index } } else { .Leave }))
+    }
+}
+
+/// Shares of a whole as wedges. Fold small entries into one, since eight is the most that stay distinct.
+pub fn pie_chart<Msg>(mut v: ui.View<Msg>, key: str, title: str, data: ChartData, state: ChartState, t: poraui.theme.Theme, spec: Pie, send: (ChartEvent) -> Msg) {
+    round_chart(mut v, key, title, data, state, t, spec, 0.0, send)
+}
+
+/// Shares of a whole around a readout of the total, or of the inspected slice.
+pub fn donut_chart<Msg>(mut v: ui.View<Msg>, key: str, title: str, data: ChartData, state: ChartState, t: poraui.theme.Theme, spec: Pie, send: (ChartEvent) -> Msg) {
+    let thickness = if spec.thickness.is_finite() { std.f32.clamp(spec.thickness, 0.05, 0.95) } else { 0.36 }
+    round_chart(mut v, key, title, data, state, t, spec, 1.0 - thickness, send)
+}

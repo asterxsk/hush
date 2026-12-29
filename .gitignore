@@ -8,6 +8,9 @@
 /android/app/build/
 /android/app/src/main/jniLibs/
 /android/local.properties
+/third_party/transcribe/
+/demo-video/
+/HANDOFF.md
 *.part
 *.log
 *.tsbuildinfo

@@ -1,0 +1,237 @@
+/// Boolean controls share one named native action and a paint-only indicator.
+namespace poraui
+
+/// Boolean control options.
+@derive(Copy)
+pub struct Choice {
+    /// Optional visual preview, default Rest uses native interaction.
+    pub preview: poraui.core.Interaction = .Rest
+    /// Checked fill, default Accent.
+    pub color: poraui.core.Color = .Accent
+    /// Control density, default Md.
+    pub size: poraui.core.Size = .Md
+    /// Keep the label accessible but suppress interaction. Default false.
+    pub disabled: bool = false
+    /// Announce an invalid selection. Default false.
+    pub invalid: bool = false
+    /// Mixed checkbox state, default false.
+    pub mixed: bool = false
+    /// Visually hide the label while keeping its accessible name. Default false.
+    pub compact: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum ChoiceKind { Switch, Checkbox, Radio }
+
+priv fn choice_size(kind: ChoiceKind, size: poraui.core.Size) -> (f32, f32) {
+    if kind == .Switch {
+        return match size { .Sm => (32.0, 20.0), .Md => (40.0, 24.0), .Lg => (48.0, 28.0) }
+    }
+    let side: f32 = match size { .Sm => 14.0, .Md => 16.0, .Lg => 18.0 }
+    (side, side)
+}
+
+priv fn switch_thumb_size(size: poraui.core.Size) -> (f32, f32) {
+    match size { .Sm => (16.5, 12.0), .Md => (22.0, 16.0), .Lg => (27.5, 20.0) }
+}
+
+priv fn choice_indicator<Msg>(mut v: ui.View<Msg>, owner: ui.Id, hovered: bool, t: poraui.theme.Theme, spec: Choice, kind: ChoiceKind, checked: bool, w: f32, h: f32) {
+    let role: poraui.core.Color = if spec.invalid { .Danger } else { spec.color }
+    let c = t.role(role)
+    let switch = kind == .Switch
+    let on = checked || spec.mixed
+    let fill = if on { c.color } else if switch { t.default } else { t.field }
+    let active_hover = !spec.disabled && (hovered || spec.preview == .Hover)
+    let active_press = !spec.disabled && spec.preview == .Pressed
+    let preview = if active_press {
+        if on { t.pressed(role) } else if switch { t.pressed(.Default) } else { poraui.core.mix_oklab(fill, t.foreground, 0.12) }
+    } else if active_hover {
+        if on { t.hover(role) } else if switch { t.hover(.Default) } else { t.field_hover() }
+    } else { fill }
+    let border_color = if switch && !spec.invalid { for_blend(t.surface_ring(), t.surface) }
+        else if spec.invalid { t.danger } else { t.border }
+    let outline = if !on { t.border_width } else { 0.0 }
+    let track = ui.Style {
+        radius: if kind == .Checkbox { t.radius * 0.75 } else { h * 0.5 }, focus_for: owner
+        bg: .Some(ink(preview)), border: .Some(ink(border_color)), border_w: outline
+        scale: if kind == .Radio && active_press && continuous(v) { 0.95 } else { 1.0 }
+        transition: .Curve(motion.SWIFT.enter), opacity: opacity(t, spec.disabled)
+    }
+    v.row("track", ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, justify: if switch { .Start } else { .Center }, style: v.style(track) }) { mut v =>
+        if switch {
+            let (base_tw, th) = switch_thumb_size(spec.size)
+            let stretch = if (active_hover || active_press) && continuous(v) { 2.0 } else { 0.0 }
+            let tw = v.spring("thumb_w", base_tw + stretch, motion.SWIFT)
+            let lead_target = if checked { w - base_tw - 4.0 - stretch } else { 4.0 }
+            let lead = v.spring("position", lead_target, motion.SWIFT)
+            v.spacer("lead", .Fixed(std.f32.max(0.0, lead)), .Hug)
+            let thumb_fill = if spec.disabled && !checked { poraui.core.soft_mix(t.default_foreground, 0.20) }
+                else if spec.disabled { poraui.core.soft_mix(c.foreground, 0.40) }
+                else if checked { c.foreground }
+                else if t.is_dark() { t.muted }
+                else { poraui.core.rgba32(0xffffffff) }
+            let thumb = ui.Style { corners: .Capsule, bg: .Some(ink(thumb_fill)), shadow_blur: 2.0, shadow_alpha: 0.18, shadow_dy: 1.0 }
+            v.rect("thumb", ui.Box { w: .Fixed(tw), h: .Fixed(th), style: v.style(thumb) })
+        } else if kind == .Radio {
+            let dot_scale = v.spring("dot_scale", if checked { 1.0 } else { 0.0 }, motion.SWIFT)
+            if dot_scale > 0.01 {
+                let dot_side = if active_press && continuous(v) { h * 0.5 } else { h * 0.375 }
+                let dot = ui.Style { corners: .Circle, bg: .Some(ink(c.foreground)), scale: dot_scale }
+                v.rect("dot", square(dot_side, v.style(dot)))
+            }
+        } else {
+            let mark_scale = v.spring("mark_scale", if on { 1.0 } else { 0.0 }, motion.SWIFT)
+            if mark_scale > 0.01 {
+                let mark_style = v.style(ui.Style { scale: mark_scale })
+                v.row("mark_wrap", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), align: .Center, justify: .Center, style: mark_style }) { mut v =>
+                    pora_icon(mut v, "mark", if spec.mixed { .Minus } else { .Check }, 12.0, c.foreground, "")
+                }
+            }
+        }
+    }
+}
+
+priv fn choice<Msg>(mut v: ui.View<Msg>, key: str, label: str, checked: bool, t: poraui.theme.Theme, spec: Choice, kind: ChoiceKind, move change: Msg, bind: (mut ui.View<Msg>) -> ()) {
+    let switch = kind == .Switch
+    let (w, h) = choice_size(kind, spec.size)
+    let height = std.f32.max(h, 24.0)
+    let face = font(control_font(t, spec.size), ui.FACE_MEDIUM)
+    let extra = if spec.compact { 0.0 } else { measure_ui_text(mut v, label, face) + 12.0 }
+    let width: ui.Sizing = .Fixed(w + extra)
+    v.stack(key, ui.Box { w: width, h: .Fixed(height) }) { mut v =>
+        let owner = v.scope_id().child("action")
+        let hovered = !spec.disabled && v.is_hovered(owner)
+        let label_color = if spec.compact { clear() } else if spec.invalid { t.danger } else { t.foreground }
+        let style = ui.Style {
+            font: face, text_trim: .Cap, bg: .Some(ui.Color.clear()), text_align: .Some(if v.rtl() { .Right } else { .Left }), color: .Some(ink(label_color))
+            pad: ui.Insets { left: if spec.compact { 0.0 } else { w + 12.0 }, top: 0.0, bottom: 0.0, right: 0.0 }
+            opacity: opacity(t, spec.disabled)
+        }
+        v.button_box("action", label, .Fill, .Fill, v.style(style), move change)
+        bind(mut v)
+        let flags = field_flags(spec.disabled, spec.invalid)
+        if kind == .Radio {
+            let selected = if checked { ui.CHECKED | ui.SELECTED } else { 0u8 }
+            v.describe(flags | ui.SELECTABLE | selected, "Radio option")
+        } else {
+            // Both native hosts map Blood's Switch to their check-box control type.
+            // A mixed check box uses the exact lowercase ABI sentinel with CHECKED unset.
+            let mixed = kind == .Checkbox && spec.mixed
+            let on = checked && !mixed
+            v.describe_switch(on)
+            let value = if mixed { "mixed" } else if !switch { "" } else if on { "On" } else { "Off" }
+            v.describe(flags | (if on { ui.CHECKED } else { 0u8 }), value)
+        }
+        v.row("indicator", ui.Box { w: width, h: .Fill, align: .Center }) { mut v =>
+            v.decorative()
+            choice_indicator(mut v, owner, hovered, t, spec, kind, checked, w, h)
+        }
+    }
+}
+
+/// Controlled switch. The model owns checked state, the view owns thumb velocity.
+pub fn switch<Msg>(mut v: ui.View<Msg>, key: str, label: str, checked: bool, t: poraui.theme.Theme, spec: Choice, move change: Msg) {
+    choice(mut v, key, label, checked, t, spec, .Switch, move change) { mut _v => () }
+}
+
+/// Controlled checkbox with a separately announced mixed state.
+pub fn checkbox<Msg>(mut v: ui.View<Msg>, key: str, label: str, checked: bool, t: poraui.theme.Theme, spec: Choice, move change: Msg) {
+    choice(mut v, key, label, checked, t, spec, .Checkbox, move change) { mut _v => () }
+}
+
+/// A single-selection group with wrapping arrow navigation and a controlled active index.
+pub fn radio_group<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, items: [Item], selected: u64, t: poraui.theme.Theme, spec: Choice, send: (Navigation) -> Msg) {
+    let (w, _) = choice_size(.Radio, spec.size)
+    let indent_pad = if v.rtl() { ui.Insets { right: w + 12.0 } } else { ui.Insets { left: w + 12.0 } }
+    v.col(key, ui.Box { gap: 12.0 }) { mut v =>
+        let parent = v.scope_id()
+        let secondary = v.style(label_style(t.muted, t.font_xs, ui.FACE_REGULAR))
+        let secondary_disabled = v.style(ui.Style { opacity: opacity(t, true), ..label_style(t.muted, t.font_xs, ui.FACE_REGULAR) })
+        for i in 0..items.len() {
+            let item = items[i]
+            let disabled = spec.disabled || item.disabled
+            v.col_ix(i, ui.Box { gap: 2.0 }) { mut v =>
+                choice(mut v, "control", item.label, i == selected, t, Choice { disabled, ..spec }, .Radio, send(navigation_target(parent, i, true, false))) { mut v =>
+                    if !disabled { rove(mut v, parent, items, i, true, send) }
+                }
+                if !item.detail.is_empty() {
+                    let detail_st = if disabled { secondary_disabled } else { secondary }
+                    v.row("indent", ui.Box { pad: indent_pad }) { mut v => v.text("detail", item.detail, detail_st) }
+                }
+            }
+        }
+    }
+}
+
+/// Multi-select checkboxes using stable-key membership, including disabled options.
+pub fn checkbox_group<Msg>(mut v: ui.View<Msg>, key: str, items: [Item], selected: poraui.core.SelectedKeys, t: poraui.theme.Theme, spec: Choice, send: (u64) -> Msg) {
+    let (w, _) = choice_size(.Checkbox, spec.size)
+    let indent_pad = if v.rtl() { ui.Insets { right: w + 12.0 } } else { ui.Insets { left: w + 12.0 } }
+    v.col(key, ui.Box { gap: 12.0 }) { mut v =>
+        let secondary = v.style(label_style(t.muted, t.font_xs, ui.FACE_REGULAR))
+        let secondary_disabled = v.style(ui.Style { opacity: opacity(t, true), ..label_style(t.muted, t.font_xs, ui.FACE_REGULAR) })
+        for i in 0..items.len() {
+            let item = items[i]
+            let disabled = spec.disabled || item.disabled
+            v.col_ix(i, ui.Box { gap: 2.0 }) { mut v =>
+                checkbox(mut v, "control", item.label, selected.contains(item.key), t, Choice { disabled, ..spec }, send(i))
+                if !item.detail.is_empty() {
+                    let detail_st = if disabled { secondary_disabled } else { secondary }
+                    v.row("indent", ui.Box { pad: indent_pad }) { mut v => v.text("detail", item.detail, detail_st) }
+                }
+            }
+        }
+    }
+}
+
+/// Layout, labeling and validation options for a group of switches.
+pub struct SwitchGroup {
+    /// Accessible group label. Empty omits the header label.
+    pub label: str = ""
+    /// Optional supporting description rendered under the label. Empty by default.
+    pub description: str = ""
+    /// Optional validation error message. Non-empty forces invalid state across the group.
+    pub error: str = ""
+    /// Axis for child switches, default Vertical.
+    pub orientation: poraui.core.Orientation = .Vertical
+    /// Shared switch presentation (color, size, disabled, invalid, preview, compact).
+    pub choice: Choice = Choice {}
+}
+
+/// Controlled group of switches keyed by stable item IDs, matching PoraUI SwitchGroup.
+pub fn switch_group<Msg>(mut v: ui.View<Msg>, key: str, items: [Item], selected: poraui.core.SelectedKeys, t: poraui.theme.Theme, spec: SwitchGroup, send: (u64) -> Msg) {
+    let (w, _) = choice_size(.Switch, spec.choice.size)
+    let invalid = spec.choice.invalid || !spec.error.is_empty()
+    let has_header = !spec.label.is_empty() || !spec.description.is_empty()
+    let vertical = spec.orientation == .Vertical
+    v.col(key, ui.Box { gap: if has_header { 24.0 } else { 0.0 } }) { mut v =>
+        if has_header {
+            v.col("header", ui.Box { gap: 4.0 }) { mut v =>
+                if !spec.label.is_empty() {
+                    let label_color = if invalid { t.danger } else { t.foreground }
+                    v.text("label", spec.label, v.style(ui.Style { opacity: opacity(t, spec.choice.disabled), ..label_style(label_color, t.font_sm, ui.FACE_MEDIUM) }))
+                }
+                if !spec.description.is_empty() { description(mut v, "description", spec.description, t) }
+            }
+        }
+        let secondary = v.style(label_style(t.muted, t.font_xs, ui.FACE_REGULAR))
+        let secondary_disabled = v.style(ui.Style { opacity: opacity(t, true), ..label_style(t.muted, t.font_xs, ui.FACE_REGULAR) })
+        let indent_pad = if v.rtl() { ui.Insets { right: w + 12.0 } } else { ui.Insets { left: w + 12.0 } }
+        axis(mut v, "items", vertical, ui.Box { gap: 16.0 }) { mut v =>
+            for i in 0..items.len() {
+                let item = items[i]
+                let disabled = spec.choice.disabled || item.disabled
+                v.col_ix(i, ui.Box { gap: 2.0 }) { mut v =>
+                    switch(mut v, "control", item.label, selected.contains(item.key), t, Choice { disabled, invalid, ..spec.choice }, send(i))
+                    if !item.detail.is_empty() {
+                        let detail_st = if disabled { secondary_disabled } else { secondary }
+                        v.row("indent", ui.Box { pad: indent_pad }) { mut v => v.text("detail", item.detail, detail_st) }
+                    }
+                }
+            }
+        }
+        if !spec.error.is_empty() { field_error(mut v, "error", spec.error, t) }
+    }
+    let group_label = if !spec.label.is_empty() { spec.label } else { spec.description }
+    if !group_label.is_empty() || invalid { v.describe(if invalid { INVALID } else { 0u8 }, group_label) }
+}

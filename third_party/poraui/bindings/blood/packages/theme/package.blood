@@ -1,0 +1,9 @@
+Package {
+    name: "poraui.theme"
+    version: "0.2.0"
+    caps: []
+    deps: [
+        Dep { name: "color", source: .Blood }
+        Dep { name: "poraui.core", source: .Path { path: "../core" } }
+    ]
+}

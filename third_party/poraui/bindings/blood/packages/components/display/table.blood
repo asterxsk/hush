@@ -1,0 +1,114 @@
+/// Sortable table sharing the same virtualized window as ListBox.
+namespace poraui
+
+/// Column heading, width and sorting behavior.
+pub struct TableColumn {
+    /// Accessible column heading.
+    pub title: str
+    /// Column width, default equal share of available space.
+    pub width: ui.Sizing = .Fill
+    /// Toggle sorting on activation, enabled by default.
+    pub sortable: bool = true
+}
+
+@derive(Copy)
+priv struct StatusStyles {
+    fill: ui.StyleId
+    label: ui.StyleId
+}
+
+priv fn status_styles<Msg>(mut v: ui.View<Msg>, role: poraui.core.Color, t: poraui.theme.Theme) -> StatusStyles {
+    // Composite status badges opaquely against t.surface so selected row tints never bleed through.
+    let soft = t.soft(role, false)
+    let mixed = ink(t.surface).over_srgb(ink(soft), soft.a)
+    let fill = poraui.core.RgbaColor { r: mixed.r, g: mixed.g, b: mixed.b, a: 1.0 }
+    StatusStyles {
+        fill: v.style(rounded(fill))
+        label: v.style(cap_label_style(t.soft_foreground(role), t.font_xs, ui.FACE_MEDIUM))
+    }
+}
+
+priv fn table_styles<Msg>(mut v: ui.View<Msg>, t: poraui.theme.Theme, enabled: bool) -> [StatusStyles; 5] {
+    if !enabled { return [StatusStyles { fill: ui.StyleId.none(), label: ui.StyleId.none() }; 5] }
+    [status_styles(mut v, .Default, t), status_styles(mut v, .Accent, t),
+        status_styles(mut v, .Success, t), status_styles(mut v, .Warning, t), status_styles(mut v, .Danger, t)]
+}
+
+priv fn status_index(role: poraui.core.Color) -> u64 {
+    match role { .Default => 0, .Accent => 1, .Success => 2, .Warning => 3, .Danger => 4 }
+}
+
+priv fn table_cells<Msg>(mut v: ui.View<Msg>, row: Item, styles: RowStyles, columns: [TableColumn], badges: [StatusStyles; 5], picked: bool) {
+    for j in 0..columns.len() {
+        v.col_ix(j, ui.Box { w: columns[j].width, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            if row.status is .Some(role) && j + 1 == columns.len() {
+                let badge = badges[status_index(role)]
+                v.row("status", ui.Box { w: .Hug, pad: ui.Insets.xy(6.0, 0.0), h: .Fixed(22.0), align: .Center, style: badge.fill }) { mut v =>
+                    v.text("value", cell(row, j), badge.label)
+                }
+            } else {
+                let cell_style = if j == 0 { styles.title } else if picked && !row.danger { styles.selected_detail } else { styles.detail }
+                v.text_box("value", cell(row, j), .Fill, .Hug, cell_style)
+            }
+        }
+    }
+}
+
+priv fn header_content<Msg>(mut v: ui.View<Msg>, col: TableColumn, sort: Option<TableSort>, index: u64, label: ui.StyleId, t: poraui.theme.Theme) {
+    v.text("heading", col.title, label)
+    v.describe_heading()
+    if sort is .Some(order) && order.column == index {
+        pora_icon(mut v, "sort", if order.descending { .ChevronDown } else { .ChevronUp }, 12.0, t.muted, "")
+    }
+}
+
+/// Render column headers and virtualized rows. The leading cell is Item.label.
+pub fn table<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, c: Collection, columns: [TableColumn], t: poraui.theme.Theme, spec: ListBox, send: (ListEvent) -> Msg) {
+    let tray_radius = t.capped(t.radius * 2.5)
+    let tray = solid(t.surface_secondary, tray_radius)
+    let body_card = elevated(t, t.surface, t.capped(t.radius * 2.0), false)
+    let tray_pad = ui.Insets { left: 4.0, right: 4.0, top: 0.0, bottom: 4.0 }
+    v.col(key, ui.Box { w: spec.width, pad: tray_pad, style: v.style(tray) }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(40.0), pad: ui.Insets.xy(4.0, 0.0), align: .Center }) { mut v =>
+            let label_plain = v.style(cap_label_style(t.muted, t.font_xs, ui.FACE_MEDIUM))
+            let label_sort = v.style(ui.Style { hover_color: .Some(ink(t.foreground)), inherit_hover: true, ..cap_label_style(t.muted, t.font_xs, ui.FACE_MEDIUM) })
+            let sep_style = v.style(solid(t.separator, 0.0))
+            let ring_radius = std.f32.max(0.0, tray_radius - 6.0)
+            let ring = if c.focus_header is .Some(col) && col < columns.len() {
+                v.style(ui.Style { radius: ring_radius, focus_for: v.scope_id().index(col) })
+            } else { ui.StyleId.none() }
+            for i in 0..columns.len() {
+                let col = columns[i]
+                let sortable = col.sortable && !spec.disabled
+                let label = if sortable { label_sort } else { label_plain }
+                let cell_box = ui.Box { w: col.width, h: .Fill, pad: ui.Insets.xy(12.0, 0.0), align: .Center, justify: .SpaceBetween, gap: 4.0 }
+                if sortable && c.focus_header == .Some(i) {
+                    v.stack_ix(i, ui.Box { w: col.width, h: .Fill }) { mut v =>
+                        v.row("cell", ui.Box { w: .Fill, ..cell_box }) { mut v =>
+                            header_content(mut v, col, c.order, i, label, t)
+                        }
+                        inset_focus_ring(mut v, ring, ui.Insets.all(4.0))
+                    }
+                } else {
+                    v.row_ix(i, cell_box) { mut v => header_content(mut v, col, c.order, i, label, t) }
+                }
+                if sortable {
+                    v.on_click(send(.Sort(i)))
+                    v.on_input { move e =>
+                        if e.kind is .Focus && c.focus_header != .Some(i) { return .Send(send(.Focus { index: i, header: true })) }
+                        .Pass
+                    }
+                    v.describe(0, col.title)
+                }
+                if i + 1 < columns.len() {
+                    v.row_ix(columns.len() + i, ui.Box { w: .Fixed(t.border_width), h: .Fixed(16.0), style: sep_style }) { mut v =>
+                        v.decorative()
+                    }
+                }
+            }
+        }
+        v.col("surface", ui.Box { w: .Fill, pad: ui.Insets.all(4.0), style: v.style(body_card) }) { mut v =>
+            collection_view(mut v, "body", c, t, ListBox { width: .Fill, surface: false, ..spec }, columns, send)
+        }
+    }
+}

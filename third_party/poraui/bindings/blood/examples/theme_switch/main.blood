@@ -1,0 +1,87 @@
+/// Theme editing without global state. One sparse document drives every token.
+namespace theme_switch
+
+@derive(Copy)
+priv enum Msg { Toggle, Preset { value: poraui.theme.Preset }, Vibrant, Radius { points: f32 }, Restore, Notify }
+
+priv struct Model {
+    source: poraui.theme.ThemeDocument
+    theme: poraui.theme.Theme
+    initial: poraui.theme.Preset
+    notify: bool = true
+}
+
+priv const SKINS: [poraui.theme.Preset; 8] = [.Default, .Poracode, .Emerald, .Rose, .Amber, .Violet, .Cyan, .BloodRed]
+priv const LABELS: [str; 8] = ["Pora Crimson", "Poracode", "Emerald", "Rose", "Amber", "Violet", "Cyan", "Blood Red"]
+
+priv fn create(o: poraui.capture.Options) -> Model {
+    let appearance: poraui.theme.Appearance = if o.dark || o.scene == "dark" || o.scene == "amber-dark" { .Dark } else { .Light }
+    let preset: poraui.theme.Preset = match o.scene { "emerald" => .Emerald, "rose" => .Rose, "amber-dark" => .Amber, _ => o.accent }
+    let source = poraui.theme.ThemeDocument { appearance, preset }
+    let theme = source.resolve()
+    Model { source: move source, theme: move theme, initial: o.accent }
+}
+
+impl ui.App<Msg> for Model {
+    fn draw(s: Model, mut v: ui.View<Msg>) {
+        let t = s.theme
+        let width = std.f32.clamp(v.width() - 48.0, 264.0, 528.0)
+        poraui.page(mut v, "page", t) { mut v =>
+            poraui.card(mut v, "card", t, poraui.Card { width: .Fixed(width), padding: 22.0, gap: 18.0 }) { mut v =>
+                v.row("title", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    poraui.pora_icon(mut v, "icon", .Palette, 24.0, t.accent, "")
+                    poraui.heading(mut v, "heading", "Theme Studio", t, .H2)
+                    v.spacer("gap", .Fill, .Hug)
+                    poraui.button(mut v, "theme", if t.is_dark() { "Light" } else { "Dark" }, t, poraui.Button { variant: .Outline, icon: .Some(.SunMoon), size: .Sm }, .Toggle)
+                }
+                poraui.description(mut v, "intro", "Adjust the accent and corners. All controls read the same theme.", t)
+                v.col("palette", ui.Box { gap: 8.0 }) { mut v =>
+                    let columns = if width >= 480.0 { 4u64 } else if width >= 375.0 { 3u64 } else { 2u64 }
+                    for r in 0..((SKINS.len() + columns - 1) / columns) {
+                        v.row_ix(r, ui.Box { gap: 8.0 }) { mut v =>
+                            for col in 0..columns {
+                                let i = r * columns + col
+                                if i >= SKINS.len() { break }
+                                let preset = SKINS[i]
+                                v.row_ix(col, ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                                    poraui.color_swatch(mut v, "sample", poraui.core.PickerColor.from_linear(preset.accent(t.is_dark())), 20.0, t)
+                                    poraui.toggle_button(mut v, "skin", LABELS[i], preset == t.preset, t, poraui.Button { size: .Sm }, .Preset(preset))
+                                }
+                            }
+                        }
+                    }
+                }
+                poraui.separator(mut v, "divider", .Horizontal, t)
+                poraui.slider(mut v, "radius", "Corner radius", t.radius, t, poraui.Slider { min: 0.0, max: 20.0, width: width - 48.0 }) { x => .Radius(x) }
+                poraui.switch(mut v, "vibrant", "Vibrant palette", t.vibrant, t, poraui.Choice {}, .Vibrant)
+                poraui.switch(mut v, "notify", "Notifications", s.notify, t, poraui.Choice {}, .Notify)
+                poraui.alert(mut v, "preview", t, poraui.Alert { title: "Changes appear immediately", color: .Accent, radius: .Some(t.radius), description: "Save only overrides. Hover and pressed colors stay live." }, .None)
+                poraui.card_footer(mut v) { mut v =>
+                    poraui.chip(mut v, "accent", "Accent", t, poraui.Chip { color: .Accent })
+                    v.spacer("space", .Fill, .Hug)
+                    poraui.button(mut v, "restore", "Restore defaults", t, poraui.Button { icon: .Some(.RotateCcw) }, .Restore)
+                }
+            }
+        }
+    }
+
+    fn on(mut s: Model, msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+        match msg {
+            .Toggle => s.source.appearance = if s.theme.is_dark() { .Light } else { .Dark }
+            .Preset(preset) => s.source.preset = preset
+            .Vibrant => s.source.vibrant = !s.source.vibrant
+            .Radius(x) => s.source.radius = .Some(x)
+            .Restore => s.source = poraui.theme.ThemeDocument { appearance: s.source.appearance, preset: s.initial }
+            .Notify => s.notify = !s.notify
+        }
+        s.theme = s.source.resolve()
+    }
+}
+
+/// Run the preset editor or capture the default, dark, emerald, rose and amber-dark scenes.
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        poraui.capture.command_themed<Model, Msg>("PoraUI · Theme Studio", ["default", "dark", "emerald", "rose", "amber-dark"],
+            { _ => poraui.capture.Size { width: 640, height: 600 } }, { s => .Some(s.theme.is_dark()) }, create)
+    }
+}

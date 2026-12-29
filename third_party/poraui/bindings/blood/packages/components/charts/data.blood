@@ -1,0 +1,374 @@
+/// Application-owned chart input and interaction state, prepared once and drawn without allocating.
+namespace poraui
+
+/// Most series a cartesian chart, or slices a pie, can hold. One bit per entry tracks visibility.
+pub const CHART_LIMIT: u64 = 64
+
+/// One named line, area, bar group or slice ring.
+pub struct ChartSeries {
+    /// Name shown in the legend and tooltip. Colors follow position, so keep the order stable.
+    pub label: str
+    /// One value per category. NaN marks a missing point and leaves a gap.
+    pub values: Vec<f64>
+    /// Replace the theme's color for this series. None by default.
+    pub color: Option<poraui.core.RgbaColor> = .None
+    /// Draw as a line over the bars or areas, on the same value axis. Off by default. Stacks leave it
+    /// out, and charts of shares ignore it.
+    pub line: bool = false
+    /// Break this series' line into dashes, for a forecast or an earlier period. Off by default.
+    pub dashed: bool = false
+}
+
+/// A line across the plot at one value, such as a goal or a limit. The axis widens to include it.
+pub struct ChartTarget {
+    /// Where the line sits on the value axis.
+    pub value: f64
+    /// Short name beside the line, also spoken in the summary.
+    pub label: str
+    /// Line color. None by default, which follows the theme's text.
+    pub color: Option<poraui.core.RgbaColor> = .None
+}
+
+priv struct ChartColumn {
+    label: str
+    color: Option<poraui.core.RgbaColor>
+    line: bool
+    dashed: bool
+    now: Vec<f64>
+    // The two states before this one. A morph interrupted by a second update continues from what
+    // is on screen instead of jumping.
+    was: Vec<f64>
+    before: Vec<f64>
+}
+
+/// Categories and series. Build it once, change it with [[ChartData.update]] and keep it in the model.
+pub struct ChartData {
+    priv labels: Vec<str>
+    priv columns: Vec<ChartColumn>
+    priv format: poraui.core.ChartFormat
+    priv prefix: str = ""
+    priv suffix: str = ""
+    priv value_title: str = ""
+    priv category_title: str = ""
+    priv targets: Vec<ChartTarget> = []
+    priv notes: Vec<str> = []
+    priv colors: Vec<Option<poraui.core.RgbaColor>> = []
+    priv min: Option<f64> = .None
+    priv max: Option<f64> = .None
+    priv generation: u64 = 0
+    priv summary: str = ""
+}
+
+priv fn finite_or_gap(x: f64) -> f64 { if x.is_finite() { x } else { std.f64.NAN } }
+
+priv fn chart_columns(move series: Vec<ChartSeries>, count: u64) -> Vec<ChartColumn> {
+    let columns = Vec.with_capacity<ChartColumn>(series.len())
+    for s in move series {
+        let item = move s
+        let now = [if i < item.values.len() { finite_or_gap(item.values[i]) } else { std.f64.NAN } for i in 0..count]
+        columns.push(ChartColumn { label: item.label.clone(), color: item.color, line: item.line, dashed: item.dashed, was: now.clone(), before: now.clone(), now: move now })
+    }
+    move columns
+}
+
+/// Prepare a chart. Values past the last category are ignored and absent ones become gaps.
+pub fn ChartData.new(move categories: Vec<str>, move series: Vec<ChartSeries>, format: poraui.core.ChartFormat) -> ChartData
+    requires series.len() <= CHART_LIMIT
+{
+    let count = categories.len()
+    let d = ChartData { labels: move categories, columns: chart_columns(move series, count), format }
+    d.summarize()
+    move d
+}
+
+/// Put a unit around every number: `with_unit("€", "")` or `with_unit("", " ms")`. Keep both within
+/// 12 bytes together so labels never allocate.
+pub fn ChartData.with_unit(move d: ChartData, prefix: str, suffix: str) -> ChartData {
+    d.prefix = prefix.clone()
+    d.suffix = suffix.clone()
+    d.summarize()
+    move d
+}
+
+/// Name the axes of a line, area or bar chart. An empty title takes no room.
+pub fn ChartData.with_titles(move d: ChartData, value: str, category: str) -> ChartData {
+    d.value_title = value.clone()
+    d.category_title = category.clone()
+    d.summarize()
+    move d
+}
+
+/// Draw reference lines on a line, area or bar chart.
+pub fn ChartData.with_targets(move d: ChartData, move targets: Vec<ChartTarget>) -> ChartData {
+    d.set_targets(move targets)
+    move d
+}
+
+/// Replace the reference lines. The axis glides if they change its range.
+pub fn ChartData.set_targets(mut d: ChartData, move targets: Vec<ChartTarget>) {
+    d.targets = move targets
+    d.summarize()
+}
+
+/// Add one short line per category to the tooltip and the spoken readout, such as "Price change". An
+/// empty string adds nothing.
+pub fn ChartData.with_notes(move d: ChartData, move notes: Vec<str>) -> ChartData {
+    d.set_notes(move notes)
+    move d
+}
+
+/// Replace the notes. [[ChartData.update]] clears them, because they belong to the old categories.
+pub fn ChartData.set_notes(mut d: ChartData, move notes: Vec<str>) { d.notes = move notes }
+
+/// Note for one category, or empty when it has none.
+pub fn ChartData.note(d: ChartData, index: u64) -> view str { if index < d.notes.len() { d.notes[index] } else { "" } }
+
+/// Give slices or rings colors of their own, in category order, such as a warning tone for a full disk.
+/// None, or a missing entry, follows the theme. Line, area, bar and radar charts color by series instead.
+pub fn ChartData.with_colors(move d: ChartData, move colors: Vec<Option<poraui.core.RgbaColor>>) -> ChartData {
+    d.set_colors(move colors)
+    move d
+}
+
+/// Replace the colors of slices or rings. [[ChartData.update]] keeps them.
+pub fn ChartData.set_colors(mut d: ChartData, move colors: Vec<Option<poraui.core.RgbaColor>>) { d.colors = move colors }
+
+/// Fix one or both ends of the value axis: `with_range(.Some(0.0), .Some(100.0))`. None follows the
+/// data. Marks past a fixed end are cut off there, and bars and areas always keep zero in view.
+pub fn ChartData.with_range(move d: ChartData, min: Option<f64>, max: Option<f64>) -> ChartData {
+    d.set_range(min, max)
+    move d
+}
+
+/// Change the fixed ends. The axis glides to the new range.
+pub fn ChartData.set_range(mut d: ChartData, min: Option<f64>, max: Option<f64>) {
+    d.min = min
+    d.max = max
+}
+
+/// Spell a value with this chart's format and unit.
+pub fn ChartData.text(d: ChartData, value: f64) -> str { d.format.text_with(value, d.prefix, d.suffix) }
+
+priv fn carry(old: [f64], target: [f64]) -> Vec<f64> {
+    [if i < old.len() { old[i] } else { target[i] } for i in 0..target.len()]
+}
+
+/// Replace the data. Series with the same label glide to their new values, new ones appear in place.
+pub fn ChartData.update(mut d: ChartData, move categories: Vec<str>, move series: Vec<ChartSeries>)
+    requires series.len() <= CHART_LIMIT
+{
+    let columns = chart_columns(move series, categories.len())
+    for next in mut columns {
+        for old in d.columns {
+            if old.label == next.label {
+                next.before = carry(old.was.view_of(), next.now.view_of())
+                next.was = carry(old.now.view_of(), next.now.view_of())
+                break
+            }
+        }
+    }
+    d.labels = move categories
+    d.columns = move columns
+    d.notes = []
+    d.generation += 1
+    d.summarize()
+}
+
+/// Number of categories.
+pub fn ChartData.len(d: ChartData) -> u64 { d.labels.len() }
+
+/// Number of series.
+pub fn ChartData.series(d: ChartData) -> u64 { d.columns.len() }
+
+/// Category label, or empty when out of range.
+pub fn ChartData.category(d: ChartData, index: u64) -> view str { if index < d.labels.len() { d.labels[index] } else { "" } }
+
+/// Series label, or empty when out of range.
+pub fn ChartData.name(d: ChartData, series: u64) -> view str { if series < d.columns.len() { d.columns[series].label } else { "" } }
+
+/// Target value, or NaN when missing or out of range.
+pub fn ChartData.value(d: ChartData, series: u64, index: u64) -> f64 {
+    if series >= d.columns.len() || index >= d.labels.len() { return std.f64.NAN }
+    d.columns[series].now[index]
+}
+
+/// Plain-language description of every series: its range, where the extremes fall and the latest value.
+pub fn ChartData.summary(d: ChartData) -> view str { d.summary }
+
+priv fn ChartData.summarize(mut d: ChartData) {
+    let out = ""
+    let n = d.labels.len()
+    if n == 0 || d.columns.is_empty() {
+        d.summary = "No data"
+        return
+    }
+    out.push(if n == 1 { "1 point, ${d.labels[0]}." } else { "$n points, ${d.labels[0]} to ${d.labels[n - 1]}." })
+    for c in d.columns {
+        let low: Option<u64> = .None
+        let high: Option<u64> = .None
+        let last: Option<u64> = .None
+        for i in 0..n {
+            if !c.now[i].is_finite() { continue }
+            if low is .Some(k) { if c.now[i] < c.now[k] { low = .Some(i) } } else { low = .Some(i) }
+            if high is .Some(k) { if c.now[i] > c.now[k] { high = .Some(i) } } else { high = .Some(i) }
+            last = .Some(i)
+        }
+        if n == 1 && last is .Some(z) {
+            out.push(" ${c.label}: ${d.text(c.now[z])}.")
+        } else if low is .Some(a) && high is .Some(b) && last is .Some(z) {
+            out.push(" ${c.label}: low ${d.text(c.now[a])} at ${d.labels[a]}, high ${d.text(c.now[b])} at ${d.labels[b]}, latest ${d.text(c.now[z])}.")
+        } else { out.push(" ${c.label}: no data.") }
+    }
+    for x in d.targets { if x.value.is_finite() { out.push(" ${x.label}: ${d.text(x.value)}.") } }
+    if !d.value_title.is_empty() { out.push(" Values: ${d.value_title}.") }
+    if !d.category_title.is_empty() { out.push(" Categories: ${d.category_title}.") }
+    d.summary = move out
+}
+
+// `phase` counts generations: 0 is the current data, -1 the previous one.
+priv fn chart_sample(d: ChartData, series: u64, index: u64, phase: f32) -> f64 {
+    let c = d.columns[series]
+    let target = c.now[index]
+    if phase >= 0.0 { return target }
+    let from = if phase >= -1.0 { c.was[index] } else { c.before[index] }
+    let to = if phase >= -1.0 { target } else { c.was[index] }
+    // A point that appears or disappears has nothing to travel from.
+    if !from.is_finite() || !to.is_finite() { return target }
+    let t = if phase >= -1.0 { phase + 1.0 } else { std.f32.max(0.0, phase + 2.0) }
+    from + (to - from) * t.to_f64()
+}
+
+/// What the reader is looking at, how far they zoomed and which entries they switched off. Keep one per chart.
+@derive(Copy, Eq, Show)
+pub struct ChartState {
+    /// Inspected category or slice. None hides the crosshair and tooltip.
+    pub active: Option<u64> = .None
+    priv hidden: u64 = 0
+    // Categories on show, from the first up to but not including `to`. An empty window shows all of them.
+    priv from: f32 = 0.0
+    priv to: f32 = 0.0
+    // Where a drag began: a category in the plot, or the distance into the window on the range bar.
+    priv anchor: Option<u32> = .None
+    priv held: Option<f32> = .None
+    // Keys and buttons glide to the new window. A window under the finger must not lag behind it.
+    priv glide: bool = false
+}
+
+/// Pointer, touch, keyboard and legend intents. Pass each one to [[ChartState.apply]].
+@derive(Copy, Eq, Show)
+pub enum ChartEvent {
+    /// Move the crosshair to a category, or highlight a slice.
+    Inspect { index: u64 }
+    /// The pointer or keyboard focus left the plot.
+    Leave
+    /// Show or hide one series or slice.
+    Toggle { index: u64 }
+    /// Show the categories from one position up to another, counted from zero. `from: 9.0, to: 12.0`
+    /// is the last quarter of a year. An empty range shows everything. Send it from your own buttons too.
+    Zoom { from: f32, to: f32, glide: bool }
+    /// A drag selects a range between two categories.
+    Select { from: u64, to: u64 }
+    /// The range bar was pressed or dragged at a category position.
+    Pan { at: f32 }
+    /// The drag ended. A selection of two or more categories becomes the zoom.
+    Drop
+}
+
+/// Nothing inspected, everything on show and every series switched on.
+pub fn ChartState.new() -> ChartState { ChartState {} }
+
+/// Apply one intent.
+pub fn ChartState.apply(mut s: ChartState, event: ChartEvent) {
+    match event {
+        .Inspect { index } => {
+            s.active = .Some(index)
+            s.reveal(index.to_f32())
+        }
+        .Leave => {
+            s.active = .None
+            s.anchor = .None
+            s.held = .None
+        }
+        .Toggle { index } => if index < CHART_LIMIT { s.hidden = s.hidden ^ (1u64 << index) }
+        .Zoom { from, to, glide } => s.show(from, to, glide)
+        .Select { from, to } => {
+            s.active = .Some(to)
+            s.anchor = .Some(std.num.min(from, 0xffff_ffffu64).to_u32())
+        }
+        .Pan { at } => s.pan(at)
+        .Drop => {
+            if s.anchor is .Some(a) && s.active is .Some(b) && a.to_u64() != b {
+                s.show(std.num.min(a.to_u64(), b).to_f32(), std.num.max(a.to_u64(), b).to_f32() + 1.0, true)
+            }
+            s.anchor = .None
+            s.held = .None
+        }
+    }
+}
+
+priv fn ChartState.show(mut s: ChartState, from: f32, to: f32, glide: bool) {
+    let sound = from.is_finite() && to.is_finite() && to > from
+    s.from = if sound { from } else { 0.0 }
+    s.to = if sound { to } else { 0.0 }
+    s.glide = glide
+}
+
+// Follow the crosshair when keys carry it past the edge of the window.
+priv fn ChartState.reveal(mut s: ChartState, index: f32) {
+    let span = s.to - s.from
+    if !(span > 0.0) { return }
+    if index < s.from - WINDOW_SLACK { s.show(index, index + span, true) }
+    else if index + 1.0 > s.to + WINDOW_SLACK { s.show(index + 1.0 - span, index + 1.0, true) }
+}
+
+priv fn ChartState.pan(mut s: ChartState, at: f32) {
+    let span = s.to - s.from
+    if !(span > 0.0) || !at.is_finite() { return }
+    // A press beside the thumb brings it under the pointer. A press on it keeps the grip.
+    let outside = at < s.from || at > s.to
+    let grip = s.held ?? (if outside { span * 0.5 } else { at - s.from })
+    let glide = if s.held.is_some() { false } else { outside }
+    s.held = .Some(grip)
+    s.show(at - grip, at - grip + span, glide)
+}
+
+// f32 holds a position among a hundred thousand categories to within this much.
+priv const WINDOW_SLACK: f32 = 0.02
+
+// Categories on show as a start and an end. A chart needs two to have a shape.
+priv fn chart_window(s: ChartState, count: u64) -> (f32, f32) {
+    let n = count.to_f32()
+    if !(s.to > s.from) || count <= 2 { return (0.0, n) }
+    let span = std.f32.clamp(s.to - s.from, 2.0, n)
+    let from = std.f32.clamp(s.from, 0.0, n - span)
+    (from, from + span)
+}
+
+/// The first category on show and the one after the last, for labels and buttons of your own.
+pub fn ChartState.window(s: ChartState, count: u64) -> (u64, u64) {
+    let (from, to) = chart_window(s, count)
+    let first = std.num.min(count, std.f32.ceil(from - WINDOW_SLACK).to_u64())
+    (first, std.num.clamp(std.f32.floor(to + WINDOW_SLACK).to_u64(), first, count))
+}
+
+/// Whether some categories are out of view.
+pub fn ChartState.is_zoomed(s: ChartState, count: u64) -> bool {
+    let (from, to) = chart_window(s, count)
+    to - from < count.to_f32() - WINDOW_SLACK
+}
+
+/// Whether a series or slice is switched on.
+pub fn ChartState.is_visible(s: ChartState, index: u64) -> bool { index >= CHART_LIMIT || (s.hidden >> index) & 1 == 0 }
+
+// Data can shrink under a crosshair, so never trust a stored index.
+priv fn inspected(s: ChartState, count: u64) -> Option<u64> {
+    if s.active is .Some(i) && i < count { .Some(i) } else { .None }
+}
+
+priv fn series_color(d: ChartData, t: poraui.theme.Theme, series: u64) -> poraui.core.RgbaColor {
+    d.columns[series].color ?? t.chart(series)
+}
+
+priv fn slice_color(d: ChartData, t: poraui.theme.Theme, index: u64) -> poraui.core.RgbaColor {
+    if index < d.colors.len() && d.colors[index] is .Some(c) { c } else { t.chart(index) }
+}

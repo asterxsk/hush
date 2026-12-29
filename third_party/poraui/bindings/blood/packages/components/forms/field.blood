@@ -1,0 +1,281 @@
+/// Form composition and native single-line editing.
+namespace poraui
+
+/// Field validation mark on the semantic node. This unused Blood 0.0.25 bit keeps the editor value intact.
+pub const INVALID: u8 = 64u8
+
+priv fn field_flags(disabled: bool, invalid: bool) -> u8 {
+    disabled_flag(disabled) | (if invalid { INVALID } else { 0u8 })
+}
+
+/// Geometry and validation state shared by text, number, search and color inputs.
+@derive(Copy)
+pub struct Input {
+    /// Optional visual preview, default Rest uses native interaction.
+    pub preview: poraui.core.Interaction = .Rest
+    /// Width, default fill parent.
+    pub width: ui.Sizing = .Fill
+    /// Density, default Md.
+    pub size: poraui.core.Size = .Md
+    /// Disable all editing and input. Default false.
+    pub disabled: bool = false
+    /// Show a danger outline and announce invalidity. Default false.
+    pub invalid: bool = false
+    /// Use a neutral fill for surfaces, disabled by default.
+    pub secondary: bool = false
+    /// Optional leading glyph, absent by default.
+    pub icon: Option<poraui.theme.IconName> = .None
+    /// Reserve room for a trailing clear action, off by default.
+    pub clearable: bool = false
+}
+
+/// Emit the field label and a visible required marker.
+pub fn label<Msg>(mut v: ui.View<Msg>, key: str, value: str, required: bool, t: poraui.theme.Theme) {
+    v.row(key, ui.Box { w: .Hug, align: .Center, gap: 2.0 }) { mut v =>
+        caption(mut v, "text", value, t.foreground, t.font_sm, ui.FACE_MEDIUM)
+        if required { caption(mut v, "required", "*", t.danger, t.font_sm, ui.FACE_MEDIUM) }
+    }
+}
+
+/// A wrapping field description using muted ink.
+pub fn description<Msg>(mut v: ui.View<Msg>, key: str, value: str, t: poraui.theme.Theme) {
+    text(mut v, key, value, t, Text { muted: true, size: t.font_xs, width: .Fill })
+}
+
+/// Display a validation error. An empty message leaves no layout space.
+pub fn field_error<Msg>(mut v: ui.View<Msg>, key: str, message: str, t: poraui.theme.Theme) {
+    if !message.is_empty() {
+        let size = t.font_xs
+        let face = ui.Font { line_height: size * t.line_height, trim_line_height: true, ..font(size, ui.FACE_REGULAR) }
+        let st = v.style(ui.Style { color: .Some(ink(t.danger)), font: face, fade_enter: true, fade_exit: true, transition: .Curve(motion.SWIFT.enter) })
+        v.text_box(key, message, .Fill, .Hug, st)
+        v.describe(ui.READ_ONLY, "Invalid")
+    }
+}
+
+/// Wrap a field with its name, required state and a scoped control body.
+pub fn field<Msg>(mut v: ui.View<Msg>, key: str, title: str, required: bool, t: poraui.theme.Theme, body: (mut ui.View<Msg>) -> ()) {
+    v.col(key, ui.Box { gap: 4.0 }) { mut v =>
+        if !title.is_empty() { label(mut v, "label", title, required, t) }
+        body(mut v)
+    }
+}
+
+/// Compose a labelled region of related fields.
+pub fn fieldset<Msg>(mut v: ui.View<Msg>, key: str, legend: str, t: poraui.theme.Theme, body: (mut ui.View<Msg>) -> ()) {
+    v.col(key, ui.Box { gap: 20.0 }) { mut v =>
+        heading(mut v, "legend", legend, t, .H5)
+        body(mut v)
+    }
+    v.describe(0, legend)
+}
+
+/// A named form with a local submit action. Enter and Space activate the focused button.
+pub fn form<Msg>(mut v: ui.View<Msg>, key: str, name: str, t: poraui.theme.Theme, move submit: Msg, body: (mut ui.View<Msg>) -> ()) {
+    v.col(key, ui.Box { gap: 14.0 }) { mut v =>
+        body(mut v)
+        button(mut v, "submit", "Submit", t, Button {}, move submit)
+    }
+    v.describe(0, name)
+}
+
+priv fn input_style(t: poraui.theme.Theme, spec: Input) -> ui.Style {
+    let rest_bg = if spec.secondary { for_blend(t.fill, t.surface) } else { t.field }
+    let hover_bg = if spec.secondary { for_blend(t.fill_hover, t.surface) } else { t.field_hover() }
+    let hover_edge = for_blend(t.field_edge(false), rest_bg)
+    let focused = spec.preview == .Focus && !spec.disabled
+    let edge = if spec.invalid { t.danger }
+        else if focused { t.focus }
+        else if spec.preview == .Hover && !spec.disabled { hover_edge }
+        else if !spec.secondary && t.field_border.a == 0.0 { for_blend(t.surface_ring(), rest_bg) }
+        else { t.field_border }
+    let border_w = if focused { 2.0 }
+        else if spec.invalid { std.f32.max(1.0, t.border_width) }
+        else if spec.secondary { 0.0 }
+        else if t.field_border.a == 0.0 { t.border_width }
+        else { t.field_border_width }
+    let base = if spec.preview == .Hover && !spec.disabled { hover_bg } else { rest_bg }
+    let drop = if spec.secondary { poraui.theme.Elevation {} } else { t.elevation(false)[0] }
+    ui.Style {
+        font: font(control_font(t, spec.size), ui.FACE_REGULAR)
+        color: .Some(ink(t.field_foreground)), caret_ink: .Some(ink(t.accent))
+        bg: .Some(ink(base)), hover_bg: .Some(ink(if spec.disabled || focused { rest_bg } else { hover_bg }))
+        pressed_bg: .Some(ink(rest_bg)), border: .Some(ink(edge))
+        border_w
+        hover_border: if spec.disabled { .None } else { .Some(ink(if spec.invalid { t.danger } else if focused { t.focus } else { hover_edge })) }
+        pressed_border: if spec.disabled { .None } else { .Some(ink(if spec.invalid { t.danger } else if focused { t.focus } else { for_blend(t.field_edge(true), rest_bg) })) }
+        pad: ui.Insets { left: if spec.icon.is_some() { 36.0 } else { 12.0 }, right: if spec.clearable { 32.0 } else { 12.0 } }
+        radius: t.field_radius, opacity: opacity(t, spec.disabled)
+        shadow_alpha: drop.opacity, shadow_blur: drop.blur, shadow_dy: drop.y
+        transition: .Curve(motion.SNAP.enter)
+    }
+}
+
+priv fn tinted_placeholder(style: ui.Style) -> ui.Color {
+    let c = style.color ?? ui.Color.clear()
+    c.with_alpha(0.65)
+}
+
+priv fn field_leaf_ex<Msg>(mut v: ui.View<Msg>, key: str, hint: str, value: str, style: ui.Style, spec: Input, _focus_for: ui.Id, placeholder: ui.Color, send: (move str) -> Msg) {
+    let h = control_height(spec.size)
+    let control = ui.Style { focus_for: ui.Id.none(), color: if value.is_empty() { .Some(placeholder) } else { style.color }, ..style }
+    v.field(key, hint, value, ui.FieldSpec { w: spec.width, h: .Fixed(h), style: v.style(control) }, send)
+    if spec.disabled || spec.invalid { v.describe(field_flags(spec.disabled, spec.invalid), value) }
+}
+
+priv fn field_leaf<Msg>(mut v: ui.View<Msg>, key: str, hint: str, value: str, style: ui.Style, spec: Input, send: (move str) -> Msg) {
+    field_leaf_ex(mut v, key, hint, value, style, spec, v.scope_id().child(key), tinted_placeholder(style), send)
+}
+
+priv fn field_clear_button<Msg>(mut v: ui.View<Msg>, key: str, t: poraui.theme.Theme, move press: Msg) {
+    let action = v.scope_id().child(key).child("action")
+    let bg = for_blend(t.default, t.field)
+    let hover = for_blend(t.hover(.Default), t.field)
+    let down = for_blend(t.pressed(.Default), t.field)
+    let style = ui.Style {
+        corners: .Circle, bg: .Some(ink(bg)), hover_bg: .Some(ink(hover)), pressed_bg: .Some(ink(down))
+        color: .Some(ui.Color.clear()), focus_for: action, pad: ui.Insets.all(0.0)
+        transition: .Curve(motion.SNAP.enter)
+    }
+    icon_action(mut v, key, "Clear text", 20.0, 20.0, style, .X, 12.0, t.muted, move press) { mut _v => () }
+}
+
+/// Native text input with IME, undo, selection and clipboard support from ui.View.field.
+pub fn input<Msg>(mut v: ui.View<Msg>, key: str, hint: str, value: str, t: poraui.theme.Theme, spec: Input, send: (move str) -> Msg) {
+    let h = control_height(spec.size)
+    let show_clear = spec.clearable && !spec.disabled && !value.is_empty()
+    let base = input_style(t, spec)
+    let tint = opacity(t, spec.disabled)
+    if show_clear {
+        // Keep the editable field and trailing clear button disjoint so clicks on X never hit the input.
+        let frame_style = ui.Style { pad: ui.Insets.all(0.0), ..base }
+        let edit_style = ui.Style {
+            font: base.font, color: base.color, caret_ink: base.caret_ink, bg: .Some(ui.Color.clear())
+            hover_bg: base.hover_bg
+            pad: ui.Insets { left: if spec.icon.is_some() { 0.0 } else { 12.0 }, right: 0.0 }
+        }
+        v.row(key, ui.Box { w: spec.width, h: .Fixed(h), align: .Center, style: v.style(frame_style) }) { mut v =>
+            if spec.icon is .Some(icon) {
+                v.row("leading", ui.Box { w: .Fixed(36.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    v.decorative()
+                    let icon_ink = poraui.core.soft_mix(if icon == .Search { t.field_placeholder } else { t.muted }, tint)
+                    pora_icon(mut v, "icon", icon, 16.0, icon_ink, "")
+                }
+            }
+            field_leaf_ex(mut v, "edit", hint, value, edit_style, Input { width: .Fill, ..spec }, ui.Id.none(), ink(t.field_placeholder), send)
+            v.on_key(.Escape, ui.Mods {}, send(""))
+            let trail_pad = if v.rtl() { ui.Insets { left: 8.0 } } else { ui.Insets { right: 8.0 } }
+            let clear_msg = send("")
+            v.row("trailing", ui.Box { w: .Fixed(32.0), h: .Fill, justify: .End, align: .Center, pad: trail_pad }) { mut tv =>
+                let action = tv.scope_id().child("clear").child("action")
+                let cbg = for_blend(t.default, t.field)
+                let chover = for_blend(t.hover(.Default), t.field)
+                let cdown = for_blend(t.pressed(.Default), t.field)
+                let cstyle = ui.Style {
+                    corners: .Circle, bg: .Some(ink(cbg)), hover_bg: .Some(ink(chover)), pressed_bg: .Some(ink(cdown))
+                    color: .Some(ui.Color.clear()), focus_for: action, pad: ui.Insets.all(0.0)
+                    transition: .Curve(motion.SNAP.enter)
+                }
+                tv.stack("clear", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0) }) { mut sv =>
+                    sv.button_box("action", "Clear text", .Fill, .Fill, sv.style(cstyle), move clear_msg)
+                    sv.row("mark", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut iv =>
+                        iv.decorative()
+                        pora_icon(mut iv, "icon", .X, 12.0, t.muted, "")
+                    }
+                }
+            }
+        }
+        return
+    }
+    v.stack(key, ui.Box { w: spec.width, h: .Fixed(h) }) { mut v =>
+        field_leaf_ex(mut v, "edit", hint, value, base, Input { width: .Fill, ..spec }, ui.Id.none(), ink(t.field_placeholder), send)
+        if spec.icon is .Some(icon) {
+            let lead_pad = if v.rtl() { ui.Insets { right: 10.0 } } else { ui.Insets { left: 10.0 } }
+            v.row("leading", ui.Box { h: .Fill, pad: lead_pad, align: .Center, justify: .Start }) { mut v =>
+                v.decorative()
+                let icon_ink = poraui.core.soft_mix(if icon == .Search { t.field_placeholder } else { t.muted }, tint)
+                pora_icon(mut v, "icon", icon, 16.0, icon_ink, "")
+            }
+        }
+    }
+}
+
+/// Search affordance with Lucide icon, Escape clearing, and a named clear action.
+pub fn search_field<Msg>(mut v: ui.View<Msg>, key: str, hint: str, value: str, t: poraui.theme.Theme, spec: Input, send: (move str) -> Msg) {
+    input(mut v, key, hint, value, t, Input { icon: .Some(.Search), clearable: true, ..spec }, send)
+}
+
+/// Fixed affixes outside the editable value.
+pub struct Affixes {
+    /// Prefix such as a URL scheme, empty by default.
+    pub prefix: str = ""
+    /// Suffix such as a unit or domain, empty by default.
+    pub suffix: str = ""
+}
+
+/// Prefix and suffix are distinct from the user-controlled text and its undo history.
+pub fn input_group<Msg>(mut v: ui.View<Msg>, key: str, hint: str, value: str, affixes: Affixes, t: poraui.theme.Theme, spec: Input, send: (move str) -> Msg) {
+    let base = input_style(t, spec)
+    let frame = ui.Style { pad: ui.Insets.all(0.0), ..base }
+    v.row(key, ui.Box { w: spec.width, h: .Fixed(control_height(spec.size)), align: .Center, pad: ui.Insets.xy(12.0, 0.0), gap: 4.0, style: v.style(frame) }) { mut v =>
+        if !affixes.prefix.is_empty() { caption(mut v, "prefix", affixes.prefix, t.muted, t.font_sm, ui.FACE_REGULAR) }
+        let style = ui.Style { color: .Some(ink(t.field_foreground)), caret_ink: base.caret_ink, font: base.font, bg: .Some(ui.Color.clear()), hover_bg: base.hover_bg, pad: ui.Insets.all(0.0) }
+        field_leaf_ex(mut v, "edit", hint, value, style, Input { width: .Fill, ..spec }, ui.Id.none(), ink(t.field_placeholder), send)
+        if !affixes.suffix.is_empty() { caption(mut v, "suffix", affixes.suffix, t.muted, t.font_sm, ui.FACE_REGULAR) }
+    }
+}
+
+/// A code entry with optional group separators matching PoraUI (`0` disables separators).
+pub fn input_otp_grouped<Msg>(mut v: ui.View<Msg>, key: str, value: str, digits: u64, group_size: u64, t: poraui.theme.Theme, spec: Input, send: (move str) -> Msg) {
+    let count = std.num.clamp(digits, 1u64, 12u64)
+    let step = if group_size > 0 && group_size < count { group_size } else { 0u64 }
+    let seps = if step > 0 { (count - 1) / step } else { 0u64 }
+    let w = 38.0 * count.to_f32() + 8.0 * (count - 1).to_f32() + 14.0 * seps.to_f32()
+    let h = control_height(spec.size) + 4.0
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        let hidden = ui.Style { bg: .Some(ui.Color.clear()), color: .Some(ui.Color.clear()), caret_ink: .Some(ui.Color.clear()), pad: ui.Insets.all(0.0), direction: .LeftToRight }
+        v.field("edit", "One-time code", value, ui.FieldSpec { w: .Fill, h: .Fill, style: v.style(hidden) }) { move raw =>
+            let code = ""
+            for b in 0..raw.len() {
+                let c = raw.byte(b)
+                if c >= '0' && c <= '9' { code.push_scalar(c.to_u32()) }
+                if code.len() == count { break }
+            }
+            send(move code)
+        }
+        if spec.disabled || spec.invalid { v.describe(field_flags(spec.disabled, spec.invalid), value) }
+        v.row("slots", ui.Box { h: .Fill, gap: 8.0, align: .Center, style: v.style(ui.Style { direction: .LeftToRight }) }) { mut v =>
+            v.decorative()
+            let face = v.style(ui.Style { text_align: .Some(.Center), ..cap_label_style(t.field_foreground, 18.0, ui.FACE_SEMIBOLD) })
+            let focused = spec.preview == .Focus && !spec.disabled
+            let slot_spec = Input { preview: if focused { .Rest } else { spec.preview }, ..spec }
+            let base = ui.Style { pad: ui.Insets.all(0.0), ..input_style(t, slot_spec) }
+            let active_base = if focused { ui.Style { pad: ui.Insets.all(0.0), ..input_style(t, spec) } } else { base }
+            let slot = v.style(base)
+            let current = v.style(active_base)
+            let caret = v.style(ui.Style { bg: .Some(ink(t.field_placeholder)), corners: .Capsule })
+            let sep_color = if t.is_dark() { t.muted } else { t.separator }
+            let sep_style = v.style(ui.Style { bg: .Some(ink(sep_color)), corners: .Capsule, opacity: opacity(t, spec.disabled) })
+            let active = std.num.min(value.len(), count - 1)
+            for i in 0..count {
+                let has_digit = i < value.len() && value.byte(i) >= '0' && value.byte(i) <= '9'
+                v.row_ix(i, ui.Box { w: .Fixed(38.0), h: .Fill, justify: .Center, align: .Center, style: if i == active { current } else { slot } }) { mut v =>
+                    if has_digit {
+                        v.text("digit", value[i..i+1], face)
+                    } else if i == active && focused {
+                        v.rect("caret", ui.Box { w: .Fixed(2.0), h: .Fixed(16.0), style: caret })
+                    }
+                }
+                if step > 0 && i + 1 < count && (i + 1) % step == 0 {
+                    v.row_ix(count + i / step, ui.Box { w: .Fixed(6.0), h: .Fixed(2.0), style: sep_style }) { _ => () }
+                }
+            }
+        }
+    }
+}
+
+/// A code entry backed by one real text field for paste, selection and keyboard focus.
+/// Six-digit codes default to two groups of three separated by a dash (`000 - 000`).
+pub fn input_otp<Msg>(mut v: ui.View<Msg>, key: str, value: str, digits: u64, t: poraui.theme.Theme, spec: Input, send: (move str) -> Msg) {
+    input_otp_grouped(mut v, key, value, digits, if digits == 6 { 3u64 } else { 0u64 }, t, spec, send)
+}

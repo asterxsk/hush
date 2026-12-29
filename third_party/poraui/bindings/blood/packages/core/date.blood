@@ -1,0 +1,456 @@
+/// Checked, time-zone-independent civil coordinates for calendars and segmented inputs.
+namespace poraui.core
+
+/// Gregorian date, restricted to years 1 through 9999 by the checked constructors.
+@derive(Copy, Eq, Ord, Hash)
+pub struct DateValue {
+    priv civil: std.time.Date
+}
+
+/// January 1, 1970, a deterministic origin for date arithmetic.
+pub fn DateValue.epoch() -> DateValue { DateValue { civil: std.time.civil_from_days(0) } }
+
+/// Reject impossible dates before constructing the refined standard-library fields.
+pub fn DateValue.new(year: i32, month: u8, day: u8) -> Option<DateValue> {
+    if year < 1 || year > 9999 || month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    let raw = std.time.date(year, std.time.Month(month), std.time.Day(day)) catch { std.Malformed { .. } => return .None }
+    .Some(DateValue { civil: raw })
+}
+
+/// Validate a complete ISO 8601 date, including month length.
+pub fn DateValue.parse(input: str) -> Option<DateValue> {
+    let civil = std.time.parse_date(input) catch { std.Malformed { .. } => return .None }
+    if civil.year == 0 { .None } else { .Some(DateValue { civil }) }
+}
+
+/// Return the stored standard-library date.
+pub fn DateValue.date(d: DateValue) -> std.time.Date { d.civil }
+
+/// Four-digit ISO year, month and day.
+pub fn DateValue.format(d: DateValue) -> str { std.time.format_date(d.civil) }
+
+/// Localized presentation fallback in English, with the full month name.
+pub fn DateValue.label(d: DateValue) -> str {
+    let name = std.time.month_long(d.civil.month)
+    "$name ${d.civil.day.to_u64()}, ${d.civil.year}"
+}
+
+/// ISO Monday-based weekday, independent of host locale.
+pub fn DateValue.weekday(d: DateValue) -> std.time.Weekday { std.time.weekday(d.civil) }
+
+/// Chronological day offset, useful for constant-time range selection.
+pub fn DateValue.ordinal(d: DateValue) -> i64 { std.time.days_from_civil(d.civil) }
+
+priv fn from_civil(c: std.time.Date) -> Option<DateValue> {
+    if c.year >= 1 && c.year <= 9999 { .Some(DateValue { civil: c }) } else { .None }
+}
+
+/// Shift by signed days. Refuse out-of-range results, including arithmetic overflow.
+pub fn add_days(d: DateValue, delta: i64) -> Option<DateValue> {
+    from_civil(std.time.add_days_checked(d.civil, delta)?)
+}
+
+/// Shift by signed months and clamp the day to the last valid day of the new month.
+pub fn add_months(d: DateValue, delta: i64) -> Option<DateValue> {
+    from_civil(std.time.add_months_checked(d.civil, delta)?)
+}
+
+/// Shift by signed years. February 29 becomes February 28 in common years.
+pub fn add_years(d: DateValue, delta: i64) -> Option<DateValue> {
+    if delta < -9998 || delta > 9998 { return .None }
+    add_months(d, delta * 12)
+}
+
+/// Civil time at whole-second precision. Defaults to midnight.
+@derive(Copy, Eq, Ord, Hash)
+pub struct TimeValue {
+    /// Hour on the 24-hour clock, default zero.
+    pub hour: std.time.Hour = 0
+    /// Minute within the hour, default zero.
+    pub minute: std.time.Minute = 0
+    /// Second within the minute, default zero.
+    pub second: std.time.Second = 0
+}
+
+/// Validate a 24-hour time.
+pub fn TimeValue.new(hour: u8, minute: u8, second: u8) -> Option<TimeValue> {
+    if hour >= 24 || minute >= 60 || second >= 60 { return .None }
+    .Some(TimeValue { hour: std.time.Hour(hour), minute: std.time.Minute(minute), second: std.time.Second(second) })
+}
+
+priv fn pair(b: [u8], i: u64) -> Option<u8> {
+    if i + 1 >= b.len() || b[i] < '0' || b[i] > '9' || b[i + 1] < '0' || b[i + 1] > '9' { return .None }
+    .Some((b[i] - '0') * 10 + (b[i + 1] - '0'))
+}
+
+/// Parse HH:MM or HH:MM:SS using byte checks, including invalid UTF-8 boundaries.
+pub fn TimeValue.parse(text: str) -> Option<TimeValue> {
+    if (text.len() != 5 && text.len() != 8) || text.byte(2) != ':' { return .None }
+    let seconds: u8 = if text.len() == 8 {
+        if text.byte(5) != ':' { return .None }
+        pair(text, 6)?
+    } else { 0 }
+    TimeValue.new(pair(text, 0)?, pair(text, 3)?, seconds)
+}
+
+/// Render the hour and minute, optionally including seconds.
+pub fn TimeValue.format(t: TimeValue, seconds: bool) -> str {
+    let result = ""
+    result.push_u64_pad_start(t.hour.to_u64(), 2, std.text.Char('0'))
+    result.push(":")
+    result.push_u64_pad_start(t.minute.to_u64(), 2, std.text.Char('0'))
+    if seconds {
+        result.push(":")
+        result.push_u64_pad_start(t.second.to_u64(), 2, std.text.Char('0'))
+    }
+    move result
+}
+
+/// Wrap a signed number of seconds across midnight.
+pub fn TimeValue.advance(t: TimeValue, delta: i64) -> TimeValue {
+    let n = (86400 + t.hour.to_i64() * 3600 + t.minute.to_i64() * 60 + t.second.to_i64() + delta % 86400) % 86400
+    TimeValue.new((n / 3600).to_u8(), ((n / 60) % 60).to_u8(), (n % 60).to_u8()) ?? t
+}
+
+/// Civil date and wall-clock time without a timezone or an implied UTC conversion.
+@derive(Copy, Eq, Ord, Hash)
+pub struct DateTimeValue {
+    /// Calendar portion.
+    pub date: DateValue
+    /// Clock portion, default midnight.
+    pub time: TimeValue = TimeValue {}
+}
+
+/// Parse the extended ISO civil format with a T separator.
+pub fn DateTimeValue.parse(text: str) -> Option<DateTimeValue> {
+    if text.len() < 16 || text.byte(10) != 'T' { return .None }
+    .Some(DateTimeValue { date: DateValue.parse(text[0..10])?, time: TimeValue.parse(text[11..text.len()])? })
+}
+
+/// Render a civil timestamp at whole-second resolution.
+pub fn DateTimeValue.format(t: DateTimeValue) -> str { "${t.date.format()}T${t.time.format(true)}" }
+
+/// Inclusive range with ordered endpoints.
+@derive(Copy, Eq, Hash)
+pub struct DateRange {
+    priv first: DateValue
+    priv last: DateValue
+}
+
+/// Sort the endpoints when a user selects in reverse order.
+pub fn DateRange.between(a: DateValue, b: DateValue) -> DateRange {
+    if a <= b { DateRange { first: a, last: b } } else { DateRange { first: b, last: a } }
+}
+
+/// First included day.
+pub fn DateRange.start(r: DateRange) -> DateValue { r.first }
+
+/// Last included day.
+pub fn DateRange.end(r: DateRange) -> DateValue { r.last }
+
+/// Test membership, including both endpoints.
+pub fn DateRange.contains(r: DateRange, day: DateValue) -> bool { day >= r.first && day <= r.last }
+
+/// Number of days, including both endpoints.
+pub fn DateRange.len(r: DateRange) -> u64 { (r.last.ordinal() - r.first.ordinal() + 1).to_u64() }
+
+/// Six-week grid whose cells are calculated without a heap allocation.
+@derive(Copy, Eq)
+pub struct MonthGrid {
+    priv origin: DateValue
+    priv leading: i64
+}
+
+priv fn weekday_index(d: std.time.Weekday) -> i64 {
+    match d { .Mon => 0, .Tue => 1, .Wed => 2, .Thu => 3, .Fri => 4, .Sat => 5, .Sun => 6 }
+}
+
+/// Start the grid on the configured weekday, including leading and trailing days.
+pub fn MonthGrid.new(d: DateValue, first: std.time.Weekday) -> MonthGrid {
+    let origin = DateValue { civil: std.time.Date { day: 1, ..d.civil } }
+    MonthGrid { origin, leading: (weekday_index(origin.weekday()) - weekday_index(first) + 7) % 7 }
+}
+
+/// A row-major cell, absent outside the grid or supported civil range.
+pub fn MonthGrid.cell(g: MonthGrid, index: u64) -> Option<DateValue> {
+    if index >= 42 { return .None }
+    add_days(g.origin, index.to_i64() - g.leading)
+}
+
+/// Row-major position of a visible date.
+pub fn MonthGrid.index(g: MonthGrid, d: DateValue) -> Option<u64> {
+    let i = d.ordinal() - g.origin.ordinal() + g.leading
+    if i >= 0 && i < 42 { .Some(i.to_u64()) } else { .None }
+}
+
+/// Calendar keyboard actions and page navigation.
+@derive(Copy, Eq, Show)
+pub enum CalendarMove { Left, Right, Up, Down, Home, End, PrevMonth, NextMonth, PrevYear, NextYear }
+
+/// Roving focus for one calendar.
+@derive(Copy, Eq)
+pub struct CalendarNavState {
+    /// Day targeted by keyboard events.
+    pub focused: DateValue
+    /// First day of a week, Monday by default.
+    pub first: std.time.Weekday = .Mon
+    /// Optional inclusive limits.
+    pub bounds: Option<DateRange> = .None
+}
+
+/// Move the focus, keeping it stable at unsupported or disabled boundaries.
+pub fn CalendarNavState.navigate(mut s: CalendarNavState, action: CalendarMove) -> bool {
+    let d = s.focused
+    let col = (weekday_index(d.weekday()) - weekday_index(s.first) + 7) % 7
+    let next = match action {
+        .Left => add_days(d, -1), .Right => add_days(d, 1)
+        .Up => add_days(d, -7), .Down => add_days(d, 7)
+        .Home => add_days(d, -col), .End => add_days(d, 6 - col)
+        .PrevMonth => add_months(d, -1), .NextMonth => add_months(d, 1)
+        .PrevYear => add_years(d, -1), .NextYear => add_years(d, 1)
+    }
+    let .Some(target) = next else { return false }
+    if s.bounds is .Some(bounds) {
+        if !bounds.contains(target) { return false }
+    }
+    s.focused = target
+    d != target
+}
+
+/// Move a civil date to another year, clamping leap days and optional inclusive bounds.
+pub fn clamp_date_to_year(d: DateValue, year: i32, bounds: Option<DateRange>) -> Option<DateValue> {
+    if year < 1 || year > 9999 { return .None }
+    if bounds is .Some(r) {
+        if year < r.start().date().year || year > r.end().date().year { return .None }
+    }
+    let month = d.date().month
+    let last = std.time.days_in_month(year, month)
+    let day = std.num.min(d.date().day.to_u64().to_u8(), last)
+    let target = DateValue.new(year, month.to_u64().to_u8(), day)?
+    if bounds is .Some(r) {
+        if target < r.start() { return .Some(r.start()) }
+        if target > r.end() { return .Some(r.end()) }
+    }
+    .Some(target)
+}
+
+/// Jump calendar focus to a target year while preserving month/day when valid.
+pub fn CalendarNavState.set_year(mut s: CalendarNavState, year: i32) -> bool {
+    let .Some(target) = clamp_date_to_year(s.focused, year, s.bounds) else { return false }
+    s.focused = target
+    true
+}
+
+/// Keyboard navigation actions for a three-column year picker grid.
+@derive(Copy, Eq, Show)
+pub enum YearPickerMove { Left, Right, Up, Down, Home, End, PageUp, PageDown }
+
+/// State and roving focus for a toggleable three-column year selector.
+@derive(Copy, Eq)
+pub struct YearPickerState {
+    /// Whether an embedded year grid is currently open. Closed by default.
+    pub open: bool = false
+    /// Year targeted by keyboard navigation and roving focus.
+    pub focused: i32 = 2026
+    /// Lowest displayed year (inclusive, clamped to 1..=9999). Default 1900 matches PoraUI.
+    pub min_year: i32 = 1900
+    /// Highest displayed year (inclusive, clamped to 1..=9999). Default 2099 matches PoraUI.
+    pub max_year: i32 = 2099
+    /// Optional inclusive date limits used to disable out-of-range years.
+    pub bounds: Option<DateRange> = .None
+    /// Vertical scroll offset in logical points.
+    pub offset: f32 = 0.0
+}
+
+/// Initialize year picker state from an existing calendar navigation state.
+pub fn YearPickerState.from_nav(nav: CalendarNavState) -> YearPickerState {
+    let year = nav.focused.date().year
+    let lo: i32 = if nav.bounds is .Some(r) { r.start().date().year } else { std.num.min(1900i32, year) }
+    let hi: i32 = if nav.bounds is .Some(r) { r.end().date().year } else { std.num.max(2099i32, year) }
+    YearPickerState { focused: year, min_year: lo, max_year: hi, bounds: nav.bounds }
+}
+
+/// Clamped inclusive displayed year range within Gregorian years 1..=9999.
+pub fn YearPickerState.span(s: YearPickerState) -> (i32, i32) {
+    let lo = std.num.clamp(s.min_year, 1i32, 9999i32)
+    let hi = std.num.clamp(s.max_year, 1i32, 9999i32)
+    if lo <= hi { (lo, hi) } else { (hi, lo) }
+}
+
+/// Clamped inclusive enabled year range after intersecting with optional date bounds.
+pub fn YearPickerState.allowed_span(s: YearPickerState) -> Option<(i32, i32)> {
+    let (lo, hi) = s.span()
+    if s.bounds is .Some(r) {
+        let a = std.num.max(lo, r.start().date().year)
+        let b = std.num.min(hi, r.end().date().year)
+        if a <= b { .Some((a, b)) } else { .None }
+    } else {
+        .Some((lo, hi))
+    }
+}
+
+/// Number of years in the displayed span.
+pub fn YearPickerState.year_count(s: YearPickerState) -> u64 {
+    let (lo, hi) = s.span()
+    (hi - lo + 1).to_u64()
+}
+
+/// True when a year lies within both the displayed span and optional date bounds.
+pub fn YearPickerState.year_allowed(s: YearPickerState, year: i32) -> bool {
+    if s.allowed_span() is .Some((lo, hi)) { year >= lo && year <= hi } else { false }
+}
+
+/// Move roving focus inside a three-column year grid, clamping to enabled bounds.
+pub fn YearPickerState.navigate(mut s: YearPickerState, action: YearPickerMove, page_years: i32) -> bool {
+    let .Some((lo, hi)) = s.allowed_span() else { return false }
+    let step_page = std.num.max(3i32, page_years)
+    let current = std.num.clamp(s.focused, lo, hi)
+    let target = match action {
+        .Left => std.num.max(lo, current - 1)
+        .Right => std.num.min(hi, current + 1)
+        .Up => std.num.max(lo, current - 3)
+        .Down => std.num.min(hi, current + 3)
+        .Home => lo
+        .End => hi
+        .PageUp => std.num.max(lo, current - step_page)
+        .PageDown => std.num.min(hi, current + step_page)
+    }
+    let changed = target != s.focused
+    s.focused = target
+    changed
+}
+
+/// Partial range state that keeps the last committed range while choosing a new one.
+@derive(Copy, Eq)
+pub struct DateRangePickerState {
+    /// First click, absent until selection starts.
+    pub anchor: Option<DateValue> = .None
+    /// Last completed range, absent by default.
+    pub value: Option<DateRange> = .None
+}
+
+/// Return true on a completed range and false on a first click.
+pub fn DateRangePickerState.pick(mut s: DateRangePickerState, d: DateValue) -> bool {
+    if s.anchor is .Some(a) {
+        s.value = .Some(DateRange.between(a, d))
+        s.anchor = .None
+        return true
+    }
+    s.anchor = .Some(d)
+    false
+}
+
+/// Discard an unfinished selection without losing the previous range.
+pub fn DateRangePickerState.cancel(mut s: DateRangePickerState) { s.anchor = .None }
+
+/// Editable calendar field segment.
+@derive(Copy, Eq)
+pub enum DateSegment { Year, Month, Day }
+
+/// State for a segmented date input.
+@derive(Copy, Eq)
+pub struct DateFieldState {
+    /// Current valid calendar date.
+    pub value: DateValue
+    /// Active part, initially the day.
+    pub segment: DateSegment = .Day
+    /// Numeric prefix for the active segment, initially empty.
+    pub prefix: u64 = 0
+    /// Digits entered since the last segment change, default 0.
+    pub digits: u8 = 0
+}
+
+/// Apply a step to the active date segment.
+pub fn DateFieldState.step(mut s: DateFieldState, delta: i64) {
+    s.prefix = 0
+    s.digits = 0
+    let d = s.value
+    s.value = match s.segment {
+        .Year => add_years(d, delta)
+        .Month => add_months(d, delta)
+        .Day => add_days(d, delta)
+    } ?? d
+}
+
+/// Editable clock field segment.
+@derive(Copy, Eq)
+pub enum TimeSegment { Hour, Minute, Second, Meridiem }
+
+/// State for a segmented time input.
+@derive(Copy, Eq)
+pub struct TimeFieldState {
+    /// Current time, initially midnight.
+    pub value: TimeValue = TimeValue {}
+    /// Active part, initially minutes.
+    pub segment: TimeSegment = .Minute
+    /// Numeric prefix for the active segment, initially empty.
+    pub prefix: u64 = 0
+    /// Digits entered since the last segment change, default 0.
+    pub digits: u8 = 0
+}
+
+/// Apply a signed step, wrapping the 24-hour clock safely.
+pub fn TimeFieldState.step(mut s: TimeFieldState, delta: i64) {
+    s.prefix = 0
+    s.digits = 0
+    let factor: i64 = match s.segment { .Hour => 3600, .Minute => 60, .Second => 1, .Meridiem => 43200 }
+    s.value = s.value.advance((delta % 86400) * factor)
+}
+
+priv fn push_digit(mut prefix: u64, mut digits: u8, digit: u8, count: u8, max: u64, wrap: u64) -> u64 {
+    if digits >= count {
+        prefix = 0
+        digits = 0
+    }
+    let value = (prefix % wrap) * 10 + digit.to_u64()
+    if value > max {
+        value = digit.to_u64()
+        digits = 0
+    }
+    prefix = value
+    digits += 1
+    value
+}
+
+/// Enter a decimal digit. Completed month or year edits clamp the previous day.
+pub fn DateFieldState.enter(mut s: DateFieldState, digit: u8) -> bool {
+    if digit > 9 { return false }
+    let count: u8 = if s.segment == .Year { 4 } else { 2 }
+    let current = s.value.date()
+    let max = match s.segment {
+        .Year => 9999u64, .Month => 12u64, .Day => std.time.days_in_month(current.year, current.month).to_u64()
+    }
+    let value = push_digit(mut s.prefix, mut s.digits, digit, count, max, 10000)
+    if value == 0 { return false }
+    let year = if s.segment == .Year { value.to_i32() } else { current.year }
+    let month = if s.segment == .Month { std.time.Month(value.to_u8()) } else { current.month }
+    let last = std.time.days_in_month(year, month)
+    let day = if s.segment == .Day { value.to_u8() } else { std.num.min(current.day.to_u64().to_u8(), last) }
+    s.value = DateValue.new(year, month.to_u64().to_u8(), day) ?? s.value
+    s.digits == count || value * 10 > max
+}
+
+/// Enter a decimal digit in the active clock part. True means the part is complete.
+pub fn TimeFieldState.enter(mut s: TimeFieldState, digit: u8) -> bool {
+    if digit > 9 || s.segment == .Meridiem { return false }
+    let max: u64 = if s.segment == .Hour { 23 } else { 59 }
+    let value = push_digit(mut s.prefix, mut s.digits, digit, 2, max, 100)
+    match s.segment {
+        .Hour => s.value.hour = std.time.Hour(value.to_u8())
+        .Minute => s.value.minute = std.time.Minute(value.to_u8())
+        .Second => s.value.second = std.time.Second(value.to_u8())
+        .Meridiem => ()
+    }
+    s.digits == 2 || value * 10 > max
+}
+
+/// Enter a decimal digit on a 12-hour clock, preserving the current AM/PM half.
+pub fn TimeFieldState.enter_12(mut s: TimeFieldState, digit: u8, pm: bool) -> bool {
+    if s.segment != .Hour { return s.enter(digit) }
+    if digit > 9 { return false }
+    let value = push_digit(mut s.prefix, mut s.digits, digit, 2, 12, 100)
+    if value == 0 { return false }
+    let hour24 = (value % 12) + (if pm { 12u64 } else { 0u64 })
+    s.value.hour = std.time.Hour(hour24.to_u8())
+    s.digits == 2 || value * 10 > 12
+}

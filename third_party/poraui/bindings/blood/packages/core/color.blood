@@ -1,0 +1,141 @@
+/// Straight linear sRGB and perceptual interpolation for PoraUI.
+namespace poraui.core
+
+/// A straight, linear sRGB pixel independent of GPU and OS capabilities.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct RgbaColor {
+    /// Linear red, default 0.
+    pub r: f32 = 0.0
+    /// Linear green, default 0.
+    pub g: f32 = 0.0
+    /// Linear blue, default 0.
+    pub b: f32 = 0.0
+    /// Opacity, default 1.
+    pub a: f32 = 1.0
+}
+
+/// Convert a pkg/color pixel without quantization.
+pub fn RgbaColor.from_rgba(c: color.Rgba) -> RgbaColor {
+    RgbaColor { r: c.r, g: c.g, b: c.b, a: c.a }
+}
+
+/// Return the corresponding pkg/color pixel.
+pub fn RgbaColor.to_rgba(c: RgbaColor) -> color.Rgba {
+    color.Rgba.new(c.r, c.g, c.b, c.a)
+}
+
+/// Decode an encoded sRGB 0xRRGGBBAA color.
+pub fn rgba32(value: u32) -> RgbaColor {
+    RgbaColor.from_rgba(color.from_rgba_u32(value))
+}
+
+/// Encode to sRGB 0xRRGGBBAA, clamping only at the output boundary.
+pub fn RgbaColor.packed(c: RgbaColor) -> u32 { color.to_rgba_u32(c.to_rgba()) }
+
+/// Sanitize an opacity or normalized parameter to the closed unit interval.
+pub fn unit(x: f32) -> f32 {
+    if x > 0.0 { std.f32.min(x, 1.0) } else { 0.0 }
+}
+
+/// Set straight alpha, preserving the unassociated color.
+pub fn with_alpha(c: RgbaColor, alpha: f32) -> RgbaColor {
+    RgbaColor { a: unit(alpha), ..c }
+}
+
+/// OKLab coordinates with a separate opacity, including out-of-gamut colors.
+@derive(Copy, Eq, Show)
+pub struct Oklab {
+    /// Perceptual lightness.
+    pub l: f32
+    /// Green to red opponent coordinate.
+    pub a: f32
+    /// Blue to yellow opponent coordinate.
+    pub b: f32
+    /// Straight opacity, default 1.
+    pub alpha: f32 = 1.0
+}
+
+priv fn cube(x: f32) -> f32 { x * x * x }
+
+/// Invert the D65 OKLab transform to unbounded linear sRGB.
+pub fn Oklab.linear(c: Oklab) -> RgbaColor {
+    let l = cube(c.l + 0.3963377774 * c.a + 0.2158037573 * c.b)
+    let m = cube(c.l - 0.1055613458 * c.a - 0.0638541728 * c.b)
+    let s = cube(c.l - 0.0894841775 * c.a - 1.291485548 * c.b)
+    RgbaColor {
+        r: 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s
+        g: -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s
+        b: -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+        a: unit(c.alpha)
+    }
+}
+
+/// Convert linear RGB to OKLab using signed cube roots.
+pub fn RgbaColor.oklab(c: RgbaColor) -> Oklab {
+    let l = std.f32.cbrt(0.4122214708 * c.r + 0.5363325363 * c.g + 0.0514459929 * c.b)
+    let m = std.f32.cbrt(0.2119034982 * c.r + 0.6806995451 * c.g + 0.1073969566 * c.b)
+    let s = std.f32.cbrt(0.0883024619 * c.r + 0.2817188376 * c.g + 0.6299787005 * c.b)
+    Oklab {
+        l: 0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s
+        a: 1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s
+        b: 0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s
+        alpha: c.a
+    }
+}
+
+/// CSS OKLCH using unit lightness, chroma, degrees and straight opacity.
+pub fn oklcha(l: f32, c: f32, h: f32, alpha: f32) -> RgbaColor {
+    let (sin, cos) = std.f32.sin_cos(h * (std.f32.TAU / 360.0))
+    Oklab { l, a: c * cos, b: c * sin, alpha }.linear()
+}
+
+/// Opaque CSS OKLCH with hue in degrees.
+pub fn oklch(l: f32, c: f32, h: f32) -> RgbaColor { oklcha(l, c, h, 1.0) }
+
+/// CSS color-mix in OKLab with alpha premultiplication and exact endpoints.
+pub fn mix_oklab(x: RgbaColor, y: RgbaColor, t: f32) -> RgbaColor {
+    let p = unit(t)
+    if p == 0.0 { return x }
+    if p == 1.0 { return y }
+    let a = x.a * (1.0 - p)
+    let b = y.a * p
+    if a + b <= 0.0 { return RgbaColor { a: 0.0 } }
+    if b == 0.0 { return with_alpha(x, a) }
+    if a == 0.0 { return with_alpha(y, b) }
+    let u = x.oklab()
+    let v = y.oklab()
+    let q = b / (a + b)
+    Oklab { l: u.l + (v.l - u.l) * q, a: u.a + (v.a - u.a) * q, b: u.b + (v.b - u.b) * q, alpha: a + b }.linear()
+}
+
+/// Mix with transparent at a retained fraction in 0..1. No hue conversion is needed.
+pub fn soft_mix(c: RgbaColor, percent: f32) -> RgbaColor {
+    let a = c.a * unit(percent)
+    if a == 0.0 { RgbaColor { a: 0.0 } } else { with_alpha(c, a) }
+}
+
+/// Interpolate premultiplied linear sRGB, returning straight channels.
+pub fn mix(x: RgbaColor, y: RgbaColor, t: f32) -> RgbaColor {
+    let p = unit(t)
+    if p == 0.0 { return x }
+    if p == 1.0 { return y }
+    let a = x.a * (1.0 - p)
+    let b = y.a * p
+    if a + b <= 0.0 { return RgbaColor { a: 0.0 } }
+    RgbaColor { r: (x.r * a + y.r * b) / (a + b), g: (x.g * a + y.g * b) / (a + b), b: (x.b * a + y.b * b) / (a + b), a: a + b }
+}
+
+/// Relative luminance of the displayable sRGB color, after compositing by the caller.
+pub fn luminance(c: RgbaColor) -> f32 { 0.2126 * unit(c.r) + 0.7152 * unit(c.g) + 0.0722 * unit(c.b) }
+
+/// WCAG contrast ratio between two opaque displayed colors, from 1 to 21.
+pub fn contrast(x: RgbaColor, y: RgbaColor) -> f32 {
+    let a = luminance(x) + 0.05
+    let b = luminance(y) + 0.05
+    if a > b { a / b } else { b / a }
+}
+
+/// Select black or white to maximize contrast on an opaque background.
+pub fn readable_color(background: RgbaColor) -> RgbaColor {
+    if luminance(background) > 0.17912878 { RgbaColor {} } else { RgbaColor { r: 1.0, g: 1.0, b: 1.0 } }
+}

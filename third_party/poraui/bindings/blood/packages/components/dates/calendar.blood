@@ -1,0 +1,778 @@
+/// Calendar controls with one reusable, heap-free six-week projection.
+namespace poraui
+
+/// Calendar interaction routed to the owning application.
+@derive(Copy, Eq)
+pub enum CalendarEvent {
+    /// Move the roving focus, optionally also switching months.
+    Focus { day: poraui.core.DateValue, target: ui.Id }
+    /// Choose a day with a pointer, Enter, Space or an accessibility action.
+    Choose { day: poraui.core.DateValue }
+}
+
+/// Apply navigation or selection and return the day on activation.
+pub fn calendar_change<Msg>(mut nav: poraui.core.CalendarNavState, event: CalendarEvent, mut cmds: ui.Cmds<Msg>) -> Option<poraui.core.DateValue> {
+    let day = match event { .Choose(value) => value, .Focus { day, .. } => day }
+    if nav.bounds is .Some(bounds) {
+        if !bounds.contains(day) { return .None }
+    }
+    nav.focused = day
+    if event is .Focus { target, .. } {
+        if !target.is_none() { cmds.focus(target) }
+        return .None
+    }
+    .Some(day)
+}
+
+/// Configuration for single and range grids.
+@derive(Copy)
+pub struct Calendar {
+    /// Today in the caller's timezone. Absent by default for deterministic rendering.
+    pub today: Option<poraui.core.DateValue> = .None
+    /// Per-day pitch, default 36 points.
+    pub cell: f32 = 36.0
+    /// Disable all interaction, off by default.
+    pub disabled: bool = false
+    /// Always show six weeks, disabled by default.
+    pub fixed_weeks: bool = false
+}
+
+/// Configuration for standalone and embedded three-column year pickers.
+@derive(Copy)
+pub struct CalendarYearPicker {
+    /// Current calendar year in the caller's timezone, highlighted when unselected. Absent by default.
+    pub current_year: Option<i32> = .None
+    /// Width in logical points. Default 252 matches PoraUI w-63 calendar width.
+    pub width: f32 = 252.0
+    /// Visible viewport height in logical points. Default 224 fits six year rows with padding.
+    pub height: f32 = 224.0
+    /// Disable all year selection and navigation, off by default.
+    pub disabled: bool = false
+    /// Display only the allowed bounds instead of dimming out-of-range years. Off by default.
+    pub clip_to_bounds: bool = false
+}
+
+/// Year picker interaction routed to the owning application.
+@derive(Copy, Eq)
+pub enum YearPickerEvent {
+    /// Toggle an embedded year grid open or closed, moving focus to the grid or back to the trigger.
+    Toggle { trigger: ui.Id, grid: ui.Id, clip_to_bounds: bool = false, viewport_height: f32 = 224.0, focus_target: bool = true }
+    /// Close the year picker and restore keyboard focus to the trigger.
+    Close { trigger: ui.Id }
+    /// Move roving focus and reveal offset within the year grid.
+    Focus { year: i32, target: ui.Id, offset: f32 }
+    /// Scroll the year grid vertically in logical points.
+    Scroll { offset: f32 }
+    /// Commit a year choice, closing an embedded picker and restoring focus to the trigger when requested.
+    Choose { year: i32, trigger: ui.Id, focus_target: bool = true, clip_to_bounds: bool = false, viewport_height: f32 = 224.0 }
+}
+
+priv const YEAR_ROW_HEIGHT: f32 = 32.0
+priv const YEAR_GRID_GAP: f32 = 4.0
+priv const YEAR_ROW_STRIDE: f32 = 36.0
+priv const YEAR_GRID_PAD: f32 = 4.0
+
+priv fn year_display_span(state: poraui.core.YearPickerState, clip_to_bounds: bool) -> Option<(i32, i32)> {
+    if clip_to_bounds { state.allowed_span() } else { .Some(state.span()) }
+}
+
+/// Compute the stable row-major ui.Id for a year cell inside a year grid.
+pub fn year_cell_id(grid: ui.Id, state: poraui.core.YearPickerState, year: i32, clip_to_bounds: bool) -> ui.Id {
+    let .Some((lo, hi)) = year_display_span(state, clip_to_bounds) else { return ui.Id.none() }
+    if year < lo || year > hi { return ui.Id.none() }
+    let idx = (year - lo).to_u64()
+    grid.child("rows").index(idx / 3).index(idx % 3)
+}
+
+priv fn year_max_offset(rows: u64, viewport_height: f32) -> f32 {
+    let inner_h = std.f32.max(YEAR_ROW_STRIDE, viewport_height - 2.0 * YEAR_GRID_PAD)
+    std.f32.max(0.0, rows.to_f32() * YEAR_ROW_STRIDE - inner_h)
+}
+
+priv fn year_reveal_offset(row: u64, rows: u64, current: f32, viewport_height: f32) -> f32 {
+    let inner_h = std.f32.max(YEAR_ROW_STRIDE, viewport_height - 2.0 * YEAR_GRID_PAD)
+    let max_off = year_max_offset(rows, viewport_height)
+    let clamped = std.f32.clamp(if current.is_finite() { current } else { 0.0 }, 0.0, max_off)
+    let top = row.to_f32() * YEAR_ROW_STRIDE
+    let bottom = top + YEAR_ROW_STRIDE
+    let next = if top < clamped { top } else if bottom > clamped + inner_h { bottom - inner_h } else { clamped }
+    std.f32.clamp(next, 0.0, max_off)
+}
+
+priv fn year_center_offset(row: u64, rows: u64, viewport_height: f32) -> f32 {
+    let inner_h = std.f32.max(YEAR_ROW_STRIDE, viewport_height - 2.0 * YEAR_GRID_PAD)
+    let max_off = year_max_offset(rows, viewport_height)
+    let target = row.to_f32() * YEAR_ROW_STRIDE - (inner_h - YEAR_ROW_STRIDE) * 0.5
+    let aligned = std.f32.round(target / YEAR_ROW_STRIDE) * YEAR_ROW_STRIDE
+    std.f32.clamp(aligned, 0.0, max_off)
+}
+
+/// Apply a year picker event and return the chosen year on activation.
+pub fn year_picker_change<Msg>(mut state: poraui.core.YearPickerState, event: YearPickerEvent, mut cmds: ui.Cmds<Msg>) -> Option<i32> {
+    match event {
+        .Toggle { trigger, grid, clip_to_bounds, viewport_height, focus_target } => {
+            if state.open {
+                state.open = false
+                if focus_target && !trigger.is_none() { cmds.focus(trigger) }
+                return .None
+            }
+            state.open = true
+            if state.allowed_span() is .Some((allowed_lo, allowed_hi)) {
+                state.focused = std.num.clamp(state.focused, allowed_lo, allowed_hi)
+            }
+            if year_display_span(state, clip_to_bounds) is .Some((lo, hi)) {
+                let rows = ((hi - lo + 1).to_u64() + 2) / 3
+                let idx = (std.num.clamp(state.focused, lo, hi) - lo).to_u64()
+                state.offset = year_center_offset(idx / 3, rows, viewport_height)
+                if focus_target {
+                    let cell = year_cell_id(grid, state, state.focused, clip_to_bounds)
+                    if !cell.is_none() { cmds.focus(cell) }
+                }
+            }
+            .None
+        }
+        .Close { trigger } => {
+            state.open = false
+            if !trigger.is_none() { cmds.focus(trigger) }
+            .None
+        }
+        .Focus { year, target, offset } => {
+            if !state.year_allowed(year) { return .None }
+            state.focused = year
+            if offset.is_finite() { state.offset = std.f32.max(0.0, offset) }
+            if !target.is_none() { cmds.focus(target) }
+            .None
+        }
+        .Scroll { offset } => {
+            if offset.is_finite() { state.offset = std.f32.max(0.0, offset) }
+            .None
+        }
+        .Choose { year, trigger, focus_target, clip_to_bounds, viewport_height } => {
+            if !state.year_allowed(year) { return .None }
+            state.focused = year
+            state.open = false
+            if year_display_span(state, clip_to_bounds) is .Some((lo, hi)) {
+                let rows = ((hi - lo + 1).to_u64() + 2) / 3
+                let idx = (std.num.clamp(year, lo, hi) - lo).to_u64()
+                state.offset = year_reveal_offset(idx / 3, rows, state.offset, viewport_height)
+            }
+            if focus_target && !trigger.is_none() { cmds.focus(trigger) }
+            .Some(year)
+        }
+    }
+}
+
+priv fn day_id(root: ui.Id, day: poraui.core.DateValue, first: std.time.Weekday) -> ui.Id {
+    let index = poraui.core.MonthGrid.new(day, first).index(day) ?? 0
+    root.index(index / 7).index(index % 7)
+}
+
+priv fn calendar_key(key: ui.KeyIn, year: bool, rtl: bool) -> Option<poraui.core.CalendarMove> {
+    match key {
+        .Left => .Some(if rtl { .Right } else { .Left })
+        .Right => .Some(if rtl { .Left } else { .Right })
+        .Up => .Some(.Up), .Down => .Some(.Down)
+        .Home => .Some(.Home), .End => .Some(.End)
+        .PageUp => .Some(if year { .PrevYear } else { .PrevMonth })
+        .PageDown => .Some(if year { .NextYear } else { .NextMonth })
+        _ => .None
+    }
+}
+
+priv fn year_key(key: ui.KeyIn, rtl: bool) -> Option<poraui.core.YearPickerMove> {
+    match key {
+        .Left => .Some(if rtl { .Right } else { .Left })
+        .Right => .Some(if rtl { .Left } else { .Right })
+        .Up => .Some(.Up), .Down => .Some(.Down)
+        .Home => .Some(.Home), .End => .Some(.End)
+        .PageUp => .Some(.PageUp), .PageDown => .Some(.PageDown)
+        _ => .None
+    }
+}
+
+priv fn calendar_move(nav: poraui.core.CalendarNavState, d: poraui.core.DateValue, action: poraui.core.CalendarMove, root: ui.Id) -> Option<CalendarEvent> {
+    let state = poraui.core.CalendarNavState { focused: d, ..nav }
+    if !state.navigate(action) { return .None }
+    .Some(.Focus { day: state.focused, target: day_id(root, state.focused, nav.first) })
+}
+
+priv fn date_icon_button<Msg>(
+    mut v: ui.View<Msg>, key: str, label: str, side: f32, icon: poraui.theme.IconName, icon_size: f32,
+    tint: poraui.core.RgbaColor, enabled: bool, hidden: bool, t: poraui.theme.Theme, move press: Msg, bind: (mut ui.View<Msg>) -> ()
+) {
+    let target = v.scope_id().child(key).child("action")
+    let alpha = if hidden { 0.0 } else { opacity(t, !enabled) }
+    let style = ui.Style {
+        corners: .Capsule, pad: ui.Insets.all(0.0), bg: .Some(ui.Color.clear()), color: .Some(ui.Color.clear())
+        hover_bg: if enabled && !hidden { .Some(ink(for_blend(t.default, t.surface))) } else { .None }
+        pressed_bg: if enabled && !hidden { .Some(ink(for_blend(t.hover(.Default), t.surface))) } else { .None }
+        opacity: alpha, focus_for: if enabled && !hidden { target } else { ui.Id.none() }, transition: .Curve(motion.SNAP.enter)
+    }
+    if enabled && !hidden {
+        icon_action(mut v, key, label, side, side, style, icon, icon_size, tint, move press, bind)
+    } else {
+        v.stack(key, ui.Box { w: .Fixed(side), h: .Fixed(side) }) { mut v =>
+            v.row("action", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: v.style(style) }) { mut v =>
+                pora_icon(mut v, "icon", icon, icon_size, tint, "")
+            }
+            if !hidden { v.describe(ui.DISABLED, label) } else { v.decorative() }
+        }
+    }
+}
+
+priv fn calendar_page<Msg>(mut v: ui.View<Msg>, key: str, forward: bool, nav: poraui.core.CalendarNavState, t: poraui.theme.Theme, spec: Calendar, hidden: bool, send: (CalendarEvent) -> Msg) {
+    let direction: poraui.core.CalendarMove = if forward { .NextMonth } else { .PrevMonth }
+    let root = v.scope_id()
+    let rtl = v.rtl()
+    let state = poraui.core.CalendarNavState { ..nav }
+    let enabled = state.navigate(direction) && !spec.disabled
+    let icon: poraui.theme.IconName = if forward != rtl { .ChevronRight } else { .ChevronLeft }
+    let label = if forward { "Next month" } else { "Previous month" }
+    let target = root.child(key).child("action")
+    let alpha = if hidden { 0.0 } else { opacity(t, !enabled) }
+    let style = ui.Style {
+        corners: .Capsule, pad: ui.Insets.all(0.0), bg: .Some(ui.Color.clear()), color: .Some(ui.Color.clear())
+        hover_bg: if enabled && !hidden { .Some(ink(for_blend(t.default, t.surface))) } else { .None }
+        pressed_bg: if enabled && !hidden { .Some(ink(for_blend(t.hover(.Default), t.surface))) } else { .None }
+        opacity: alpha, focus_for: if enabled && !hidden { target } else { ui.Id.none() }, transition: .Curve(motion.SNAP.enter)
+    }
+    v.stack(key, ui.Box { w: .Fixed(24.0), h: .Fixed(24.0) }) { mut v =>
+        if enabled && !hidden {
+            v.button_box("action", label, .Fill, .Fill, v.style(style), send(.Focus { day: state.focused, target: ui.Id.none() }))
+            v.on_key(.Enter, ui.Mods {}, send(.Focus { day: state.focused, target }))
+            v.on_key(.Space, ui.Mods {}, send(.Focus { day: state.focused, target }))
+        } else {
+            v.row("action", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: v.style(style) }) { mut _v => () }
+            if !hidden { v.describe(ui.DISABLED, label) } else { v.decorative() }
+        }
+        if !hidden {
+            v.row("mark", ui.Box { h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { opacity: alpha }) }) { mut v =>
+                v.decorative()
+                pora_icon(mut v, "icon", icon, 16.0, t.soft_foreground(.Accent), "")
+            }
+        }
+    }
+}
+
+priv fn day_style(t: poraui.theme.Theme, fg: poraui.core.RgbaColor, bg: poraui.core.RgbaColor) -> ui.Style {
+    ui.Style {
+        font: font(t.font_sm, ui.FACE_MEDIUM), text_trim: .Cap, text_align: .Some(.Center), bg: .Some(ink(bg))
+        color: .Some(ink(fg)), hover_bg: .Some(ink(for_blend(t.default, t.surface))), pressed_bg: .Some(ink(for_blend(t.default, t.surface)))
+        pad: ui.Insets.all(0.0), corners: .Circle, transition: .Curve(motion.SNAP.enter)
+    }
+}
+
+priv fn day_blocked(nav: poraui.core.CalendarNavState, d: poraui.core.DateValue, disabled: bool) -> bool {
+    disabled || (nav.bounds is .Some(range) && !range.contains(d))
+}
+
+priv fn weekday_column(first: std.time.Weekday) -> u64 {
+    match first { .Sun => 0, .Mon => 1, .Tue => 2, .Wed => 3, .Thu => 4, .Fri => 5, .Sat => 6 }
+}
+
+priv fn calendar_weeks(nav: poraui.core.CalendarNavState, fixed: bool) -> u64 {
+    if fixed { return 6 }
+    let day = nav.focused.date()
+    let leading = (weekday_column(nav.focused.weekday()) + 7 - (day.day.to_u64() - 1) % 7 + 7 - weekday_column(nav.first)) % 7
+    (leading + std.time.days_in_month(day.year, day.month).to_u64() + 6) / 7
+}
+
+priv fn year_grid_view<Msg: std.Storable>(
+    mut v: ui.View<Msg>, key: str, state: poraui.core.YearPickerState, selected_year: Option<i32>,
+    trigger: ui.Id, width: f32, height: f32, t: poraui.theme.Theme, spec: CalendarYearPicker,
+    send: (YearPickerEvent) -> Msg
+) {
+    let w = std.f32.max(120.0, width)
+    let h = std.f32.max(YEAR_ROW_STRIDE + 2.0 * YEAR_GRID_PAD, height)
+    let inner_h = std.f32.max(YEAR_ROW_STRIDE, h - 2.0 * YEAR_GRID_PAD)
+    let cell_w = std.f32.max(36.0, (w - 2.0 * YEAR_GRID_PAD - 2.0 * YEAR_GRID_GAP) / 3.0)
+    let .Some((lo, hi)) = year_display_span(state, spec.clip_to_bounds) else {
+        v.row(key, ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .Center }) { mut v =>
+            caption(mut v, "empty", "No years", t.muted, t.font_sm, ui.FACE_MEDIUM)
+        }
+        return
+    }
+    let count = (hi - lo + 1).to_u64()
+    let rows = (count + 2) / 3
+    let max_off = year_max_offset(rows, h)
+    let offset = std.f32.clamp(if state.offset.is_finite() { state.offset } else { 0.0 }, 0.0, max_off)
+    let anchor = std.num.min(rows, (offset / YEAR_ROW_STRIDE).to_u64())
+    let first = if anchor > 0 { anchor - 1 } else { 0 }
+    let visible_rows = (inner_h / YEAR_ROW_STRIDE).to_u64() + 3
+    let end = std.num.min(rows, anchor + visible_rows)
+    let at = ui.ListAt { first, end, anchor, top: anchor.to_f32() * YEAR_ROW_STRIDE - offset, sticky: .None, count: rows }
+    let rtl = v.rtl()
+    let page_rows = std.num.max(1i32, (inner_h / YEAR_ROW_STRIDE).to_i32())
+    let page_years = page_rows * 3
+
+    let default_hover = for_blend(t.default, t.surface)
+    let default_press = for_blend(t.hover(.Default), t.surface)
+    let soft_accent = for_blend(t.soft(.Accent, false), t.surface)
+    let soft_accent_hover = for_blend(t.soft(.Accent, true), t.surface)
+    let accent_hover = t.hover(.Accent)
+
+    let cell_base = ui.Style {
+        font: font(t.font_sm, ui.FACE_MEDIUM), text_trim: .Cap, text_align: .Some(.Center)
+        bg: .Some(ui.Color.clear()), color: .Some(ink(t.foreground))
+        hover_bg: .Some(ink(default_hover)), pressed_bg: .Some(ink(default_press))
+        pad: ui.Insets.xy(10.0, 0.0), corners: .Capsule, transition: .Curve(motion.SNAP.enter)
+    }
+    let current_base = ui.Style {
+        bg: .Some(ink(soft_accent)), color: .Some(ink(t.soft_foreground(.Accent)))
+        hover_bg: .Some(ink(soft_accent_hover)), pressed_bg: .Some(ink(soft_accent_hover)), ..cell_base
+    }
+    let picked_base = ui.Style {
+        bg: .Some(ink(t.accent)), color: .Some(ink(t.accent_foreground))
+        hover_bg: .Some(ink(accent_hover)), pressed_bg: .Some(ink(accent_hover)), ..cell_base
+    }
+    let normal_st = v.style(cell_base)
+    let current_st = v.style(current_base)
+    let picked_st = v.style(picked_base)
+    let disabled_st = v.style(ui.Style { opacity: t.disabled_opacity, hover_bg: .None, pressed_bg: .None, color: .Some(ink(t.muted)), ..cell_base })
+
+    let text_normal = v.style(cap_label_style(t.foreground, t.font_sm, ui.FACE_MEDIUM))
+    let text_current = v.style(cap_label_style(t.soft_foreground(.Accent), t.font_sm, ui.FACE_MEDIUM))
+    let text_picked = v.style(cap_label_style(t.accent_foreground, t.font_sm, ui.FACE_MEDIUM))
+    let text_disabled = v.style(cap_label_style(t.muted, t.font_sm, ui.FACE_MEDIUM))
+
+    let focused_year = std.num.clamp(state.focused, lo, hi)
+    let focused_idx = (focused_year - lo).to_u64()
+    let focused_selected = selected_year == .Some(focused_year)
+    let focused_current = spec.current_year == .Some(focused_year)
+    let focused_proto = if focused_selected { picked_base } else if focused_current { current_base } else { cell_base }
+    let fade = v.style(ui.Style { fade_enter: true, fade_exit: true, transition: .Curve(motion.SWIFT.enter) })
+    let clip = v.style(ui.Style { clip_children: true, snap_children: true })
+
+    v.col(key, ui.Box { w: .Fixed(w), h: .Fixed(h), pad: ui.Insets.all(YEAR_GRID_PAD), style: fade }) { mut v =>
+        let grid_id = v.scope_id()
+        let focused_id = grid_id.child("rows").index(focused_idx / 3).index(focused_idx % 3)
+        let focused_st = v.style(focused_proto.with_focus_for(focused_id))
+        v.list("rows", ui.Box { w: .Fill, h: .Fill, style: clip }, at) { mut v =>
+            let rows_id = v.scope_id()
+            v.describe(0, "Select year")
+            for row in first..end {
+                v.row_ix(row, ui.Box { w: .Fill, h: .Fixed(YEAR_ROW_STRIDE), pad: ui.Insets.xy(0.0, YEAR_GRID_GAP * 0.5), gap: YEAR_GRID_GAP, align: .Center }) { mut v =>
+                    for col in 0..3 {
+                        let idx = row * 3 + col
+                        if idx >= count {
+                            v.row_ix(col, ui.Box { w: .Fixed(cell_w), h: .Fixed(YEAR_ROW_HEIGHT) }) { mut _v => () }
+                            continue
+                        }
+                        let year = lo + idx.to_i32()
+                        let is_selected = selected_year == .Some(year)
+                        let is_current = spec.current_year == .Some(year)
+                        let blocked = spec.disabled || !state.year_allowed(year)
+                        let cell_st = if blocked { disabled_st }
+                            else if year == focused_year { focused_st }
+                            else if is_selected { picked_st }
+                            else if is_current { current_st }
+                            else { normal_st }
+                        let label_st = if blocked { text_disabled }
+                            else if is_selected { text_picked }
+                            else if is_current { text_current }
+                            else { text_normal }
+                        v.row_ix(col, ui.Box { w: .Fixed(cell_w), h: .Fixed(YEAR_ROW_HEIGHT), align: .Center, justify: .Center, style: cell_st }) { mut v =>
+                            v.text("year", "$year", label_st)
+                        }
+                        if !blocked {
+                            v.on_click(send(.Choose { year, trigger, focus_target: false, clip_to_bounds: spec.clip_to_bounds, viewport_height: h }))
+                            v.on_input { move e =>
+                                if e.kind is .Focus && state.focused != year {
+                                    return .Send(send(.Focus { year, target: ui.Id.none(), offset }))
+                                }
+                                if e.kind is .Wheel { dy, .. } {
+                                    let next = std.f32.clamp(offset + dy, 0.0, max_off)
+                                    if next != offset { return .Send(send(.Scroll { offset: next })) }
+                                }
+                                if e.kind is .Key { key: pressed, .. } {
+                                    if pressed == .Escape { return .Send(send(.Close { trigger })) }
+                                    if pressed == .Enter || pressed == .Space {
+                                        return .Send(send(.Choose { year, trigger, focus_target: true, clip_to_bounds: spec.clip_to_bounds, viewport_height: h }))
+                                    }
+                                    if year_key(pressed, rtl) is .Some(action) {
+                                        let next_state = poraui.core.YearPickerState { focused: year, ..state }
+                                        if next_state.navigate(action, page_years) {
+                                            let next_year = next_state.focused
+                                            let next_idx = (next_year - lo).to_u64()
+                                            let next_off = year_reveal_offset(next_idx / 3, rows, offset, h)
+                                            let target = rows_id.index(next_idx / 3).index(next_idx % 3)
+                                            return .Send(send(.Focus { year: next_year, target, offset: next_off }))
+                                        }
+                                        return .Take
+                                    }
+                                }
+                                .Pass
+                            }
+                        } else if !spec.disabled && max_off > 0.0 {
+                            v.on_input { move e =>
+                                if e.kind is .Wheel { dy, .. } {
+                                    let next = std.f32.clamp(offset + dy, 0.0, max_off)
+                                    if next != offset { return .Send(send(.Scroll { offset: next })) }
+                                }
+                                if e.kind is .Key { key: pressed, .. } {
+                                    if pressed == .Escape { return .Send(send(.Close { trigger })) }
+                                }
+                                .Pass
+                            }
+                        }
+                        let flags = ui.SELECTABLE | disabled_flag(blocked) | (if is_selected { ui.SELECTED } else { 0u8 })
+                        v.describe(flags, "$year")
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn day_grid_height(weeks: u64, pitch: f32, range_mode: bool) -> f32 {
+    let extra: f32 = if range_mode { 4.0 * weeks.to_f32() } else { 0.0 }
+    24.0 + 4.0 + pitch * weeks.to_f32() + extra
+}
+
+priv fn calendar_days_body<Msg: std.Storable>(
+    mut v: ui.View<Msg>, nav: poraui.core.CalendarNavState, committed: Option<poraui.core.DateRange>,
+    anchor: Option<poraui.core.DateValue>, range_mode: bool, t: poraui.theme.Theme, spec: Calendar,
+    pitch: f32, weeks: u64, rtl: bool, root: ui.Id, send: (CalendarEvent) -> Msg
+) {
+    let day = nav.focused.date()
+    let grid = poraui.core.MonthGrid.new(nav.focused, nav.first)
+    let first = weekday_column(nav.first)
+    let labels = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+    let rows_root = v.scope_id()
+    let preview_end = nav.focused
+    if anchor is .Some {
+        if !spec.disabled {
+            let hovered = v.hovered()
+            if !hovered.is_none() {
+                for index in 0..(weeks * 7) {
+                    if grid.cell(index) is .Some(cand) {
+                        if !day_blocked(nav, cand, spec.disabled) && rows_root.index(index / 7).index(index % 7) == hovered {
+                            preview_end = cand
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let selected: Option<poraui.core.DateRange> = if anchor is .Some(start) {
+        .Some(poraui.core.DateRange.between(start, preview_end))
+    } else { committed }
+    let soft_accent = for_blend(t.soft(.Accent, false), t.surface)
+    let soft_accent_hover = for_blend(t.soft(.Accent, true), t.surface)
+    let band_bg = if t.is_dark() { for_blend(poraui.core.soft_mix(t.accent, 0.22), t.surface) } else { soft_accent }
+    let band_hover = if t.is_dark() { for_blend(poraui.core.soft_mix(t.accent, 0.30), t.surface) } else { soft_accent_hover }
+    let today_in_range_hover = for_blend(poraui.core.soft_mix(t.accent, if t.is_dark() { 0.38 } else { 0.28 }), t.surface)
+    let cap_r = pitch * 0.5
+    let normal = day_style(t, t.foreground, clear())
+    let outside_plain = ui.Style { opacity: 0.5, ..day_style(t, t.muted, clear()) }
+    let current = ui.Style { hover_bg: .Some(ink(soft_accent_hover)), ..day_style(t, t.soft_foreground(.Accent), soft_accent) }
+    let current_in_range = ui.Style { hover_bg: .Some(ink(today_in_range_hover)), ..day_style(t, t.soft_foreground(.Accent), band_hover) }
+    let picked = ui.Style { hover_bg: .Some(ink(t.hover(.Accent))), pressed_bg: .Some(ink(t.pressed(.Accent))), ..day_style(t, t.accent_foreground, t.accent) }
+    let band_base = ui.Style { corners: .Sharp, hover_bg: .Some(ink(band_hover)), pressed_bg: .Some(ink(band_hover)), ..day_style(t, t.foreground, band_bg) }
+    let week_start = ui.Style { corners: .Rounded, radii: .Some(ui.CornerRadii { tl: cap_r, bl: cap_r }), ..band_base }
+    let week_end = ui.Style { corners: .Rounded, radii: .Some(ui.CornerRadii { tr: cap_r, br: cap_r }), ..band_base }
+    let week_both = ui.Style { corners: .Capsule, ..band_base }
+    let track_half = v.style(ui.Style { bg: .Some(ink(band_bg)) })
+    let run_band = v.style(ui.Style { bg: .Some(ink(band_bg)), corners: .Capsule, radius: cap_r })
+    let ltr = v.style(ui.Style { direction: .LeftToRight })
+    let rtl_dir = v.style(ui.Style { direction: .RightToLeft })
+    let disabled = v.style(ui.Style { opacity: t.disabled_opacity, hover_bg: .None, pressed_bg: .None, ..day_style(t, t.muted, clear()) })
+    let strike_bar = v.style(ui.Style { bg: .Some(ink(t.muted)) })
+    let normal_day = v.style(cap_label_style(t.foreground, t.font_sm, ui.FACE_MEDIUM))
+    let faint_day = v.style(cap_label_style(t.muted, t.font_sm, ui.FACE_MEDIUM))
+    let active_day = v.style(cap_label_style(t.accent_foreground, t.font_sm, ui.FACE_MEDIUM))
+    let tinted_day = v.style(cap_label_style(t.soft_foreground(.Accent), t.font_sm, ui.FACE_MEDIUM))
+    let header = v.style(ui.Style { text_align: .Some(.Center), ..cap_label_style(t.muted, t.font_xs, ui.FACE_MEDIUM) })
+    v.row("weekdays", ui.Box { h: .Fixed(24.0), pad: ui.Insets { bottom: 8.0 }, align: .Center }) { mut v =>
+        for col in 0..7 {
+            v.row_ix(col, ui.Box { w: .Fixed(pitch), h: .Fill, align: .Center }) { mut v =>
+                v.text_box("weekday", labels[(col + first) % 7], .Fill, .Hug, header)
+            }
+        }
+    }
+    for week in 0..weeks {
+        let row_top: f32 = if week == 0 { 4.0 } else { 0.0 }
+        let cell_pad: f32 = if range_mode { 2.0 } else { 0.0 }
+        v.row_ix(week, ui.Box { h: .Fixed(pitch + row_top + cell_pad * 2.0), pad: ui.Insets { top: row_top } }) { mut v =>
+            let run_end_col: u64 = 0
+            for col in 0..7 {
+                let index = week * 7 + col
+                let .Some(d) = grid.cell(index) else { v.row_ix(col, ui.Box { w: .Fixed(pitch), h: .Fill }) { mut _v => () }
+                    continue }
+                let outside = d.date().month != day.month
+                let blocked = day_blocked(nav, d, spec.disabled)
+                let chosen = selected is .Some(span) && span.contains(d)
+                let is_start = selected is .Some(r) && d == r.start()
+                let is_end = selected is .Some(r) && d == r.end()
+                let endpoint = is_start || is_end
+                let is_today = spec.today == .Some(d)
+                let cell_id = v.scope_id().index(col)
+                v.col_ix(col, ui.Box { w: .Fixed(pitch), h: .Fill, pad: ui.Insets { top: cell_pad, bottom: cell_pad } }) { mut v =>
+                    if !blocked && chosen {
+                        let prev_break = if col == 0 { true } else if grid.cell(index - 1) is .Some(p) {
+                            day_blocked(nav, p, spec.disabled) || !(selected is .Some(span) && span.contains(p))
+                        } else { true }
+                        let next_break = if col == 6 { true } else if grid.cell(index + 1) is .Some(n) {
+                            day_blocked(nav, n, spec.disabled) || !(selected is .Some(span) && span.contains(n))
+                        } else { true }
+                        let run_len: u64 = 0
+                        let in_backed_run = false
+                        if col < run_end_col {
+                            in_backed_run = true
+                        } else if prev_break {
+                            let k = col + 1
+                            while k < 7 {
+                                if grid.cell(week * 7 + k) is .Some(n) {
+                                    if day_blocked(nav, n, spec.disabled) || !(selected is .Some(span) && span.contains(n)) { break }
+                                    k += 1
+                                } else { break }
+                            }
+                            if k - col >= 2 {
+                                run_end_col = k
+                                run_len = k - col
+                                in_backed_run = true
+                            }
+                        }
+                        let left_edge = if rtl { next_break } else { prev_break }
+                        let right_edge = if rtl { prev_break } else { next_break }
+                        let raw_band_style = if left_edge && right_edge { week_both }
+                            else if left_edge { week_start } else if right_edge { week_end } else { band_base }
+                        let band_style = if in_backed_run { ui.Style { bg: .Some(ui.Color.clear()), ..raw_band_style } } else { raw_band_style }
+                        if endpoint && (is_start != is_end) {
+                            let connect_next = if is_start { !next_break } else { !prev_break }
+                            let connect_right = if is_start { !rtl } else { rtl }
+                            let cap = v.style(ui.Style { inherit_hover: true, ..picked.with_focus_for(cell_id) })
+                            v.stack("cell", ui.Box { w: .Fixed(pitch), h: .Fixed(pitch), style: if run_len >= 2 && rtl { rtl_dir } else { ui.StyleId.none() } }) { mut v =>
+                                if run_len >= 2 {
+                                    v.rect("run_bg", ui.Box { w: .Fixed(pitch * run_len.to_f32()), h: .Fixed(pitch), style: run_band })
+                                    v.decorative()
+                                } else if !in_backed_run && connect_next {
+                                    v.row("track", ui.Box { h: .Fill, justify: if connect_right { .End } else { .Start }, style: ltr }) { mut v =>
+                                        v.decorative()
+                                        v.rect("half", ui.Box { w: .Fixed(pitch * 0.5), h: .Fill, style: track_half })
+                                    }
+                                }
+                                v.row("cap", ui.Box { h: .Fill, align: .Center, justify: .Center, style: cap }) { mut v =>
+                                    v.text("day", "${d.date().day.to_u64()}", active_day)
+                                }
+                            }
+                        } else if !endpoint && is_today {
+                            let cap = v.style(ui.Style { inherit_hover: true, ..current_in_range.with_focus_for(cell_id) })
+                            let outer_band = v.style(ui.Style { hover_bg: .None, pressed_bg: .None, direction: if run_len >= 2 && rtl { .RightToLeft } else { .Inherit }, ..band_style })
+                            v.stack("cell", ui.Box { w: .Fixed(pitch), h: .Fixed(pitch), style: outer_band }) { mut v =>
+                                if run_len >= 2 {
+                                    v.rect("run_bg", ui.Box { w: .Fixed(pitch * run_len.to_f32()), h: .Fixed(pitch), style: run_band })
+                                    v.decorative()
+                                }
+                                v.row("cap", ui.Box { h: .Fill, align: .Center, justify: .Center, style: cap }) { mut v =>
+                                    v.text("day", "${d.date().day.to_u64()}", if outside { faint_day } else { tinted_day })
+                                }
+                            }
+                        } else if run_len >= 2 {
+                            let text_st = if outside { faint_day } else { normal_day }
+                            let outer_style = ui.Style { bg: .None, hover_bg: .None, pressed_bg: .None, direction: if rtl { .RightToLeft } else { .Inherit }, ..band_style.with_focus_for(cell_id) }
+                            let face_style = v.style(ui.Style { inherit_hover: true, ..band_style })
+                            v.stack("cell", ui.Box { w: .Fixed(pitch), h: .Fixed(pitch), style: v.style(outer_style) }) { mut v =>
+                                v.rect("run_bg", ui.Box { w: .Fixed(pitch * run_len.to_f32()), h: .Fixed(pitch), style: run_band })
+                                v.decorative()
+                                v.row("face", ui.Box { h: .Fill, align: .Center, justify: .Center, style: face_style }) { mut v =>
+                                    v.text("day", "${d.date().day.to_u64()}", text_st)
+                                }
+                            }
+                        } else {
+                            let style = if endpoint { picked } else { band_style }
+                            let text_st = if endpoint { active_day } else if outside { faint_day } else { normal_day }
+                            v.row("cell", ui.Box { w: .Fixed(pitch), h: .Fixed(pitch), align: .Center, justify: .Center, style: v.style(ui.Style { inherit_hover: true, ..style.with_focus_for(cell_id) }) }) { mut v =>
+                                v.text("day", "${d.date().day.to_u64()}", text_st)
+                            }
+                        }
+                    } else {
+                        let target = if blocked { disabled } else {
+                            let style = if outside { outside_plain }
+                                else if is_today { current }
+                                else { normal }
+                            v.style(ui.Style { inherit_hover: true, ..style.with_focus_for(cell_id) })
+                        }
+                        let text_st = if blocked || outside { faint_day }
+                            else if is_today { tinted_day }
+                            else { normal_day }
+                        if blocked && !outside {
+                            // Blood 0.0.25 ui.Style has no text_decoration line-through; draw a centered rule inside the dimmed cell.
+                            v.stack("cell", ui.Box { w: .Fixed(pitch), h: .Fixed(pitch), style: target }) { mut v =>
+                                v.row("label", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                                    v.text("day", "${d.date().day.to_u64()}", text_st)
+                                }
+                                v.row("strike", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                                    v.decorative()
+                                    v.rect("line", ui.Box { w: .Fixed(if d.date().day >= 10 { 16.0 } else { 10.0 }), h: .Fixed(1.0), style: strike_bar })
+                                }
+                            }
+                        } else {
+                            v.row("cell", ui.Box { w: .Fixed(pitch), h: .Fixed(pitch), align: .Center, justify: .Center, style: target }) { mut v =>
+                                v.text("day", "${d.date().day.to_u64()}", text_st)
+                            }
+                        }
+                    }
+                }
+                if !blocked {
+                    v.on_click(send(.Choose(d)))
+                    v.on_input { move event =>
+                        if event.kind is .Key { key: pressed, .. } {
+                            if calendar_key(pressed, event.mods.shift, rtl) is .Some(action) {
+                                if calendar_move(nav, d, action, root) is .Some(next) { return .Send(send(next)) }
+                                return .Take
+                            }
+                        }
+                        .Pass
+                    }
+                }
+                let flags = ui.SELECTABLE | disabled_flag(blocked) | (if chosen { ui.SELECTED } else { 0u8 })
+                v.describe(flags, d.format())
+            }
+        }
+    }
+}
+
+priv fn calendar_grid<Msg: std.Storable>(
+    mut v: ui.View<Msg>, key: str, nav: poraui.core.CalendarNavState, committed: Option<poraui.core.DateRange>,
+    anchor: Option<poraui.core.DateValue>, range_mode: bool, t: poraui.theme.Theme, spec: Calendar, send: (CalendarEvent) -> Msg
+) {
+    let day = nav.focused.date()
+    let pitch = std.f32.clamp(spec.cell, 24.0, 64.0)
+    let weeks = calendar_weeks(nav, spec.fixed_weeks)
+    let rtl = v.rtl()
+    v.col(key, ui.Box { w: .Fixed(pitch * 7.0), gap: 0.0 }) { mut v =>
+        let root = v.scope_id()
+        v.row("header", ui.Box { h: .Fixed(40.0), pad: ui.Insets { left: 2.0, right: 2.0, bottom: 16.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
+            calendar_page(mut v, "previous", false, nav, t, spec, false, send)
+            caption(mut v, "month", "${std.time.month_long(day.month)} ${day.year}", t.foreground, t.font_sm, ui.FACE_MEDIUM)
+            v.describe_heading()
+            calendar_page(mut v, "next", true, nav, t, spec, false, send)
+        }
+        calendar_days_body(mut v, nav, committed, anchor, range_mode, t, spec, pitch, weeks, rtl, root, send)
+    }
+}
+
+priv fn calendar_grid_with_year_picker<Msg: std.Storable>(
+    mut v: ui.View<Msg>, key: str, nav: poraui.core.CalendarNavState, committed: Option<poraui.core.DateRange>,
+    anchor: Option<poraui.core.DateValue>, range_mode: bool, years: poraui.core.YearPickerState, t: poraui.theme.Theme, spec: Calendar,
+    year_spec: CalendarYearPicker, send_day: (CalendarEvent) -> Msg, send_year: (YearPickerEvent) -> Msg
+) {
+    let day = nav.focused.date()
+    let pitch = std.f32.clamp(spec.cell, 24.0, 64.0)
+    let width = pitch * 7.0
+    let weeks = calendar_weeks(nav, spec.fixed_weeks)
+    let body_h = day_grid_height(weeks, pitch, range_mode)
+    let rtl = v.rtl()
+    let effective_years = if years.bounds.is_none() && nav.bounds.is_some() {
+        poraui.core.YearPickerState { bounds: nav.bounds, ..years }
+    } else { years }
+    let open = effective_years.open && !spec.disabled && !year_spec.disabled
+    let effective_year_spec = CalendarYearPicker { width, height: body_h, disabled: spec.disabled || year_spec.disabled, ..year_spec }
+    let heading_text = "${std.time.month_long(day.month)} ${day.year}"
+    v.col(key, ui.Box { w: .Fixed(width), gap: 0.0 }) { mut v =>
+        let root = v.scope_id()
+        let trigger_id = root.child("header").child("year_trigger")
+        let year_grid_id = root.child("body").child("years")
+        v.row("header", ui.Box { h: .Fixed(40.0), pad: ui.Insets { left: 2.0, right: 2.0, bottom: 16.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
+            let trig_style = ui.Style {
+                radius: t.radius, pad: ui.Insets.xy(4.0, 0.0), bg: .Some(ui.Color.clear())
+                hover_bg: if spec.disabled || year_spec.disabled { .None } else { .Some(ink(for_blend(t.default, t.surface))) }
+                opacity: opacity(t, spec.disabled || year_spec.disabled), focus_for: trigger_id
+                transition: .Curve(motion.SNAP.enter)
+            }
+            let target_deg: f32 = if open { 90.0 } else if rtl { 180.0 } else { 0.0 }
+            let chevron_deg = v.spring("year_chevron", target_deg, motion.SWIFT)
+            let heading_color = if open { t.soft_foreground(.Accent) } else { t.foreground }
+            v.row("year_trigger", ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, gap: 4.0, style: v.style(trig_style) }) { mut v =>
+                caption(mut v, "month", heading_text, heading_color, t.font_sm, ui.FACE_MEDIUM)
+                pora_icon_rotated(mut v, "indicator", .ChevronRight, 12.0, t.soft_foreground(.Accent), chevron_deg, "")
+            }
+            if !spec.disabled && !year_spec.disabled {
+                v.on_click(send_year(.Toggle { trigger: trigger_id, grid: year_grid_id, clip_to_bounds: year_spec.clip_to_bounds, viewport_height: body_h, focus_target: false }))
+                v.on_key(.Enter, ui.Mods {}, send_year(.Toggle { trigger: trigger_id, grid: year_grid_id, clip_to_bounds: year_spec.clip_to_bounds, viewport_height: body_h, focus_target: true }))
+                v.on_key(.Space, ui.Mods {}, send_year(.Toggle { trigger: trigger_id, grid: year_grid_id, clip_to_bounds: year_spec.clip_to_bounds, viewport_height: body_h, focus_target: true }))
+                if open {
+                    let clip = year_spec.clip_to_bounds
+                    let page_rows = std.num.max(1i32, (std.f32.max(YEAR_ROW_STRIDE, body_h - 2.0 * YEAR_GRID_PAD) / YEAR_ROW_STRIDE).to_i32())
+                    let page_years = page_rows * 3
+                    v.on_input { move e =>
+                        if e.kind is .Key { key: pressed, .. } {
+                            if pressed == .Escape { return .Send(send_year(.Close { trigger: trigger_id })) }
+                            if year_key(pressed, rtl) is .Some(action) {
+                                if year_display_span(effective_years, clip) is .Some((lo, hi)) {
+                                    let rows = ((hi - lo + 1).to_u64() + 2) / 3
+                                    let next_state = poraui.core.YearPickerState { ..effective_years }
+                                    if next_state.navigate(action, page_years) {
+                                        let next_year = next_state.focused
+                                        let next_idx = (next_year - lo).to_u64()
+                                        let next_off = year_reveal_offset(next_idx / 3, rows, effective_years.offset, body_h)
+                                        let target = year_grid_id.child("rows").index(next_idx / 3).index(next_idx % 3)
+                                        return .Send(send_year(.Focus { year: next_year, target, offset: next_off }))
+                                    }
+                                    return .Take
+                                }
+                            }
+                        }
+                        .Pass
+                    }
+                }
+            }
+            v.describe(disabled_flag(spec.disabled || year_spec.disabled) | (if open { ui.EXPANDED } else { 0u8 }), "Year selector")
+            v.row("nav", ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, gap: 4.0 }) { mut v =>
+                calendar_page(mut v, "previous", false, nav, t, spec, open, send_day)
+                calendar_page(mut v, "next", true, nav, t, spec, open, send_day)
+            }
+        }
+        v.stack("body", ui.Box { w: .Fixed(width), h: .Fixed(body_h) }) { mut v =>
+            if open {
+                year_grid_view(mut v, "years", effective_years, .Some(day.year), trigger_id, width, body_h, t, effective_year_spec, send_year)
+            } else {
+                let fade = v.style(ui.Style { fade_enter: true, fade_exit: true, transition: .Curve(motion.SWIFT.enter) })
+                let days_root = root.child("body").child("days")
+                v.col("days", ui.Box { w: .Fixed(width), h: .Fixed(body_h), gap: 0.0, style: fade }) { mut v =>
+                    calendar_days_body(mut v, nav, committed, anchor, range_mode, t, spec, pitch, weeks, rtl, days_root, send_day)
+                }
+            }
+        }
+    }
+}
+
+/// Standalone three-column scrollable year selector matching PoraUI CalendarYearPicker.
+pub fn calendar_year_picker<Msg: std.Storable>(
+    mut v: ui.View<Msg>, key: str, state: poraui.core.YearPickerState, selected_year: Option<i32>,
+    t: poraui.theme.Theme, spec: CalendarYearPicker, send: (YearPickerEvent) -> Msg
+) {
+    year_grid_view(mut v, key, state, selected_year, ui.Id.none(), spec.width, spec.height, t, spec, send)
+}
+
+/// Standalone single-date calendar with optional selection.
+pub fn calendar<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, nav: poraui.core.CalendarNavState, selected: Option<poraui.core.DateValue>, t: poraui.theme.Theme, spec: Calendar, send: (CalendarEvent) -> Msg) {
+    let range: Option<poraui.core.DateRange> = if selected is .Some(day) { .Some(poraui.core.DateRange.between(day, day)) } else { .None }
+    calendar_grid(mut v, key, nav, range, .None, false, t, spec, send)
+}
+
+/// Single-date calendar with a toggleable PoraUI year-picker header trigger.
+pub fn calendar_with_year_picker<Msg: std.Storable>(
+    mut v: ui.View<Msg>, key: str, nav: poraui.core.CalendarNavState, selected: Option<poraui.core.DateValue>,
+    years: poraui.core.YearPickerState, t: poraui.theme.Theme, spec: Calendar, year_spec: CalendarYearPicker,
+    send_day: (CalendarEvent) -> Msg, send_year: (YearPickerEvent) -> Msg
+) {
+    let range: Option<poraui.core.DateRange> = if selected is .Some(day) { .Some(poraui.core.DateRange.between(day, day)) } else { .None }
+    calendar_grid_with_year_picker(mut v, key, nav, range, .None, false, years, t, spec, year_spec, send_day, send_year)
+}
+
+/// Inclusive two-endpoint calendar. The anchor stays visible while selecting the second date.
+pub fn range_calendar<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, nav: poraui.core.CalendarNavState, state: poraui.core.DateRangePickerState, t: poraui.theme.Theme, spec: Calendar, send: (CalendarEvent) -> Msg) {
+    calendar_grid(mut v, key, nav, state.value, state.anchor, true, t, spec, send)
+}
+
+/// Range calendar with a toggleable PoraUI year-picker header trigger.
+pub fn range_calendar_with_year_picker<Msg: std.Storable>(
+    mut v: ui.View<Msg>, key: str, nav: poraui.core.CalendarNavState, state: poraui.core.DateRangePickerState,
+    years: poraui.core.YearPickerState, t: poraui.theme.Theme, spec: Calendar, year_spec: CalendarYearPicker,
+    send_day: (CalendarEvent) -> Msg, send_year: (YearPickerEvent) -> Msg
+) {
+    calendar_grid_with_year_picker(mut v, key, nav, state.value, state.anchor, true, years, t, spec, year_spec, send_day, send_year)
+}

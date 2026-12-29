@@ -1,0 +1,39 @@
+/// Value types shared by all PoraUI packages.
+namespace poraui.core
+
+/// Semantic intent. Use RgbaColor for a linear, straight-alpha pixel.
+@derive(Copy, Eq, Hash, Show, std.Name)
+pub enum Color { Default, Accent, Success, Warning, Danger }
+
+/// Visual hierarchy for actions.
+@derive(Copy, Eq, Hash, Show)
+pub enum Variant { Primary, Secondary, Tertiary, Outline, Ghost, Danger, DangerSoft }
+
+/// Density for fields and controls.
+@derive(Copy, Eq, Hash, Show)
+pub enum Size { Sm, Md, Lg }
+
+/// Corner treatment, from square to a pill.
+@derive(Copy, Eq, Hash, Show)
+pub enum Radius { None, Sm, Md, Lg, Full }
+
+/// Axis for control groups.
+@derive(Copy, Eq, Hash, Show)
+pub enum Orientation { Horizontal, Vertical }
+
+/// Cardinality constraint for collections.
+@derive(Copy, Eq, Hash, Show)
+pub enum SelectionMode { None, Single, Multiple }
+
+/// Where to place a floating surface relative to its trigger.
+@derive(Copy, Eq, Hash, Show)
+pub enum Placement {
+    Bottom, BottomStart, BottomLeft, BottomEnd, BottomRight
+    Top, TopStart, TopLeft, TopEnd, TopRight
+    Left, LeftTop, LeftBottom, Right, RightTop, RightBottom
+    Start, StartTop, StartBottom, End, EndTop, EndBottom
+}
+
+/// Optional visual preview for design tooling. Rest keeps native pointer and keyboard tracking.
+@derive(Copy, Eq, Show)
+pub enum Interaction { Rest, Hover, Pressed, Focus }

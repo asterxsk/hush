@@ -1,0 +1,466 @@
+/// Named inline actions and compact navigation controls.
+namespace poraui
+
+/// Selection mode and layout for a coordinated group of toggle buttons.
+@derive(Copy)
+pub struct ToggleButtonGroup {
+    /// Single or multiple selection cardinality. Default Multiple.
+    pub selection_mode: poraui.core.SelectionMode = .Multiple
+    /// Require at least one selected button when true. Default false.
+    pub required: bool = false
+    /// Axis along which buttons are arranged. Default Horizontal.
+    pub orientation: poraui.core.Orientation = .Horizontal
+    /// Separate buttons with gaps and full radii instead of attaching them. Default false.
+    pub detached: bool = false
+    /// Show subtle dividers between adjacent attached buttons. Default true.
+    pub separators: bool = true
+    /// Stretch the group to fill its container, giving each button equal width. Default false.
+    pub full_width: bool = false
+    /// Button surface variant (.Tertiary or .Ghost). Default Tertiary.
+    pub variant: poraui.core.Variant = .Tertiary
+    /// Semantic tint for selected buttons. Default Accent.
+    pub color: poraui.core.Color = .Accent
+    /// Control density, default Md.
+    pub size: poraui.core.Size = .Md
+    /// Corner treatment for outer or detached edges, default Full.
+    pub radius: poraui.core.Radius = .Full
+    /// Disable every button in the group. Default false.
+    pub disabled: bool = false
+    /// Render square icon-only buttons using each item's label as its accessible name. Default false.
+    pub icon_only: bool = false
+}
+
+/// Input event emitted by a toggle button group.
+@derive(Copy, Eq, Show)
+pub enum ToggleGroupEvent {
+    /// Toggle selection of the item at index.
+    Toggle { index: u64 }
+    /// Move keyboard focus to another enabled button without toggling it.
+    Focus { nav: Navigation }
+}
+
+/// Apply a toggle or roving-focus event against selected keys. Returns true when selection changed.
+pub fn ToggleButtonGroup.apply<Msg>(
+    g: ToggleButtonGroup,
+    items: [Item],
+    mut selected: poraui.core.SelectedKeys,
+    event: ToggleGroupEvent,
+    mut cmds: ui.Cmds<Msg>,
+) -> bool {
+    match event {
+        .Focus { nav } => {
+            let _ = nav.focus(mut cmds)
+            false
+        }
+        .Toggle { index } => {
+            if g.disabled || index >= items.len() || items[index].disabled { return false }
+            selected.activate(items[index].key, g.selection_mode, .Toggle, g.required)
+        }
+    }
+}
+
+priv fn toggle_group_target(parent: ui.Id, index: u64) -> ui.Id {
+    parent.index(index).child("action")
+}
+
+priv fn toggle_style(
+    t: poraui.theme.Theme,
+    spec: Button,
+    selected: bool,
+    owner: ui.Id,
+    face: ui.Font,
+    h: f32,
+    px: f32,
+    space: f32,
+    only: bool,
+    rtl: bool,
+    blocked: bool,
+) -> ui.Style {
+    let c = spec.color
+    let rest_bg = for_blend(if selected { t.soft(c, false) } else if spec.variant == .Ghost { clear() } else { t.default }, t.surface)
+    let hover_fill = for_blend(if selected { t.soft(c, true) } else if spec.variant == .Ghost { t.default } else { t.hover(.Default) }, t.surface)
+    let down_fill = for_blend(if selected { t.soft(c, true) } else if spec.variant == .Ghost { t.default } else { t.hover(.Default) }, t.surface)
+    let bg = match spec.preview { .Hover => hover_fill, .Pressed => down_fill, _ => rest_bg }
+    let target: f32 = if !blocked && !spec.expanded && spec.edge == .Alone && spec.preview == .Pressed {
+        press_scale(spec.size)
+    } else { 1.0 }
+    let radius = if spec.radius == .Full { h * 0.5 } else { t.corner(spec.radius) }
+    let fg = if selected { t.soft_foreground(c) } else { t.foreground }
+    ui.Style {
+        focus_for: owner
+        font: face, text_trim: .Cap, text_align: .Some(.Center)
+        color: .Some(if only { ui.Color.clear() } else { ink(fg) })
+        bg: .Some(ink(bg))
+        hover_bg: if blocked { .None } else { .Some(ink(hover_fill)) }
+        pressed_bg: if blocked { .None } else { .Some(ink(down_fill)) }
+        transition: .Curve(motion.SWIFT.enter)
+        radius, radii: edge_radii(spec.edge, radius, rtl)
+        // Blood's directed_slot mirrors leaf Style.pad horizontally in RTL, so keep logical insets here.
+        pad: ui.Insets {
+            left: if only { 0.0 } else if spec.trailing { px } else { px + space }
+            right: if only { 0.0 } else if spec.trailing { px + space } else { px }
+        }
+        opacity: opacity(t, blocked), scale: target
+    }
+}
+
+/// Pressable state with native selection semantics and a semantic tint.
+pub fn toggle_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, selected: bool, t: poraui.theme.Theme, spec: Button, move toggle: Msg) {
+    let h = control_height(spec.size)
+    let face = font(control_font(t, spec.size), ui.FACE_MEDIUM)
+    let px: f32 = match spec.size { .Sm => 12.0, .Md => 16.0, .Lg => 20.0 }
+    let side: f32 = if spec.size == .Lg { 18.0 } else { 16.0 }
+    let has_icon = spec.pending || spec.icon.is_some()
+    let only = spec.icon_only && has_icon
+    let space: f32 = if has_icon && !only { side + 8.0 } else { 0.0 }
+    let rtl = v.rtl()
+    let blocked = spec.disabled || spec.pending
+    let adj_spec = Button { preview: if continuous(v) { spec.preview } else if spec.preview == .Pressed { .Rest } else { spec.preview }, ..spec }
+    let width: ui.Sizing = if only { .Fixed(h) } else if spec.full_width { .Fill } else { .Fixed(std.f32.ceil(measure_ui_text(mut v, label, face)) + 2.0 * px + space) }
+    let flags = ui.SELECTABLE | disabled_flag(blocked) | (if selected { ui.SELECTED } else { 0u8 })
+    let desc = if spec.pending { "Busy" } else if selected { "Pressed" } else { "Released" }
+    if !has_icon {
+        let style = toggle_style(t, adj_spec, selected, v.scope_id().child(key), face, h, px, 0.0, false, rtl, blocked)
+        v.button_box(key, label, width, .Fixed(h), v.style(style), move toggle)
+        v.describe(flags, desc)
+        return
+    }
+    let fg = if selected { t.soft_foreground(spec.color) } else { t.foreground }
+    let tint = opacity(t, blocked)
+    v.stack(key, ui.Box { w: width, h: .Fixed(h) }) { mut v =>
+        let style = toggle_style(t, adj_spec, selected, v.scope_id().child("action"), face, h, px, space, only, rtl, blocked)
+        v.button_box("action", label, .Fill, .Fill, v.style(style), move toggle)
+        v.describe(flags, desc)
+        let justify: ui.Justify = if only { .Center } else if spec.trailing { .End } else { .Start }
+        v.row("mark", ui.Box { h: .Fill, align: .Center, justify, pad: ui.Insets.xy(if only { 0.0 } else { px }, 0.0) }) { mut v =>
+            v.decorative()
+            if spec.pending { spinner_ink(mut v, "busy", side, fg) }
+            else if spec.icon is .Some(ic) { pora_icon(mut v, "icon", ic, side, poraui.core.soft_mix(fg, tint), "") }
+        }
+    }
+}
+
+/// Coordinated single- or multiple-selection toggle button group matching PoraUI ToggleButtonGroup.
+/// Supports attached/detached modes, horizontal/vertical orientation, RTL arrow reversal, roving focus, and dividers.
+pub fn toggle_button_group<Msg: std.Storable>(
+    mut v: ui.View<Msg>,
+    key: str,
+    items: [Item],
+    selected: poraui.core.SelectedKeys,
+    t: poraui.theme.Theme,
+    spec: ToggleButtonGroup,
+    send: (ToggleGroupEvent) -> Msg,
+) {
+    if items.len() == 0 { return }
+    let vertical = spec.orientation == .Vertical
+    let rtl = v.rtl()
+    let h = control_height(spec.size)
+    let face = font(control_font(t, spec.size), ui.FACE_MEDIUM)
+    let px: f32 = match spec.size { .Sm => 12.0, .Md => 16.0, .Lg => 20.0 }
+    let side: f32 = if spec.size == .Lg { 18.0 } else { 16.0 }
+    let gap: f32 = if spec.detached { 4.0 } else { 0.0 }
+    let group_w: ui.Sizing = if spec.full_width { .Fill } else { .Hug }
+    let widths: [f32; 16] = [0.0; 16]
+    let cross: f32 = h
+    for i in 0..items.len() {
+        let item = items[i]
+        let has_icon = item.icon.is_some()
+        let only = spec.icon_only && has_icon
+        let space: f32 = if has_icon && !only { side + 8.0 } else { 0.0 }
+        let iw = if only { h } else { std.f32.ceil(measure_ui_text(mut v, item.label, face)) + 2.0 * px + space }
+        if i < 16 { widths[i] = iw }
+        if vertical && iw > cross { cross = iw }
+    }
+    let count = items.len()
+    let radius = if spec.radius == .Full { h * 0.5 } else { t.corner(spec.radius) }
+    let default_bg = for_blend(t.default, t.surface)
+    let use_run_backing = !spec.detached && spec.variant != .Ghost && !spec.disabled && count >= 2 && (!spec.full_width || vertical)
+    let sep_ink = for_blend(poraui.core.soft_mix(t.foreground, 0.15), t.surface)
+    let sep_hidden = ui.Style { bg: .Some(ink(sep_ink)), opacity: 0.0, transition: .Curve(motion.SWIFT.exit) }
+    let sep_shown = ui.Style { bg: .Some(ink(sep_ink)), opacity: 1.0, transition: .Curve(motion.SWIFT.exit) }
+    axis(mut v, key, vertical, ui.Box { w: group_w, gap, align: if vertical { .Start } else { .Center } }) { mut v =>
+        let parent = v.scope_id()
+        let sep_on = v.style(sep_shown)
+        let sep_off = v.style(sep_hidden)
+        let rtl_stack = v.style(ui.Style { direction: .RightToLeft })
+        v.describe(disabled_flag(spec.disabled), if spec.selection_mode == .Single { "Toggle group" } else { "Multi-select toggle group" })
+        let prev_selected = false
+        let backed_end: u64 = 0
+        for i in 0..count {
+            let item = items[i]
+            let is_selected = selected.contains(item.key)
+            let blocked = spec.disabled || item.disabled
+            let has_icon = item.icon.is_some()
+            let only = spec.icon_only && has_icon
+            let space: f32 = if has_icon && !only { side + 8.0 } else { 0.0 }
+            let edge: ButtonEdge = if spec.detached || count == 1 { .Alone }
+                else if vertical { if i == 0 { .Top } else if i + 1 == count { .Bottom } else { .Middle } }
+                else { if i == 0 { .First } else if i + 1 == count { .Last } else { .Middle } }
+            let member = Button {
+                variant: spec.variant, color: spec.color, size: spec.size, radius: spec.radius
+                edge, disabled: blocked, icon: item.icon, icon_only: only, full_width: spec.full_width
+            }
+            let item_w: f32 = if vertical { cross }
+                else if i < 16 { widths[i] }
+                else if only { h }
+                else { std.f32.ceil(measure_ui_text(mut v, item.label, face)) + 2.0 * px + space }
+            let box_w: ui.Sizing = if spec.full_width { .Fill } else { .Fixed(item_w) }
+            let hide_sep = is_selected || prev_selected
+            prev_selected = is_selected
+            // Merge contiguous unselected non-disabled items behind one continuous backing quad
+            // without changing any child ID path (selected and disabled items stay unbacked).
+            let run_len: u64 = 0
+            let in_backed_run = false
+            if use_run_backing {
+                if i < backed_end {
+                    in_backed_run = true
+                } else if !is_selected && !blocked {
+                    let k = i + 1
+                    while k < count && !selected.contains(items[k].key) && !items[k].disabled { k += 1 }
+                    if k - i >= 2 {
+                        backed_end = k
+                        run_len = k - i
+                        in_backed_run = true
+                    }
+                }
+            }
+            let stack_style = if run_len >= 2 && rtl && !vertical { rtl_stack } else { ui.StyleId.none() }
+            v.stack_ix(i, ui.Box { w: box_w, h: .Fixed(h), style: stack_style }) { mut v =>
+                if run_len >= 2 {
+                    let run_w: f32 = if vertical { cross } else {
+                        let sum: f32 = 0.0
+                        for m in i..(i + run_len) {
+                            let mi = items[m]
+                            let m_has_icon = mi.icon.is_some()
+                            let m_only = spec.icon_only && m_has_icon
+                            let m_space: f32 = if m_has_icon && !m_only { side + 8.0 } else { 0.0 }
+                            sum += if m < 16 { widths[m] }
+                                else if m_only { h }
+                                else { std.f32.ceil(measure_ui_text(mut v, mi.label, face)) + 2.0 * px + m_space }
+                        }
+                        sum
+                    }
+                    let run_h: f32 = if vertical { h * run_len.to_f32() } else { h }
+                    let at_start = i == 0
+                    let at_end = i + run_len == count
+                    let run_radii: Option<ui.CornerRadii> = if at_start && at_end { .None }
+                        else if at_start { edge_radii(if vertical { .Top } else { .First }, radius, rtl) }
+                        else if at_end { edge_radii(if vertical { .Bottom } else { .Last }, radius, rtl) }
+                        else { .Some(ui.CornerRadii {}) }
+                    let run_style = ui.Style { bg: .Some(ink(default_bg)), radius, radii: run_radii }
+                    v.rect("run_bg", ui.Box { w: .Fixed(run_w), h: .Fixed(run_h), style: v.style(run_style) })
+                    v.decorative()
+                }
+                let owner = v.scope_id().child("action")
+                let center_pair = spec.full_width && has_icon && !only
+                let raw_style = toggle_style(t, member, is_selected, owner, face, h, px, space, only || center_pair, rtl, blocked)
+                let btn_style = if in_backed_run { ui.Style { bg: .Some(ui.Color.clear()), ..raw_style } } else { raw_style }
+                v.button_box("action", item.label, .Fill, .Fill, v.style(btn_style), send(.Toggle { index: i }))
+                v.describe(ui.SELECTABLE | disabled_flag(blocked) | (if is_selected { ui.SELECTED } else { 0u8 }), if is_selected { "Selected" } else { "Not selected" })
+                if !blocked {
+                    rove_axis(mut v, parent, items, i, vertical, toggle_group_target) { nav => send(.Focus { nav }) }
+                }
+                if item.icon is .Some(ic) {
+                    let fg = if is_selected { t.soft_foreground(spec.color) } else { t.foreground }
+                    let tinted_fg = poraui.core.soft_mix(fg, opacity(t, blocked))
+                    let justify: ui.Justify = if only || center_pair { .Center } else { .Start }
+                    v.row("mark", ui.Box { h: .Fill, align: .Center, justify, gap: if center_pair { 8.0 } else { 0.0 }, pad: ui.Insets.xy(if only || center_pair { 0.0 } else { px }, 0.0) }) { mut v =>
+                        v.decorative()
+                        pora_icon(mut v, "icon", ic, side, tinted_fg, "")
+                        if center_pair {
+                            v.text("label", item.label, v.style(cap_label_style(tinted_fg, control_font(t, spec.size), ui.FACE_MEDIUM)))
+                        }
+                    }
+                }
+                if spec.separators && !spec.detached && i > 0 {
+                    if vertical {
+                        v.col("sep", ui.Box { h: .Fill, align: .Center, justify: .Start, pad: ui.Insets.xy(item_w * 0.25, 0.0) }) { mut v =>
+                            v.decorative()
+                            v.rect("line", ui.Box { w: .Fill, h: .Fixed(1.0), style: if hide_sep { sep_off } else { sep_on } })
+                        }
+                    } else {
+                        v.row("sep", ui.Box { h: .Fill, align: .Center, justify: .Start }) { mut v =>
+                            v.decorative()
+                            v.rect("line", ui.Box { w: .Fixed(1.0), h: .Fixed(h * 0.5), style: if hide_sep { sep_off } else { sep_on } })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn link_item<Msg>(mut v: ui.View<Msg>, key: str, label: str, icon: Option<poraui.theme.IconName>, rest_color: poraui.core.RgbaColor, hover_color: poraui.core.RgbaColor, dim_hover: bool, disabled: bool, description: str, t: poraui.theme.Theme, move open: Msg) {
+    let owner = v.scope_id().child(key).child("action")
+    let over = !disabled && v.is_hovered(owner)
+    let fg = if over { hover_color } else { rest_color }
+    let icon_space: f32 = if icon.is_some() { 16.0 } else { 0.0 }
+    let rtl = v.rtl()
+    let st = ui.Style {
+        focus_for: owner
+        font: font(t.font_sm, ui.FACE_MEDIUM)
+        color: .Some(ink(fg))
+        bg: .Some(ui.Color.clear())
+        hover_color: if disabled { .None } else { .Some(ink(hover_color)) }
+        // Blood's directed_slot mirrors leaf Style.pad horizontally in RTL, so keep logical insets here.
+        pad: ui.Insets { left: icon_space, right: 0.0, top: 2.0, bottom: 2.0 }
+        hover_opacity: if disabled || !dim_hover { .None } else { .Some(0.8) }
+        pressed_opacity: if disabled { .None } else { .Some(0.65) }
+        opacity: opacity(t, disabled), text_trim: .Cap, transition: .Curve(motion.SNAP.enter)
+    }
+    v.stack(key, ui.Box { w: .Hug, h: .Fixed(24.0) }) { mut v =>
+        v.button_box("action", label, .Hug, .Fixed(24.0), v.style(st), move open)
+        v.describe(disabled_flag(disabled), description)
+        if icon is .Some(ic) {
+            v.row("lead", ui.Box { h: .Fill, align: .Center, justify: .Start }) { mut v =>
+                v.decorative()
+                pora_icon(mut v, "icon", ic, 12.0, poraui.core.soft_mix(fg, opacity(t, disabled)), "")
+            }
+        }
+        if over {
+            let line_style = ui.Style { bg: .Some(ink(fg)), opacity: if dim_hover { 0.8 } else { 1.0 } }
+            v.row("underline", ui.Box { h: .Fill, align: .End, pad: ui.Insets { left: if rtl { 0.0 } else { icon_space }, right: if rtl { icon_space } else { 0.0 }, bottom: 2.0 } }) { mut v =>
+                v.decorative()
+                v.rect("bar", ui.Box { w: .Fill, h: .Fixed(1.5), style: v.style(line_style) })
+            }
+        }
+    }
+}
+
+/// Inline link. The application owns URL policy and effects.
+pub fn link<Msg>(mut v: ui.View<Msg>, key: str, label: str, color: poraui.core.Color, disabled: bool, t: poraui.theme.Theme, move open: Msg) {
+    let tint = if color == .Default { t.link } else { t.soft_foreground(color) }
+    link_item(mut v, key, label, .None, tint, tint, true, disabled, "Link", t, move open)
+}
+
+/// Current breadcrumb is inert. Other entries dispatch their original index.
+pub fn breadcrumbs<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, items: [Item], t: poraui.theme.Theme, send: (u64) -> Msg) {
+    let rtl = v.rtl()
+    let sep_angle: f32 = if rtl { 180.0 } else { 0.0 }
+    v.row(key, ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        let current = v.style(cap_label_style(t.link, t.font_sm, ui.FACE_MEDIUM))
+        for i in 0..items.len() {
+            let item = items[i]
+            v.row_ix(i, ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                if i > 0 {
+                    v.row("separator", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), align: .Center, justify: .Center }) { mut v =>
+                        v.decorative()
+                        pora_icon_rotated(mut v, "glyph", .ChevronRight, 12.0, t.muted, sep_angle, "")
+                    }
+                }
+                if i + 1 == items.len() {
+                    if item.icon is .Some(ic) {
+                        v.row("current", ui.Box { w: .Hug, h: .Fixed(24.0), gap: 4.0, align: .Center }) { mut v =>
+                            pora_icon(mut v, "icon", ic, 12.0, t.link, "")
+                            v.text("label", item.label, current)
+                            v.describe(ui.READ_ONLY, "Current page")
+                        }
+                    } else {
+                        v.text("current", item.label, current)
+                        v.describe(ui.READ_ONLY, "Current page")
+                    }
+                } else {
+                    link_item(mut v, "link", item.label, item.icon, t.muted, t.foreground, false, item.disabled, "Link", t, send(i))
+                }
+            }
+        }
+    }
+}
+
+/// A labelled toolbar region for related commands.
+pub fn toolbar<Msg>(mut v: ui.View<Msg>, key: str, name: str, t: poraui.theme.Theme, body: (mut ui.View<Msg>) -> ()) {
+    v.row(key, ui.Box { w: .Hug, gap: 6.0, align: .Center, pad: ui.Insets.all(4.0), style: v.style(elevated(t, t.surface, t.capped(t.radius * 3.0), true)) }) { mut v => body(mut v) }
+    v.describe(0, name)
+}
+
+/// A compact keyboard shortcut, with one accessible label for the whole chord.
+pub fn kbd<Msg>(mut v: ui.View<Msg>, key: str, chord: str, t: poraui.theme.Theme) {
+    let base = solid(t.default, t.radius)
+    let text_style = v.style(cap_label_style(t.muted, t.font_sm, ui.FACE_MEDIUM))
+    v.row(key, ui.Box { w: .Hug, min_w: 24.0, h: .Fixed(24.0), align: .Center, justify: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(base) }) { mut v =>
+        v.text("keys", chord, text_style)
+    }
+    v.describe(ui.READ_ONLY, chord)
+}
+
+/// A row of selectable tags keyed by stable item IDs.
+pub fn tag_group<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, items: [Item], selected: poraui.core.SelectedKeys, t: poraui.theme.Theme, send: (u64) -> Msg) {
+    let face = font(t.font_xs, ui.FACE_MEDIUM)
+    let rest_on = for_blend(t.soft(.Accent, false), t.surface)
+    let rest_off = for_blend(t.default, t.surface)
+    let hover_on = for_blend(t.soft(.Accent, true), t.surface)
+    let hover_off = for_blend(t.hover(.Default), t.surface)
+    let fg_on = t.soft_foreground(.Accent)
+    v.row(key, ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        for i in 0..items.len() {
+            let item = items[i]
+            let is_selected = selected.contains(item.key)
+            let icon_space: f32 = if item.icon.is_some() { 16.0 } else { 0.0 }
+            let w = std.f32.ceil(measure_ui_text(mut v, item.label, face)) + 16.0 + icon_space
+            let fg = if is_selected { fg_on } else { t.foreground }
+            v.stack_ix(i, ui.Box { w: .Fixed(w), h: .Fixed(24.0) }) { mut v =>
+                let style = ui.Style {
+                    focus_for: v.scope_id().child("tag")
+                    font: face, text_trim: .Cap, text_align: .Some(.Center)
+                    color: .Some(ink(fg))
+                    bg: .Some(ink(if is_selected { rest_on } else { rest_off }))
+                    hover_bg: if item.disabled { .None } else { .Some(ink(if is_selected { hover_on } else { hover_off })) }
+                    pressed_bg: if item.disabled { .None } else { .Some(ink(if is_selected { hover_on } else { hover_off })) }
+                    transition: .Curve(motion.SWIFT.exit)
+                    // Blood's directed_slot mirrors leaf Style.pad horizontally in RTL, so keep logical insets here.
+                    radius: t.radius * 1.5, pad: ui.Insets { left: 8.0 + icon_space, right: 8.0 }
+                    opacity: opacity(t, item.disabled)
+                }
+                v.button_box("tag", item.label, .Fill, .Fill, v.style(style), send(i))
+                v.describe(ui.SELECTABLE | disabled_flag(item.disabled) | (if is_selected { ui.SELECTED } else { 0u8 }), if is_selected { "Selected" } else { "Not selected" })
+                if item.icon is .Some(ic) {
+                    v.row("lead", ui.Box { h: .Fill, align: .Center, justify: .Start, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                        v.decorative()
+                        pora_icon(mut v, "icon", ic, 12.0, poraui.core.soft_mix(fg, opacity(t, item.disabled)), "")
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Compact bounded pagination. Work stays constant even for very large page counts.
+pub fn pagination<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, page: u64, total: u64, t: poraui.theme.Theme, send: (u64) -> Msg) {
+    if total == 0 { return }
+    let current = std.num.clamp(page, 1u64, total)
+    let lo = if current > 1 { current - 1 } else { 1 }
+    let hi = if current < total { current + 1 } else { current }
+    let rtl = v.rtl()
+    let page_face = font(t.font_sm, ui.FACE_MEDIUM)
+    let default_fill = for_blend(t.default, t.surface)
+    let hover_fill = for_blend(t.hover(.Default), t.surface)
+    v.row(key, ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+        let nav = Button { variant: .Ghost, icon_only: true, size: .Sm }
+        button(mut v, "prev", "Previous page", t, Button { disabled: current == 1, icon: .Some(if rtl { .ChevronRight } else { .ChevronLeft }), ..nav }, send(lo))
+        let plain = ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ink(hover_fill)), pressed_bg: .Some(ink(hover_fill)), color: .Some(ink(t.foreground)), corners: .Circle, text_trim: .Cap, text_align: .Some(.Center), pad: ui.Insets.xy(8.0, 0.0), font: page_face }
+        let chosen = ui.Style { bg: .Some(ink(default_fill)), hover_bg: .Some(ink(hover_fill)), pressed_bg: .Some(ink(hover_fill)), color: .Some(ink(t.foreground)), corners: .Circle, text_trim: .Cap, text_align: .Some(.Center), pad: ui.Insets.xy(8.0, 0.0), font: page_face }
+        let muted = v.style(label_style(t.muted, t.font_sm, ui.FACE_REGULAR))
+        let pages = [1u64, lo, current, hi, total]
+        let prev: u64 = 0
+        for index in 0..5 {
+            let n = pages[index]
+            if n == prev { continue }
+            let ellipsis = n - prev > 1
+            prev = n
+            let label = "$n"
+            let w = std.f32.max(32.0, std.f32.ceil(measure_ui_text(mut v, label, page_face)) + 16.0)
+            v.row_ix(n, ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                if ellipsis {
+                    v.row("more", ui.Box { w: .Fixed(24.0), h: .Fixed(32.0), align: .Center, justify: .Center }) { mut v =>
+                        v.text("dots", "…", muted)
+                    }
+                }
+                let shape = if n == current { chosen } else { plain }
+                let page_style = v.style(shape.with_focus_for(v.scope_id().child("action")))
+                v.button_box("action", label, .Fixed(w), .Fixed(32.0), page_style, send(n))
+                v.describe(if n == current { ui.SELECTED } else { ui.SELECTABLE }, "Page $n")
+            }
+        }
+        button(mut v, "next", "Next page", t, Button { disabled: current == total, icon: .Some(if rtl { .ChevronLeft } else { .ChevronRight }), ..nav }, send(hi))
+    }
+}

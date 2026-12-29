@@ -1,0 +1,124 @@
+/// Stable selection and ordered, field-specific validation.
+namespace poraui.core
+
+/// Activation behavior in multiple-selection mode.
+@derive(Copy, Eq, Show)
+pub enum SelectionBehavior { Toggle, Replace }
+
+/// Ordered, unique application-owned row keys. Use trusted IDs, never raw request bodies.
+pub struct SelectedKeys {
+    priv keys: Set<str>
+    priv version: u64 = 0
+}
+
+/// Create an empty selection.
+pub fn SelectedKeys.new() -> SelectedKeys { SelectedKeys { keys: Set.new() } }
+
+// Keep a rolling revision for retained views. Equal edit counts on independently
+// built selections must not reuse one another's selected-row presentation.
+priv fn SelectedKeys.record(mut s: SelectedKeys, key: str) {
+    s.version = std.hash.mix64(s.version ^ std.hash.mix64(key.hash()) ^ s.keys.len())
+}
+
+/// Normalize duplicate IDs in insertion order, respecting the cardinality constraint.
+pub fn SelectedKeys.from_keys(keys: [str], mode: SelectionMode) -> SelectedKeys {
+    let result = SelectedKeys.new()
+    if mode == .None { return move result }
+    for key in keys {
+        if result.keys.insert(key.clone()) { result.record(key) }
+        if mode == .Single { break }
+    }
+    move result
+}
+
+/// Expected constant-time membership without cloning the key.
+pub fn SelectedKeys.contains(s: SelectedKeys, key: str) -> bool { s.keys.contains_str(key) }
+
+/// Current cardinality, including selected keys hidden by search.
+pub fn SelectedKeys.len(s: SelectedKeys) -> u64 { s.keys.len() }
+
+/// Borrow insertion order without a copy.
+pub fn SelectedKeys.items(s: SelectedKeys) -> [str] { s.keys.items_view() }
+
+/// Opaque revision for retained views, updated in constant work per changed key.
+pub fn SelectedKeys.revision(s: SelectedKeys) -> u64 { s.version }
+
+/// Clear all keys, retaining the table allocation.
+pub fn SelectedKeys.clear(mut s: SelectedKeys) {
+    if !s.keys.is_empty() {
+        s.keys.clear()
+        s.version = 0
+    }
+}
+
+/// Apply a user gesture and report whether membership changed.
+pub fn SelectedKeys.activate(mut s: SelectedKeys, key: str, mode: SelectionMode, behavior: SelectionBehavior, required: bool) -> bool {
+    if mode == .None { return false }
+    let selected = s.contains(key)
+    if mode == .Single || behavior == .Replace {
+        if selected && s.len() == 1 && (required || behavior == .Replace) { return false }
+        s.keys.clear()
+        s.version = 0
+        if !selected || required || behavior == .Replace {
+            let _ = s.keys.insert(key.clone())
+        }
+    } else if selected {
+        if required && s.len() == 1 { return false }
+        let _ = s.keys.shift_remove(key)
+    } else {
+        let _ = s.keys.insert(key.clone())
+    }
+    if s.keys.is_empty() { s.version = 0 }
+    else { s.record(key) }
+    true
+}
+
+/// Join selected names using an English list conjunction.
+pub fn format_selected_names(names: [str]) -> str {
+    let result = ""
+    for i in 0..names.len() {
+        if i > 0 {
+            result.push(if names.len() == 2 { " and " } else if i + 1 == names.len() { ", and " } else { ", " })
+        }
+        result.push(names[i])
+    }
+    move result
+}
+
+/// Errors keyed by stable form field name. Each entry holds one or more messages.
+pub struct ValidationErrors {
+    priv fields: Map<str, Vec<str>>
+    priv version: u64 = 0
+}
+
+/// Begin a form with no errors.
+pub fn ValidationErrors.new() -> ValidationErrors { ValidationErrors { fields: Map.new() } }
+
+/// Read messages for a field without copying.
+pub fn ValidationErrors.get(e: ValidationErrors, name: str) -> Option<view Vec<str>> { e.fields.get_view(name) }
+
+/// True when no field is invalid.
+pub fn ValidationErrors.is_empty(e: ValidationErrors) -> bool { e.fields.is_empty() }
+
+/// Mutation count for invalidating form summaries.
+pub fn ValidationErrors.revision(e: ValidationErrors) -> u64 { e.version }
+
+/// Clear one field when the user corrects it.
+pub fn ValidationErrors.clear(mut e: ValidationErrors, name: str) {
+    if e.fields.remove(name).is_some() { e.version = e.version.wrapping_add(1) }
+}
+
+/// Replace the messages for a field. Empty lists clear the error.
+pub fn ValidationErrors.set_many(mut e: ValidationErrors, name: str, move messages: Vec<str>) {
+    if messages.is_empty() {
+        e.clear(name)
+    } else {
+        e.fields.insert(name.clone(), move messages)
+        e.version = e.version.wrapping_add(1)
+    }
+}
+
+/// Set a single validation message, clearing it when blank.
+pub fn ValidationErrors.set(mut e: ValidationErrors, name: str, message: str) {
+    if message.is_empty() { e.clear(name) } else { e.set_many(name, [message.clone()]) }
+}

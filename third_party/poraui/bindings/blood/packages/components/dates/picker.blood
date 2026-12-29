@@ -1,0 +1,227 @@
+/// Single and range date editors sharing one anchored calendar and selection state.
+namespace poraui
+
+/// Date popover event.
+pub enum DateEvent {
+    /// Toggle with an explicit keyboard restoration target.
+    Toggle { trigger: ui.Id, grid: ui.Id, focus_target: bool = true }
+    /// Escape closes without committing an unfinished range.
+    Close
+    /// Pointer dismissal closes without restoring keyboard focus.
+    Dismiss
+    /// Calendar navigation or date selection.
+    Calendar { event: CalendarEvent }
+    /// One segment change in either date editor.
+    Edit { end: bool, event: SegmentEvent }
+}
+
+/// Date field and floating calendar options.
+pub struct DatePicker {
+    /// Optional caption above the editable segments, empty by default.
+    pub label: str = ""
+    /// Standard field configuration, including disabled and validation states.
+    pub field: Input = Input {}
+    /// Field rectangle in a viewport stack. Omit for an in-flow editor.
+    pub anchor: Option<ui.Rect> = .None
+    /// Preferred calendar position when anchored. Defaults to bottom center.
+    pub placement: poraui.core.Placement = .Bottom
+    /// Calendar cell size, today marker and week layout. Uses Calendar defaults.
+    pub calendar: Calendar = Calendar {}
+}
+
+/// State for an editable calendar picker. A missing end field selects single-date mode.
+pub struct DatePickerState {
+    /// First endpoint or the single selected day.
+    pub start: poraui.core.DateFieldState
+    /// Last endpoint, absent for a single-date control.
+    pub end: Option<poraui.core.DateFieldState> = .None
+    /// Keyboard focus, week origin and optional bounds.
+    pub nav: poraui.core.CalendarNavState
+    /// In-progress and committed ranges, initially empty.
+    pub range: poraui.core.DateRangePickerState = poraui.core.DateRangePickerState {}
+    /// Focus owner and visibility, initially closed.
+    pub overlay: OverlayState = OverlayState {}
+    priv active_end: bool = false
+}
+
+/// Initialize a picker from a valid date, using Sunday as the first day of the week.
+pub fn DatePickerState.single(day: poraui.core.DateValue) -> DatePickerState {
+    DatePickerState {
+        start: poraui.core.DateFieldState { value: day, segment: .Month }
+        nav: poraui.core.CalendarNavState { focused: day, first: .Sun }
+    }
+}
+
+/// Initialize a two-endpoint picker from an inclusive range.
+pub fn DatePickerState.between(span: poraui.core.DateRange) -> DatePickerState {
+    DatePickerState {
+        end: .Some(poraui.core.DateFieldState { value: span.end(), segment: .Month })
+        range: poraui.core.DateRangePickerState { value: .Some(span) }
+        ..DatePickerState.single(span.start())
+    }
+}
+
+priv fn close_date<Msg>(mut s: DatePickerState, mut cmds: ui.Cmds<Msg>) {
+    s.range.cancel()
+    s.overlay.dismiss(mut cmds)
+}
+
+priv fn close_date_quiet<Msg>(mut s: DatePickerState, mut cmds: ui.Cmds<Msg>) {
+    s.range.cancel()
+    s.overlay.dismiss_quiet(mut cmds)
+}
+
+/// Route arrows, date entry, range reversal and cancellation through a controlled model.
+pub fn DatePickerState.apply<Msg>(mut s: DatePickerState, event: DateEvent, mut cmds: ui.Cmds<Msg>) {
+    match event {
+        .Toggle { trigger, grid, focus_target } => {
+            if s.overlay.open {
+                if focus_target { close_date(mut s, mut cmds) } else { close_date_quiet(mut s, mut cmds) }
+            } else {
+                s.nav.focused = s.start.value
+                if s.nav.bounds is .Some(bounds) {
+                    if s.nav.focused < bounds.start() { s.nav.focused = bounds.start() }
+                    if s.nav.focused > bounds.end() { s.nav.focused = bounds.end() }
+                }
+                let first = if focus_target { day_id(grid, s.nav.focused, s.nav.first) } else { ui.Id.none() }
+                s.overlay.show(trigger, first, mut cmds)
+            }
+        }
+        .Close => close_date(mut s, mut cmds)
+        .Dismiss => close_date_quiet(mut s, mut cmds)
+        .Calendar(action) => {
+            if !s.overlay.open { return }
+            if calendar_change(mut s.nav, action, mut cmds) is .Some(d) {
+                if s.end.is_none() {
+                    s.start.value = d
+                    close_date(mut s, mut cmds)
+                } else if s.range.pick(d) {
+                    if s.range.value is .Some(span) {
+                        s.start = poraui.core.DateFieldState { value: span.start(), segment: .Month }
+                        s.end = .Some(poraui.core.DateFieldState { value: span.end(), segment: .Month })
+                    }
+                    close_date(mut s, mut cmds)
+                }
+            }
+        }
+        .Edit { end, event: edit } => {
+            s.active_end = end && s.end.is_some()
+            let field = if end { s.end ?? s.start } else { s.start }
+            let prev = field.value
+            let focus = edit_date_inner(mut field, edit)
+            if s.nav.bounds is .Some(bounds) { if !bounds.contains(field.value) { return } }
+            if focus is .Some(target) {
+                if !target.is_none() { cmds.focus(target) }
+            }
+            if end && s.end.is_some() { s.end = .Some(field) } else { s.start = field }
+            if s.end is .Some(last) {
+                if s.start.value > last.value {
+                    if end { s.start.value = last.value }
+                    else { s.end = .Some(poraui.core.DateFieldState { value: s.start.value, ..last }) }
+                }
+                let corrected = s.end ?? s.start
+                s.range.value = .Some(poraui.core.DateRange.between(s.start.value, corrected.value))
+            }
+            if field.value != prev {
+                s.range.cancel()
+                s.nav.focused = field.value
+            }
+        }
+    }
+}
+
+priv fn date_editor<Msg: std.Storable>(
+    mut v: ui.View<Msg>, s: DatePickerState, range: bool, t: poraui.theme.Theme, spec: DatePicker, grid: ui.Id,
+    a: ui.Rect, caption: f32, send: (move DateEvent) -> Msg
+) {
+    let field = spec.field
+    let blocked = field.disabled || spec.calendar.disabled
+    let open = s.overlay.open && !blocked
+    let root = spec.anchor.is_some()
+    let h = control_height(field.size)
+    let position = ui.Box { w: if root { .Fixed(a.x + a.w) } else { .Fill },
+        pad: ui.Insets { top: std.f32.max(a.y - caption, 0.0), left: a.x }, gap: 4.0 }
+    v.col("position", position) { mut v =>
+        if !spec.label.is_empty() {
+            text(mut v, "label", spec.label, t, Text { face: ui.FACE_MEDIUM, line_height: caption - 4.0 })
+        }
+        let opts = Input { preview: if open { .Focus } else { field.preview }, ..field }
+        let styles = segment_styles(mut v, t, opts)
+        let start_styles = if open || (range && s.active_end) { SegmentStyle { current: styles.normal, ..styles } } else { styles }
+        let end_styles = if open || !s.active_end { SegmentStyle { current: styles.normal, ..styles } } else { styles }
+        let separator = v.style(cap_label_style(t.field_placeholder, t.font_sm, ui.FACE_REGULAR))
+        let base = ui.Style { pad: ui.Insets { left: 12.0, right: 4.0 }, ..input_style(t, opts) }
+        v.row("control", ui.Box { h: .Fixed(h), align: .Center, gap: 4.0, style: v.style(base) }) { mut v =>
+            date_segments(mut v, "start", s.start, start_styles) { move event => send(.Edit { end: false, event: move event }) }
+            if range {
+                v.text("to", "–", separator)
+                date_segments(mut v, "end", s.end ?? s.start, end_styles) { move event => send(.Edit { end: true, event: move event }) }
+            }
+            v.spacer("gap", .Fill, .Hug)
+            let trigger = v.scope_id().child("trigger").child("action")
+            let trigger_size: f32 = std.f32.min(28.0, h - 4.0)
+            let name = if range { "Choose date range" } else { "Choose date" }
+            date_icon_button(mut v, "trigger", name, trigger_size, .Calendar, 16.0, t.field_placeholder, !blocked, false, t,
+                send(.Toggle { trigger, grid, focus_target: false })) { mut v =>
+                v.describe(if open { ui.EXPANDED } else { 0u8 }, if open { "Expanded" } else { "Collapsed" })
+                v.on_key(.Enter, ui.Mods {}, send(.Toggle { trigger, grid, focus_target: true }))
+                v.on_key(.Space, ui.Mods {}, send(.Toggle { trigger, grid, focus_target: true }))
+                if !open { v.on_key(.Down, ui.Mods {}, send(.Toggle { trigger, grid, focus_target: true })) }
+            }
+        }
+    }
+}
+
+priv fn date_control<Msg: std.Storable>(
+    mut v: ui.View<Msg>, key: str, s: DatePickerState, range: bool, t: poraui.theme.Theme, spec: DatePicker, send: (move DateEvent) -> Msg
+) {
+    let field = spec.field
+    let blocked = field.disabled || spec.calendar.disabled
+    let open = s.overlay.open && !blocked
+    let root = spec.anchor.is_some()
+    let h = control_height(field.size)
+    let caption: f32 = if spec.label.is_empty() { 0.0 } else { t.font_sm + 10.0 }
+    let viewport = ui.Size { w: v.width(), h: v.height() }
+    let a = spec.anchor ?? ui.Rect.new(0.0, caption, 0.0, h)
+    let weeks = calendar_weeks(s.nav, spec.calendar.fixed_weeks).to_f32()
+    let chrome: f32 = 68.0 + (if range { 4.0 } else { 0.0 }) + 2.0 * t.border_width + 24.0
+    let row_gap: f32 = if range { 4.0 } else { 0.0 }
+    let available = (viewport.h - h - caption - chrome - 16.0) / weeks - row_gap
+    let pitch = std.f32.clamp(std.f32.min(spec.calendar.cell, std.f32.min((viewport.w - 40.0) / 7.0, available)), 24.0, 64.0)
+    let w = 7.0 * pitch + 24.0
+    let height = chrome + pitch * weeks + row_gap * weeks
+    let layer = ui.Style { overlay: root && open, blocks_input: root && open }
+    let layout = if root { ui.Box { h: .Fill, style: v.style(layer) } }
+        else { ui.Box { w: field.width, h: .Fixed(h + caption + (if open { height + 6.0 } else { 0.0 })) } }
+    v.stack(key, layout) { mut v =>
+        let grid = v.scope_id().child("place").child("panel").child("calendar")
+        let outside = if root && open { dismiss_target(mut v, "outside", "Dismiss calendar", send(.Dismiss)) }
+            else { ui.Id.none() }
+        date_editor(mut v, s, range, t, spec, grid, a, caption, send)
+        if open {
+            v.key(.Escape, ui.Mods {}, send(.Close))
+            let geometry = Popover { anchor: ui.Rect { h, ..a }, width: w, height, placement: spec.placement }
+            let pos = if root { geometry.resolve(viewport, v.rtl()) } else { ui.Rect.new(0.0, h + caption + 6.0, w, height) }
+            let enter = layer_motion(motion.SWIFT, anchor_enter_dy(pos, a))
+            v.col("place", ui.Box { w: .Fixed(pos.x + pos.w), pad: ui.Insets { left: pos.x, top: pos.y }, style: v.style(enter) }) { mut v =>
+                let style = ui.Style { overlay: true, blocks_input: true, ..elevated(t, t.overlay, t.capped(t.radius * 2.5), true) }.with_focus_for(outside)
+                let config = Calendar { cell: pitch, ..spec.calendar }
+                v.col("panel", ui.Box { pad: ui.Insets.all(12.0), style: v.style(style) }) { mut v =>
+                    v.describe_dialog()
+                    if range { range_calendar(mut v, "calendar", s.nav, s.range, t, config) { e => send(.Calendar(e)) } }
+                    else { calendar(mut v, "calendar", s.nav, .Some(s.start.value), t, config) { e => send(.Calendar(e)) } }
+                }
+            }
+        }
+    }
+}
+
+/// Editable date with an optional labelled anchor and keyboard calendar.
+pub fn date_picker<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, s: DatePickerState, t: poraui.theme.Theme, spec: DatePicker, send: (move DateEvent) -> Msg) {
+    date_control(mut v, key, s, false, t, spec, send)
+}
+
+/// Editable inclusive range. Construct the state with DatePickerState.between.
+pub fn date_range_picker<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, s: DatePickerState, t: poraui.theme.Theme, spec: DatePicker, send: (move DateEvent) -> Msg) {
+    date_control(mut v, key, s, true, t, spec, send)
+}

@@ -1,0 +1,15 @@
+.blood/
+.poracode/
+target/
+tmp/
+.tmp/
+*.exe
+*.dylib
+*.so
+*.a
+.DS_Store
+__pycache__/
+*.pyc
+build/
+artifacts/
+dist/

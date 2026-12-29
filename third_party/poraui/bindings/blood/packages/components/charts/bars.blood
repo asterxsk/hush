@@ -1,0 +1,262 @@
+/// Bar geometry and painters, upright or sideways.
+namespace poraui
+
+@derive(Copy)
+priv struct Bar {
+    x: f32 = 0.0
+    y: f32 = 0.0
+    w: f32 = 0.0
+    h: f32 = 0.0
+    // Whether the free end points to a larger screen coordinate.
+    ahead: bool = false
+    tip: bool = true
+    drawn: bool = false
+}
+
+// Bars are boxes rather than strokes, so stop them at a fixed end instead of clipping.
+priv fn bar_end(g: Plot, value: f64) -> f32 {
+    let at = plot_value(g, value)
+    if !g.cut { return at }
+    if g.flip { std.f32.clamp(at, g.left, g.left + g.iw) } else { std.f32.clamp(at, g.top, g.top + g.ih) }
+}
+
+// One bar from its place along the categories and its two ends along the values.
+priv fn bar_box(g: Plot, start: f32, thickness: f32, near: f32, far: f32, seam: f32, tip: bool) -> Bar {
+    let ahead = far > near
+    let long = std.f32.max(0.0, (far - near).abs() - seam)
+    let from = if ahead { far - long } else { far }
+    // Zoomed categories can hang over the edge of the plot while the window glides.
+    let edge = if g.flip { g.top } else { g.left }
+    let first = if g.zoomed { std.f32.max(start, edge) } else { start }
+    let last = if g.zoomed { std.f32.min(start + thickness, edge + plot_length(g)) } else { start + thickness }
+    let drawn = long > 0.0 && last > first
+    if g.flip { Bar { x: from, y: first, w: long, h: last - first, ahead, tip, drawn } } else { Bar { x: first, y: from, w: last - first, h: long, ahead, tip, drawn } }
+}
+
+priv fn plot_bar(g: Plot, data: ChartData, series: u64, index: u64, enter: f32) -> Bar {
+    let raw = chart_sample(data, series, index, g.phase)
+    let shown = g.vis[series]
+    if !raw.is_finite() || shown <= 0.001 || is_overlay(g, series) { return Bar {} }
+    let slot = plot_slot(g)
+    let center = plot_middle(g, index)
+    if g.stacked {
+        let weight = plot_weight(g, data, index)
+        let below: f64 = 0.0
+        for s in 0..series {
+            let x = chart_sample(data, s, index, g.phase)
+            if x.is_finite() && (x >= 0.0) == (raw >= 0.0) && !is_overlay(g, s) { below += x * g.vis[s].to_f64() }
+        }
+        let tip = true
+        for s in series + 1..data.series() {
+            let x = chart_sample(data, s, index, g.phase)
+            if x.is_finite() && x != 0.0 && (x >= 0.0) == (raw >= 0.0) && g.vis[s] > 0.5 && !is_overlay(g, s) { tip = false }
+        }
+        let k = enter.to_f64() * weight
+        let w = std.f32.max(1.0, std.f32.min(g.bar_width, slot * 0.6))
+        // Neighbors keep a two-point gap at the end nearer zero.
+        let seam: f32 = if below != 0.0 { 2.0 } else { 0.0 }
+        return bar_box(g, center - w * 0.5, w, bar_end(g, below * k), bar_end(g, (below + raw * shown.to_f64()) * k), seam, tip)
+    }
+    let total: f32 = 0.0
+    let before: f32 = 0.0
+    for s in 0..data.series() {
+        if is_overlay(g, s) { continue }
+        total += g.vis[s]
+        if s < series { before += g.vis[s] }
+    }
+    let gap: f32 = if slot >= 6.0 * total { 2.0 } else { 0.0 }
+    let w = std.f32.max(1.0, std.f32.min(g.bar_width, (slot * 0.76 - gap * (total - 1.0)) / std.f32.max(1.0, total)))
+    let group = total * w + gap * std.f32.max(0.0, total - 1.0)
+    let offset = before * (w + gap)
+    let own = w * shown
+    let start = if g.rtl && !g.flip { center + group * 0.5 - offset - own } else { center - group * 0.5 + offset }
+    let base = plot_baseline(g)
+    bar_box(g, start, own, base, base + (bar_end(g, raw) - base) * enter, 0.0, true)
+}
+
+// When categories outnumber columns, let the tallest in each column stand for it.
+priv fn bar_path(g: Plot, data: ChartData) -> Path {
+    let (first, last) = plot_range(g)
+    let count = last - first
+    let columns = std.num.max(1, std.num.min(std.num.min(count, PATH_LIMIT), (plot_length(g) * 0.5).to_u64()))
+    if columns >= count { return Path { len: count, base: first } }
+    let path = Path { len: columns, dense: true }
+    for c in 0..columns {
+        let from = first + c * count / columns
+        let to = first + (c + 1) * count / columns
+        let best = from
+        let reach: f64 = -1.0
+        for i in from..to {
+            let size: f64 = 0.0
+            for s in 0..data.series() {
+                if is_overlay(g, s) { continue }
+                let x = chart_sample(data, s, i, g.phase).abs() * g.vis[s].to_f64()
+                if x.is_finite() { size = if g.stacked { size + x } else { std.f64.max(size, x) } }
+            }
+            if size > reach {
+                best = i
+                reach = size
+            }
+        }
+        path.at[c] = best.to_u32()
+    }
+    move path
+}
+
+priv fn bar_ink(g: Plot, c: poraui.core.RgbaColor, dim: f32, active: bool) -> poraui.core.RgbaColor {
+    if active || dim <= 0.0 { c } else { poraui.core.mix_oklab(c, g.ground, 0.55 * dim) }
+}
+
+priv fn thin_bar(mut ctx: ui.canvas.Ctx, g: Plot, b: Bar, c: poraui.core.RgbaColor) {
+    let (a, z, width) = if g.flip {
+        (ui.canvas.Pt.new(b.x, b.y + b.h * 0.5), ui.canvas.Pt.new(b.x + b.w, b.y + b.h * 0.5), b.h)
+    } else {
+        (ui.canvas.Pt.new(b.x + b.w * 0.5, b.y), ui.canvas.Pt.new(b.x + b.w * 0.5, b.y + b.h), b.w)
+    }
+    ctx.line(a, z, ui.canvas.StrokeStyle { width, ink: ink(c) })
+}
+
+// Round the free end only.
+priv fn bar_radii(g: Plot, b: Bar, r: f32) -> ui.CornerRadii {
+    if g.flip { return if b.ahead { ui.CornerRadii.new(0.0, r, r, 0.0) } else { ui.CornerRadii.new(r, 0.0, 0.0, r) } }
+    if b.ahead { ui.CornerRadii.new(0.0, 0.0, r, r) } else { ui.CornerRadii.new(r, r, 0.0, 0.0) }
+}
+
+priv fn paint_bars<Msg>(mut v: ui.View<Msg>, data: ChartData, g: Plot, path: Path, series: u64, color: poraui.core.RgbaColor, enter: f32, active: Option<u64>, dim: f32) {
+    let columns = path.len
+    if columns == 0 { return }
+    let sample = plot_bar(g, data, series, path_point(path, columns / 2), 1.0)
+    let thin = columns > 32 && (if g.flip { sample.h } else { sample.w }) < 5.0
+    if thin {
+        // Too narrow to show a rounded end, so draw strokes instead of one box per bar.
+        let from: u64 = 0
+        while from < columns {
+            let first = from
+            let last = std.num.min(columns, from + ui.canvas.CTX_STROKES)
+            v.canvas_static("bars$series-$first", ui.Size { w: g.w, h: g.h }) { mut ctx =>
+                for k in first..last {
+                    let i = path_point(path, k)
+                    let b = plot_bar(g, data, series, i, enter)
+                    if b.drawn { thin_bar(mut ctx, g, b, bar_ink(g, color, dim, active == .Some(i))) }
+                }
+            }
+            from = last
+        }
+        return
+    }
+    v.stack_at("bars", series, ui.Box { h: .Fill }) { mut v =>
+        for k in 0..columns {
+            let i = path_point(path, k)
+            let b = plot_bar(g, data, series, i, enter)
+            if !b.drawn { continue }
+            let thickness = if g.flip { b.h } else { b.w }
+            // Whole-point columns stay crisp. Round only once the group stops moving.
+            let still = g.vis[series] == 1.0 && thickness >= 4.0
+            if still && g.flip {
+                b.y = std.f32.round(b.y)
+                b.h = std.f32.floor(b.h)
+            } else if still {
+                b.x = std.f32.round(b.x)
+                b.w = std.f32.floor(b.w)
+            }
+            let r: f32 = if b.tip { std.f32.min(g.bar_radius, if g.flip { std.f32.min(b.h * 0.5, b.w) } else { std.f32.min(b.w * 0.5, b.h) }) } else { 0.0 }
+            place(mut v, "bar", i, b.x, b.y) { mut v =>
+                let c = bar_ink(g, color, dim, active == .Some(i))
+                v.rect("fill", ui.Box { w: .Fixed(b.w), h: .Fixed(b.h), style: v.style(ui.Style { bg: .Some(ink(c)), radii: .Some(bar_radii(g, b, r)) }) })
+            }
+        }
+    }
+}
+
+// Total of one direction of a stack, as it is now and as it is drawn.
+priv fn stack_total(data: ChartData, g: Plot, state: ChartState, index: u64, up: bool) -> (f64, f64) {
+    let now: f64 = 0.0
+    let drawn: f64 = 0.0
+    for s in 0..data.series() {
+        if is_overlay(g, s) { continue }
+        let x = data.columns[s].now[index]
+        if state.is_visible(s) && x.is_finite() && (x > 0.0) == up { now += x }
+        let y = chart_sample(data, s, index, g.phase)
+        if y.is_finite() && (y > 0.0) == up { drawn += y * g.vis[s].to_f64() }
+    }
+    (now, drawn)
+}
+
+priv fn value_label<Msg>(mut v: ui.View<Msg>, g: Plot, index: u64, label: str, middle: f32, end: f32, ahead: bool, t: poraui.theme.Theme) {
+    let w = std.f32.ceil(measure_ui_text(mut v, label, font(t.font_xs, ui.FACE_MEDIUM))) + 2.0
+    let x = if !g.flip { middle - w * 0.5 } else if ahead { end + 5.0 } else { end - 5.0 - w }
+    let y = if g.flip { middle - TICK_HEIGHT * 0.5 } else if ahead { end + 2.0 } else { end - TICK_HEIGHT - 2.0 }
+    place(mut v, "value", index, std.f32.clamp(x, 0.0, std.f32.max(0.0, g.w - w)), y) { mut v =>
+        // Keep gridlines from running through the digits.
+        let style = ui.Style { text_align: .Some(.Center), bg: .Some(ink(poraui.core.with_alpha(g.ground, 0.85))), radius: 4.0, ..label_style(t.foreground, t.font_xs, ui.FACE_MEDIUM) }
+        v.text_box("text", label, .Fixed(w), .Fixed(TICK_HEIGHT), v.style(style))
+    }
+}
+
+/// Room between the middles of two neighboring labels, and what the widest label needs.
+priv fn values_fit<Msg>(mut v: ui.View<Msg>, data: ChartData, g: Plot, path: Path, state: ChartState, t: poraui.theme.Theme) -> bool {
+    // Every stack of shares ends at the same total, so there is nothing to tell apart.
+    if path.dense || g.share { return false }
+    let groups: f32 = 0.0
+    for s in 0..data.series() { if state.is_visible(s) && !is_overlay(g, s) { groups += 1.0 } }
+    if groups == 0.0 { return false }
+    let slot = plot_slot(g)
+    let gap: f32 = if slot >= 6.0 * groups { 2.0 } else { 0.0 }
+    let pitch = if g.stacked || groups == 1.0 { slot } else { std.f32.min(g.bar_width, (slot * 0.76 - gap * (groups - 1.0)) / groups) + gap }
+    if g.flip { return pitch >= 13.0 }
+    if pitch < 12.0 { return false }
+    let face = font(t.font_xs, ui.FACE_MEDIUM)
+    for k in 0..path.len {
+        let i = path_point(path, k)
+        if g.stacked {
+            for up in [true, false] {
+                let (now, _) = stack_total(data, g, state, i, up)
+                if now != 0.0 && measure_ui_text(mut v, data.text(now), face) + 3.0 > pitch { return false }
+            }
+            continue
+        }
+        for s in 0..data.series() {
+            let x = data.columns[s].now[i]
+            if !state.is_visible(s) || is_overlay(g, s) || !x.is_finite() { continue }
+            if measure_ui_text(mut v, data.text(x), face) + 3.0 > pitch { return false }
+        }
+    }
+    true
+}
+
+/// Write each bar's value past its free end, or the total past a stack. When one label would touch
+/// the next, none are drawn, so a reader never wonders which are missing.
+priv fn paint_values<Msg>(mut v: ui.View<Msg>, data: ChartData, g: Plot, path: Path, state: ChartState, enter: f32, t: poraui.theme.Theme) {
+    if !values_fit(mut v, data, g, path, state, t) { return }
+    v.stack("values", ui.Box { h: .Fill, style: v.style(ui.Style { opacity: enter }) }) { mut v =>
+        if g.stacked {
+            for k in 0..path.len {
+                let i = path_point(path, k)
+                if !plot_shows(g, i) { continue }
+                for up in [true, false] {
+                    let (now, drawn) = stack_total(data, g, state, i, up)
+                    if now == 0.0 { continue }
+                    let end = bar_end(g, drawn * enter.to_f64())
+                    value_label(mut v, g, 2 * i + (if up { 0 } else { 1 }), data.text(now), plot_middle(g, i), end, if g.flip { up != g.rtl } else { !up }, t)
+                }
+            }
+            return
+        }
+        for s in 0..data.series() {
+            if !state.is_visible(s) || is_overlay(g, s) { continue }
+            v.stack_ix(s, ui.Box { h: .Fill }) { mut v =>
+                for k in 0..path.len {
+                    let i = path_point(path, k)
+                    let x = data.columns[s].now[i]
+                    if !x.is_finite() || !plot_shows(g, i) { continue }
+                    let b = plot_bar(g, data, s, i, enter)
+                    let ahead = if g.flip { (x >= 0.0) != g.rtl } else { x < 0.0 }
+                    // A zero has no bar, so its label sits on the baseline.
+                    let end = if !b.drawn { plot_baseline(g) } else if g.flip { if ahead { b.x + b.w } else { b.x } } else if ahead { b.y + b.h } else { b.y }
+                    let middle = if !b.drawn { plot_middle(g, i) } else if g.flip { b.y + b.h * 0.5 } else { b.x + b.w * 0.5 }
+                    value_label(mut v, g, i, data.text(x), middle, end, ahead, t)
+                }
+            }
+        }
+    }
+}

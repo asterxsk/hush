@@ -1,0 +1,683 @@
+namespace hush.ffi
+
+// Typed FFI bindings to the native C shims (native/hush_*.c).
+// Blood marshals `mut out: [T]` as `(T* ptr, uint64_t len)` directly to C.
+
+pub const HK_NONE: i32            = 0
+pub const HK_TRANSCRIBE_DOWN: i32 = 1
+pub const HK_TRANSCRIBE_UP: i32   = 2
+pub const HK_CANCEL: i32          = 3
+pub const HK_PASTE_LAST: i32      = 4
+pub const HK_CAPTURE_PREVIEW: i32 = 5
+pub const HK_CAPTURE_DONE: i32    = 6
+pub const HK_CAPTURE_CANCEL: i32  = 7
+pub const HK_SOLO_CANCEL: i32     = 8
+
+pub const STT_IDLE: i32         = 0
+pub const STT_LOADING: i32      = 1
+pub const STT_READY: i32        = 2
+pub const STT_TRANSCRIBING: i32 = 3
+pub const STT_DONE: i32         = 4
+pub const STT_ERROR: i32        = 5
+
+pub const TRAY_NONE: i32       = 0
+pub const TRAY_SHOW: i32       = 1
+pub const TRAY_DICTATE: i32    = 2
+pub const TRAY_PASTE_LAST: i32 = 3
+pub const TRAY_QUIT: i32       = 4
+
+pub const DL_IDLE: i32      = 0
+pub const DL_RUNNING: i32   = 1
+pub const DL_VERIFYING: i32 = 2
+pub const DL_DONE: i32      = 3
+pub const DL_ERROR: i32     = 4
+
+pub extern service HushNative {
+    // Hotkey engine
+    fn hush_hotkey_init(transcribe: std.ffi.CStr, cancel: std.ffi.CStr, paste_last: std.ffi.CStr, alt_side: i32) -> i32 = "hush_hotkey_init"
+    fn hush_hotkey_shutdown() = "hush_hotkey_shutdown"
+    fn hush_hotkey_update(transcribe: std.ffi.CStr, cancel: std.ffi.CStr, paste_last: std.ffi.CStr, alt_side: i32) = "hush_hotkey_update"
+    fn hush_hotkey_set_cancel_armed(armed: i32) = "hush_hotkey_set_cancel_armed"
+    fn hush_hotkey_start_capture(target: i32) = "hush_hotkey_start_capture"
+    fn hush_hotkey_stop_capture() = "hush_hotkey_stop_capture"
+    fn hush_hotkey_is_active() -> i32 = "hush_hotkey_is_active"
+    fn hush_hotkey_poll(mut out_target: i32, mut out_time_ms: u64, mut out_text: [u8]) -> i32 = "hush_hotkey_poll"
+
+    // Audio engine
+    fn hush_audio_refresh_devices() -> i32 = "hush_audio_refresh_devices"
+    fn hush_audio_device_count() -> i32 = "hush_audio_device_count"
+    fn hush_audio_device_name(idx: i32, mut out_buf: [u8]) -> i32 = "hush_audio_device_name"
+    fn hush_audio_device_flags(idx: i32) -> i32 = "hush_audio_device_flags"
+    fn hush_audio_start_capture(preferred_name: std.ffi.CStr, avoid_bluetooth: i32, other_audio_mode: i32) -> i32 = "hush_audio_start_capture"
+    fn hush_audio_stop_capture() -> i32 = "hush_audio_stop_capture"
+    fn hush_audio_is_capturing() -> i32 = "hush_audio_is_capturing"
+    fn hush_audio_get_level() -> f32 = "hush_audio_get_level"
+    fn hush_audio_get_bars(mut out_bars: [f32]) -> i32 = "hush_audio_get_bars"
+    fn hush_audio_get_duration_ms() -> u64 = "hush_audio_get_duration_ms"
+    fn hush_audio_get_sample_count() -> i32 = "hush_audio_get_sample_count"
+    fn hush_audio_play_chime(wav_path: std.ffi.CStr, volume: f32) -> i32 = "hush_audio_play_chime"
+    fn hush_audio_load_wav_for_stt(wav_path: std.ffi.CStr, mut out_duration_ms: u64) -> i32 = "hush_audio_load_wav_for_stt"
+
+    // STT engine (transcribe.cpp v0.6.0)
+    fn hush_stt_init(vad_model_path: std.ffi.CStr) -> i32 = "hush_stt_init"
+    fn hush_stt_shutdown() = "hush_stt_shutdown"
+    fn hush_stt_load_model_async(model_path: std.ffi.CStr, backend_mode: i32) -> i32 = "hush_stt_load_model_async"
+    fn hush_stt_unload_model() = "hush_stt_unload_model"
+    fn hush_stt_start_transcribe(language: std.ffi.CStr, vocab_lines: std.ffi.CStr, vad_enabled: i32, style: i32, threads: i32) -> i32 = "hush_stt_start_transcribe"
+    fn hush_stt_cancel() = "hush_stt_cancel"
+    fn hush_stt_poll_state() -> i32 = "hush_stt_poll_state"
+    fn hush_stt_get_backend(mut out_buf: [u8]) -> i32 = "hush_stt_get_backend"
+    fn hush_stt_get_arch(mut out_buf: [u8]) -> i32 = "hush_stt_get_arch"
+    fn hush_stt_is_gpu() -> i32 = "hush_stt_is_gpu"
+    fn hush_stt_get_result(
+        mut out_text: [u8],
+        mut out_raw: [u8],
+        mut out_lang: [u8],
+        mut out_err: [u8],
+        mut out_latency_ms: u64,
+    ) -> i32 = "hush_stt_get_result"
+    fn hush_stt_transcribe_wav_sync(
+        model_path: std.ffi.CStr, wav_path: std.ffi.CStr, backend_mode: i32,
+        language: std.ffi.CStr, style: i32,
+        mut out_text: [u8],
+        mut out_err: [u8],
+        mut out_latency_ms: u64,
+    ) -> i32 = "hush_stt_transcribe_wav_sync"
+
+    // System / Win32 / Tray / Clipboard / WinHTTP / Secrets
+    fn hush_sys_single_instance() -> i32 = "hush_sys_single_instance"
+    fn hush_sys_release_single_instance() = "hush_sys_release_single_instance"
+    fn hush_sys_now_ms() -> u64 = "hush_sys_now_ms"
+    fn hush_sys_appdata_dir(mut out_buf: [u8]) -> i32 = "hush_sys_appdata_dir"
+    fn hush_sys_exe_dir(mut out_buf: [u8]) -> i32 = "hush_sys_exe_dir"
+    fn hush_sys_work_area(mut out_x: i32, mut out_y: i32, mut out_w: i32, mut out_h: i32) -> i32 = "hush_sys_work_area"
+    fn hush_sys_foreground_app(mut out_buf: [u8]) -> i32 = "hush_sys_foreground_app"
+    fn hush_sys_copy_clipboard(utf8_text: std.ffi.CStr) -> i32 = "hush_sys_copy_clipboard"
+    fn hush_sys_deliver_text(
+        utf8_text: std.ffi.CStr, paste_method: i32, restore_clipboard: i32,
+        delay_ms: i32, after_ms: i32, auto_submit: i32, submit_key: i32,
+    ) -> i32 = "hush_sys_deliver_text"
+    fn hush_sys_set_autostart(enabled: i32, start_hidden: i32) -> i32 = "hush_sys_set_autostart"
+    fn hush_sys_open_path(utf8_path: std.ffi.CStr) -> i32 = "hush_sys_open_path"
+    fn hush_sys_pick_audio_file(mut out_buf: [u8]) -> i32 = "hush_sys_pick_audio_file"
+    fn hush_sys_scan_gguf_dir(dir_path: std.ffi.CStr, mut out_buf: [u8]) -> i32 = "hush_sys_scan_gguf_dir"
+
+    fn hush_sys_tray_init(icon_path: std.ffi.CStr) -> i32 = "hush_sys_tray_init"
+    fn hush_sys_tray_set_state(state: i32, tooltip: std.ffi.CStr) = "hush_sys_tray_set_state"
+    fn hush_sys_tray_poll() -> i32 = "hush_sys_tray_poll"
+    fn hush_sys_tray_shutdown() = "hush_sys_tray_shutdown"
+
+    fn hush_sys_download_start(url: std.ffi.CStr, dest_path: std.ffi.CStr, expected_sha256: std.ffi.CStr) -> i32 = "hush_sys_download_start"
+    fn hush_sys_download_cancel() = "hush_sys_download_cancel"
+    fn hush_sys_download_poll(
+        mut out_received: u64, mut out_total: u64, mut out_bps: u64,
+        mut out_err: [u8],
+    ) -> i32 = "hush_sys_download_poll"
+
+    fn hush_sys_http_post_json(
+        url: std.ffi.CStr, auth_header: std.ffi.CStr,
+        extra_hdr_name: std.ffi.CStr, extra_hdr_val: std.ffi.CStr,
+        json_body: std.ffi.CStr, timeout_ms: i32,
+        mut out_body: [u8], mut out_status: i32,
+    ) -> i32 = "hush_sys_http_post_json"
+
+    fn hush_sys_secret_set(name: std.ffi.CStr, value: std.ffi.CStr) -> i32 = "hush_sys_secret_set"
+    fn hush_sys_secret_get(name: std.ffi.CStr, mut out_buf: [u8]) -> i32 = "hush_sys_secret_get"
+    fn hush_sys_secret_delete(name: std.ffi.CStr) -> i32 = "hush_sys_secret_delete"
+
+    // Custom native titlebar & window controls
+    fn hush_win_attach_custom_titlebar(titlebar_h: i32, controls_w: i32, dark_mode: i32) -> i32 = "hush_win_attach_custom_titlebar"
+    fn hush_win_set_dark_frame(dark_mode: i32) = "hush_win_set_dark_frame"
+    fn hush_win_minimize() = "hush_win_minimize"
+    fn hush_win_toggle_maximize() = "hush_win_toggle_maximize"
+    fn hush_win_is_maximized() -> i32 = "hush_win_is_maximized"
+}
+
+fn zero_bytes(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < n {
+        v.push(0u8)
+        i += 1u64
+    }
+    v
+}
+
+fn cstr_buf_to_str(buf: [u8]) -> str {
+    let end: u64 = 0u64
+    while end < buf.len() && buf[end] != 0u8 {
+        end += 1u64
+    }
+    if end == 0u64 { return "" }
+    std.text.from_utf8_slice(buf[0u64..end]) ?? ""
+}
+
+fn to_cstr(s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { std.Malformed } {
+    std.ffi.CStr.from_str(s)?
+}
+
+pub struct HotkeyEvent {
+    pub kind: i32
+    pub target: i32
+    pub time_ms: u64
+    pub text: str
+}
+
+pub struct MicDevice {
+    pub name: str
+    pub is_default: bool
+    pub is_bluetooth: bool
+}
+
+pub struct SttResult {
+    pub text: str
+    pub raw: str
+    pub lang: str
+    pub err: str
+    pub latency_ms: u64
+}
+
+pub struct WorkArea {
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+}
+
+pub struct DownloadStatus {
+    pub state: i32
+    pub received: u64
+    pub total: u64
+    pub bps: u64
+    pub err: str
+}
+
+pub struct HttpResponse {
+    pub ok: bool
+    pub status: i32
+    pub body: str
+}
+
+// ---- Hotkey wrappers ----
+
+pub fn hotkey_init(transcribe: str, cancel: str, paste_last: str, alt_side: i32) -> bool needs { HushNative } {
+    provide { std.mem.Arena } {
+        try {
+            let ok = HushNative.hush_hotkey_init(
+                to_cstr(transcribe)?, to_cstr(cancel)?, to_cstr(paste_last)?, alt_side
+            )
+            ok != 0
+        } catch { _ => false }
+    }
+}
+
+pub fn hotkey_shutdown() needs { HushNative } {
+    HushNative.hush_hotkey_shutdown()
+}
+
+pub fn hotkey_update(transcribe: str, cancel: str, paste_last: str, alt_side: i32) needs { HushNative } {
+    provide { std.mem.Arena } {
+        try {
+            HushNative.hush_hotkey_update(
+                to_cstr(transcribe)?, to_cstr(cancel)?, to_cstr(paste_last)?, alt_side
+            )
+        } catch { _ => () }
+    }
+}
+
+pub fn hotkey_set_cancel_armed(armed: bool) needs { HushNative } {
+    HushNative.hush_hotkey_set_cancel_armed(if armed { 1 } else { 0 })
+}
+
+pub fn hotkey_start_capture(target: i32) needs { HushNative } {
+    HushNative.hush_hotkey_start_capture(target)
+}
+
+pub fn hotkey_stop_capture() needs { HushNative } {
+    HushNative.hush_hotkey_stop_capture()
+}
+
+pub fn hotkey_is_active() -> bool needs { HushNative } {
+    HushNative.hush_hotkey_is_active() != 0
+}
+
+pub fn hotkey_poll() -> HotkeyEvent needs { HushNative } {
+    let target: i32 = 0
+    let time_ms: u64 = 0u64
+    let buf = zero_bytes(128u64)
+    let kind = HushNative.hush_hotkey_poll(mut target, mut time_ms, mut buf)
+    HotkeyEvent {
+        kind,
+        target,
+        time_ms,
+        text: if kind == HK_CAPTURE_PREVIEW || kind == HK_CAPTURE_DONE { cstr_buf_to_str(buf) } else { "" },
+    }
+}
+
+// ---- Audio wrappers ----
+
+pub fn audio_list_devices() -> Vec<MicDevice> needs { HushNative } {
+    let _ = HushNative.hush_audio_refresh_devices()
+    let count = HushNative.hush_audio_device_count()
+    let out: Vec<MicDevice> = []
+    let i: i32 = 0
+    while i < count {
+        let buf = zero_bytes(256u64)
+        let _ = HushNative.hush_audio_device_name(i, mut buf)
+        let flags = HushNative.hush_audio_device_flags(i)
+        out.push(MicDevice {
+            name: cstr_buf_to_str(buf),
+            is_default: (flags & 1) != 0,
+            is_bluetooth: (flags & 2) != 0,
+        })
+        i += 1
+    }
+    out
+}
+
+pub fn audio_start_capture(preferred_name: str, avoid_bluetooth: bool, other_audio_mode: i32) -> bool needs { HushNative } {
+    provide { std.mem.Arena } {
+        try {
+            HushNative.hush_audio_start_capture(
+                to_cstr(preferred_name)?,
+                if avoid_bluetooth { 1 } else { 0 },
+                other_audio_mode,
+            ) != 0
+        } catch { _ => false }
+    }
+}
+
+pub fn audio_stop_capture() -> bool needs { HushNative } {
+    HushNative.hush_audio_stop_capture() != 0
+}
+
+pub fn audio_is_capturing() -> bool needs { HushNative } {
+    HushNative.hush_audio_is_capturing() != 0
+}
+
+pub fn audio_get_level() -> f32 needs { HushNative } {
+    HushNative.hush_audio_get_level()
+}
+
+pub fn audio_get_bars(mut bars: Vec<f32>) -> i32 needs { HushNative } {
+    if bars.len() == 0u64 { return 0 }
+    HushNative.hush_audio_get_bars(mut bars)
+}
+
+pub fn audio_get_duration_ms() -> u64 needs { HushNative } {
+    HushNative.hush_audio_get_duration_ms()
+}
+
+pub fn audio_get_sample_count() -> i32 needs { HushNative } {
+    HushNative.hush_audio_get_sample_count()
+}
+
+pub fn audio_play_chime(wav_path: str, volume: f32) -> bool needs { HushNative } {
+    provide { std.mem.Arena } {
+        try {
+            HushNative.hush_audio_play_chime(to_cstr(wav_path)?, volume) != 0
+        } catch { _ => false }
+    }
+}
+
+pub fn audio_load_wav_for_stt(wav_path: str) -> Option<u64> needs { HushNative } {
+    provide { std.mem.Arena } {
+        try {
+            let dur: u64 = 0u64
+            let ok = HushNative.hush_audio_load_wav_for_stt(to_cstr(wav_path)?, mut dur)
+            if ok != 0 { .Some(dur) } else { .None }
+        } catch { _ => .None }
+    }
+}
+
+// ---- STT wrappers ----
+
+pub fn stt_init(vad_model_path: str) -> bool needs { HushNative } {
+    provide { std.mem.Arena } {
+        try {
+            HushNative.hush_stt_init(to_cstr(vad_model_path)?) != 0
+        } catch { _ => false }
+    }
+}
+
+pub fn stt_shutdown() needs { HushNative } {
+    HushNative.hush_stt_shutdown()
+}
+
+pub fn stt_load_model_async(model_path: str, backend_mode: i32) -> bool needs { HushNative } {
+    provide { std.mem.Arena } {
+        try {
+            HushNative.hush_stt_load_model_async(to_cstr(model_path)?, backend_mode) != 0
+        } catch { _ => false }
+    }
+}
+
+pub fn stt_unload_model() needs { HushNative } {
+    HushNative.hush_stt_unload_model()
+}
+
+pub fn stt_start_transcribe(language: str, vocab_lines: str, vad_enabled: bool, style: i32, threads: i32) -> bool needs { HushNative } {
+    provide { std.mem.Arena } {
+        try {
+            HushNative.hush_stt_start_transcribe(
+                to_cstr(language)?,
+                to_cstr(vocab_lines)?,
+                if vad_enabled { 1 } else { 0 },
+                style,
+                threads,
+            ) != 0
+        } catch { _ => false }
+    }
+}
+
+pub fn stt_cancel() needs { HushNative } {
+    HushNative.hush_stt_cancel()
+}
+
+pub fn stt_poll_state() -> i32 needs { HushNative } {
+    HushNative.hush_stt_poll_state()
+}
+
+pub fn stt_get_backend() -> str needs { HushNative } {
+    let buf = zero_bytes(64u64)
+    let _ = HushNative.hush_stt_get_backend(mut buf)
+    cstr_buf_to_str(buf)
+}
+
+pub fn stt_get_arch() -> str needs { HushNative } {
+    let buf = zero_bytes(64u64)
+    let _ = HushNative.hush_stt_get_arch(mut buf)
+    cstr_buf_to_str(buf)
+}
+
+pub fn stt_is_gpu() -> bool needs { HushNative } {
+    HushNative.hush_stt_is_gpu() != 0
+}
+
+pub fn stt_get_result() -> SttResult needs { HushNative } {
+    let text_buf = zero_bytes(16384u64)
+    let raw_buf  = zero_bytes(16384u64)
+    let lang_buf = zero_bytes(32u64)
+    let err_buf  = zero_bytes(512u64)
+    let lat: u64 = 0u64
+    let _ = HushNative.hush_stt_get_result(
+        mut text_buf,
+        mut raw_buf,
+        mut lang_buf,
+        mut err_buf,
+        mut lat,
+    )
+    SttResult {
+        text: cstr_buf_to_str(text_buf),
+        raw: cstr_buf_to_str(raw_buf),
+        lang: cstr_buf_to_str(lang_buf),
+        err: cstr_buf_to_str(err_buf),
+        latency_ms: lat,
+    }
+}
+
+pub fn stt_transcribe_wav_sync(model_path: str, wav_path: str, backend_mode: i32, language: str, style: i32) -> SttResult needs { HushNative } {
+    provide { std.mem.Arena } {
+        try {
+            let text_buf = zero_bytes(16384u64)
+            let err_buf  = zero_bytes(512u64)
+            let lat: u64 = 0u64
+            let _ = HushNative.hush_stt_transcribe_wav_sync(
+                to_cstr(model_path)?, to_cstr(wav_path)?, backend_mode,
+                to_cstr(language)?, style,
+                mut text_buf,
+                mut err_buf,
+                mut lat,
+            )
+            let txt = cstr_buf_to_str(text_buf)
+            SttResult {
+                text: txt.clone(),
+                raw: txt,
+                lang: language.clone(),
+                err: cstr_buf_to_str(err_buf),
+                latency_ms: lat,
+            }
+        } catch {
+            _ => SttResult { text: "", raw: "", lang: language.clone(), err: "Invalid path string", latency_ms: 0u64 }
+        }
+    }
+}
+
+// ---- System wrappers ----
+
+pub fn sys_single_instance() -> bool needs { HushNative } {
+    HushNative.hush_sys_single_instance() != 0
+}
+
+pub fn sys_release_single_instance() needs { HushNative } {
+    HushNative.hush_sys_release_single_instance()
+}
+
+pub fn sys_now_ms() -> u64 needs { HushNative } {
+    HushNative.hush_sys_now_ms()
+}
+
+pub fn sys_appdata_dir() -> str needs { HushNative } {
+    let buf = zero_bytes(512u64)
+    let _ = HushNative.hush_sys_appdata_dir(mut buf)
+    cstr_buf_to_str(buf)
+}
+
+pub fn sys_exe_dir() -> str needs { HushNative } {
+    let buf = zero_bytes(512u64)
+    let _ = HushNative.hush_sys_exe_dir(mut buf)
+    cstr_buf_to_str(buf)
+}
+
+pub fn sys_work_area() -> WorkArea needs { HushNative } {
+    let x: i32 = 0
+    let y: i32 = 0
+    let w: i32 = 1920
+    let h: i32 = 1040
+    let _ = HushNative.hush_sys_work_area(mut x, mut y, mut w, mut h)
+    WorkArea { x, y, w, h }
+}
+
+pub fn sys_foreground_app() -> str needs { HushNative } {
+    let buf = zero_bytes(256u64)
+    let _ = HushNative.hush_sys_foreground_app(mut buf)
+    cstr_buf_to_str(buf)
+}
+
+pub fn sys_copy_clipboard(text: str) -> bool needs { HushNative } {
+    provide { std.mem.Arena } {
+        try {
+            HushNative.hush_sys_copy_clipboard(to_cstr(text)?) != 0
+        } catch { _ => false }
+    }
+}
+
+pub fn sys_deliver_text(
+    text: str, paste_method: i32, restore_clipboard: bool,
+    delay_ms: i32, after_ms: i32, auto_submit: bool, submit_key: i32,
+) -> bool needs { HushNative } {
+    provide { std.mem.Arena } {
+        try {
+            HushNative.hush_sys_deliver_text(
+                to_cstr(text)?,
+                paste_method,
+                if restore_clipboard { 1 } else { 0 },
+                delay_ms,
+                after_ms,
+                if auto_submit { 1 } else { 0 },
+                submit_key,
+            ) != 0
+        } catch { _ => false }
+    }
+}
+
+pub fn sys_set_autostart(enabled: bool, start_hidden: bool) -> bool needs { HushNative } {
+    HushNative.hush_sys_set_autostart(
+        if enabled { 1 } else { 0 },
+        if start_hidden { 1 } else { 0 },
+    ) != 0
+}
+
+pub fn sys_open_path(path: str) -> bool needs { HushNative } {
+    provide { std.mem.Arena } {
+        try {
+            HushNative.hush_sys_open_path(to_cstr(path)?) != 0
+        } catch { _ => false }
+    }
+}
+
+pub fn sys_pick_audio_file() -> str needs { HushNative } {
+    let buf = zero_bytes(1024u64)
+    let n = HushNative.hush_sys_pick_audio_file(mut buf)
+    if n <= 0 { "" } else { cstr_buf_to_str(buf) }
+}
+
+pub fn sys_scan_gguf_dir(dir_path: str) -> Vec<str> needs { HushNative } {
+    provide { std.mem.Arena } {
+        let out: Vec<str> = []
+        try {
+            let buf = zero_bytes(16384u64)
+            let n = HushNative.hush_sys_scan_gguf_dir(to_cstr(dir_path)?, mut buf)
+            if n <= 0 { return out }
+            let raw = cstr_buf_to_str(buf)
+            for line in raw.split("\n") {
+                let trimmed = line.trim()
+                if trimmed.len() > 0u64 {
+                    out.push(trimmed.clone())
+                }
+            }
+            out
+        } catch { _ => out }
+    }
+}
+
+pub fn sys_tray_init(icon_path: str) -> bool needs { HushNative } {
+    provide { std.mem.Arena } {
+        try {
+            HushNative.hush_sys_tray_init(to_cstr(icon_path)?) != 0
+        } catch { _ => false }
+    }
+}
+
+pub fn sys_tray_set_state(state: i32, tooltip: str) needs { HushNative } {
+    provide { std.mem.Arena } {
+        try {
+            HushNative.hush_sys_tray_set_state(state, to_cstr(tooltip)?)
+        } catch { _ => () }
+    }
+}
+
+pub fn sys_tray_poll() -> i32 needs { HushNative } {
+    HushNative.hush_sys_tray_poll()
+}
+
+pub fn sys_tray_shutdown() needs { HushNative } {
+    HushNative.hush_sys_tray_shutdown()
+}
+
+pub fn sys_download_start(url: str, dest_path: str, expected_sha256: str) -> bool needs { HushNative } {
+    provide { std.mem.Arena } {
+        try {
+            HushNative.hush_sys_download_start(
+                to_cstr(url)?, to_cstr(dest_path)?, to_cstr(expected_sha256)?
+            ) != 0
+        } catch { _ => false }
+    }
+}
+
+pub fn sys_download_cancel() needs { HushNative } {
+    HushNative.hush_sys_download_cancel()
+}
+
+pub fn sys_download_poll() -> DownloadStatus needs { HushNative } {
+    let rec: u64 = 0u64
+    let tot: u64 = 0u64
+    let bps: u64 = 0u64
+    let err_buf = zero_bytes(512u64)
+    let st = HushNative.hush_sys_download_poll(mut rec, mut tot, mut bps, mut err_buf)
+    DownloadStatus {
+        state: st,
+        received: rec,
+        total: tot,
+        bps,
+        err: cstr_buf_to_str(err_buf),
+    }
+}
+
+pub fn sys_http_post_json(
+    url: str, auth_header: str,
+    extra_hdr_name: str, extra_hdr_val: str,
+    json_body: str, timeout_ms: i32,
+) -> HttpResponse needs { HushNative } {
+    provide { std.mem.Arena } {
+        try {
+            let buf = zero_bytes(32768u64)
+            let status: i32 = 0
+            let ok = HushNative.hush_sys_http_post_json(
+                to_cstr(url)?,
+                to_cstr(auth_header)?,
+                to_cstr(extra_hdr_name)?,
+                to_cstr(extra_hdr_val)?,
+                to_cstr(json_body)?,
+                timeout_ms,
+                mut buf,
+                mut status,
+            )
+            HttpResponse {
+                ok: ok != 0,
+                status,
+                body: cstr_buf_to_str(buf),
+            }
+        } catch {
+            _ => HttpResponse { ok: false, status: 0, body: "" }
+        }
+    }
+}
+
+pub fn sys_secret_set(name: str, value: str) -> bool needs { HushNative } {
+    provide { std.mem.Arena } {
+        try {
+            HushNative.hush_sys_secret_set(to_cstr(name)?, to_cstr(value)?) != 0
+        } catch { _ => false }
+    }
+}
+
+pub fn sys_secret_get(name: str) -> str needs { HushNative } {
+    provide { std.mem.Arena } {
+        try {
+            let buf = zero_bytes(1024u64)
+            let n = HushNative.hush_sys_secret_get(to_cstr(name)?, mut buf)
+            if n <= 0 { "" } else { cstr_buf_to_str(buf) }
+        } catch { _ => "" }
+    }
+}
+
+pub fn sys_secret_delete(name: str) -> bool needs { HushNative } {
+    provide { std.mem.Arena } {
+        try {
+            HushNative.hush_sys_secret_delete(to_cstr(name)?) != 0
+        } catch { _ => false }
+    }
+}
+
+// ---- Custom Native Titlebar & Window Controls ----
+
+pub fn win_attach_custom_titlebar(titlebar_h: i32, controls_w: i32, dark_mode: bool) -> bool needs { HushNative } {
+    HushNative.hush_win_attach_custom_titlebar(titlebar_h, controls_w, if dark_mode { 1 } else { 0 }) != 0
+}
+
+pub fn win_set_dark_frame(dark_mode: bool) needs { HushNative } {
+    HushNative.hush_win_set_dark_frame(if dark_mode { 1 } else { 0 })
+}
+
+pub fn win_minimize() needs { HushNative } {
+    HushNative.hush_win_minimize()
+}
+
+pub fn win_toggle_maximize() needs { HushNative } {
+    HushNative.hush_win_toggle_maximize()
+}
+
+pub fn win_is_maximized() -> bool needs { HushNative } {
+    HushNative.hush_win_is_maximized() != 0
+}

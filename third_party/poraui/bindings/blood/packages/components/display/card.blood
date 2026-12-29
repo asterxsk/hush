@@ -1,0 +1,80 @@
+/// Surfaces and composable card slots.
+namespace poraui
+
+/// Semantic surface level.
+@derive(Copy, Eq)
+pub enum Surface { Default, Secondary, Tertiary, Transparent }
+
+/// Resolve a surface token to the corresponding linear fill.
+pub fn surface_color(t: poraui.theme.Theme, level: Surface) -> poraui.core.RgbaColor {
+    match level { .Default => t.surface, .Secondary => t.surface_secondary, .Tertiary => t.surface_tertiary, .Transparent => clear() }
+}
+
+/// A themed fill that preserves the caller's borders, shadows, clipping and layout.
+pub fn surface<Msg>(mut v: ui.View<Msg>, key: str, t: poraui.theme.Theme, level: Surface, layout: ui.Box, body: (mut ui.View<Msg>) -> ()) {
+    let base = v.lookup_style(layout.style)
+    let radius = if base.radius > 0.0 { base.radius } else { t.radius * 2.0 }
+    let style = ui.Style { bg: .Some(ink(surface_color(t, level))), radius, ..base }
+    v.col(key, ui.Box { style: v.style(style), ..layout }) { mut v => body(mut v) }
+}
+
+/// Card geometry and hierarchy.
+@derive(Copy)
+pub struct Card {
+    /// Surface level, default Default.
+    pub level: Surface = .Default
+    /// Width, default fill parent.
+    pub width: ui.Sizing = .Fill
+    /// Content inset, 16 points by default.
+    pub padding: f32 = 16.0
+    /// Distance between slots, 12 points by default.
+    pub gap: f32 = 12.0
+    /// Draw a semantic outline, enabled by default.
+    pub bordered: bool = true
+    /// Clip child content to the card's rounded bounds, off by default so focus rings and shadows stay visible.
+    pub clip: bool = false
+}
+
+/// Compose a surface with named header, body and footer groups.
+pub fn card<Msg>(mut v: ui.View<Msg>, key: str, t: poraui.theme.Theme, spec: Card, body: (mut ui.View<Msg>) -> ()) {
+    let r = t.capped(t.radius * 3.0)
+    let base = if spec.level == .Default {
+        let e = elevated(t, t.surface, r, false)
+        ui.Style { border_w: if spec.bordered { e.border_w } else { 0.0 }, ..e }
+    } else {
+        let bg = surface_color(t, spec.level)
+        let s = solid(bg, r)
+        if spec.bordered {
+            let ring = for_blend(t.surface_ring(), if spec.level == .Transparent { t.background } else { bg })
+            ui.Style { border: .Some(ink(ring)), border_w: t.border_width, ..s }
+        } else { s }
+    }
+    let style = ui.Style { clip_children: spec.clip, ..base }
+    v.col(key, ui.Box { w: spec.width, gap: spec.gap, pad: ui.Insets.all(spec.padding), style: v.style(style) }) { mut v => body(mut v) }
+}
+
+/// Vertical card header group.
+pub fn card_header<Msg>(mut v: ui.View<Msg>, body: (mut ui.View<Msg>) -> ()) {
+    v.col("header", ui.Box { gap: 2.0 }) { mut v => body(mut v) }
+}
+
+/// Accessible card heading.
+pub fn card_title<Msg>(mut v: ui.View<Msg>, title: str, t: poraui.theme.Theme) {
+    caption(mut v, "card-title", title, t.foreground, t.font_md, ui.FACE_MEDIUM)
+    v.describe_heading()
+}
+
+/// Wrapping secondary description.
+pub fn card_description<Msg>(mut v: ui.View<Msg>, description: str, t: poraui.theme.Theme) {
+    text(mut v, "description", description, t, Text { muted: true, width: .Fill })
+}
+
+/// Vertical content slot.
+pub fn card_content<Msg>(mut v: ui.View<Msg>, body: (mut ui.View<Msg>) -> ()) {
+    v.col("content", ui.Box { gap: 4.0 }) { mut v => body(mut v) }
+}
+
+/// Horizontal action slot.
+pub fn card_footer<Msg>(mut v: ui.View<Msg>, body: (mut ui.View<Msg>) -> ()) {
+    v.row("footer", ui.Box { gap: 8.0, align: .Center }) { mut v => body(mut v) }
+}

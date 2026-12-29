@@ -1,0 +1,307 @@
+/// Collapsible content with explicit size springs and clipped exit ghosts.
+namespace poraui
+
+/// Configuration for an independently controlled disclosure.
+@derive(Copy)
+pub struct Disclosure {
+    /// Expanded content viewport, default 64 points.
+    pub height: f32 = 64.0
+    /// Trigger height, default 44 points (standalone pill disclosure defaults to 36 points unless overridden).
+    pub trigger_height: f32 = 44.0
+    /// Use a transparent accordion container on a page, or opt a standalone disclosure out of pill fill. Default false.
+    pub plain: bool = false
+    /// Disable activation, off by default.
+    pub disabled: bool = false
+    /// Optional container width hint in points for accordion detail wrapping. Zero uses a conservative viewport estimate.
+    pub width: f32 = 0.0
+    /// Force height in accordion instead of auto-fitting wrapped detail text. Off by default.
+    pub fixed_height: bool = false
+}
+
+/// Configuration for a coordinated group of disclosures.
+@derive(Copy)
+pub struct DisclosureGroup {
+    /// Allow more than one panel to remain open simultaneously. Default false (single expansion).
+    pub allows_multiple_expanded: bool = false
+    /// Disable all triggers in the group. Default false.
+    pub disabled: bool = false
+    /// Render separators between adjacent rows. Default true.
+    pub separators: bool = true
+    /// Use a transparent container matching PoraUI DisclosureGroup, or false for a raised surface card. Default true.
+    pub plain: bool = true
+    /// Trigger height in points, default 44.0.
+    pub trigger_height: f32 = 44.0
+    /// Optional container width hint in points for detail wrapping. Zero uses a conservative viewport estimate.
+    pub width: f32 = 0.0
+    /// Expanded content viewport height when fixed_height is true. Default 64.0.
+    pub height: f32 = 64.0
+    /// Force height instead of auto-fitting wrapped detail text. Default false.
+    pub fixed_height: bool = false
+}
+
+/// Input event emitted by a disclosure group.
+@derive(Copy, Eq, Show)
+pub enum DisclosureGroupEvent {
+    /// Expand or collapse the item at index.
+    Toggle { index: u64 }
+    /// Move keyboard focus to another enabled disclosure trigger without toggling it.
+    Focus { nav: Navigation }
+}
+
+/// Apply a toggle or roving-focus event against selected keys. Returns true when expansion changed.
+pub fn DisclosureGroup.apply<Msg>(
+    g: DisclosureGroup,
+    items: [Item],
+    mut expanded: poraui.core.SelectedKeys,
+    event: DisclosureGroupEvent,
+    mut cmds: ui.Cmds<Msg>,
+) -> bool {
+    match event {
+        .Focus { nav } => {
+            let _ = nav.focus(mut cmds)
+            false
+        }
+        .Toggle { index } => {
+            if g.disabled || index >= items.len() || items[index].disabled { return false }
+            if g.allows_multiple_expanded {
+                return expanded.activate(items[index].key, .Multiple, .Toggle, false)
+            }
+            // Match single-expanded visual coordination: if an earlier item occupied the
+            // single open slot, clicking a visually collapsed item opens it even if its key
+            // was also present in a stale multi-key selection.
+            let shown_ix: Option<u64> = .None
+            for i in 0..items.len() {
+                if expanded.contains(items[i].key) {
+                    shown_ix = .Some(i)
+                    break
+                }
+            }
+            let was_shown = shown_ix == .Some(index)
+            expanded.clear()
+            if !was_shown {
+                let _ = expanded.activate(items[index].key, .Single, .Toggle, true)
+            }
+            true
+        }
+    }
+}
+
+priv fn disclosure_trigger_id(parent: ui.Id, index: u64) -> ui.Id {
+    parent.index(index).child("section").child("header").child("trigger")
+}
+
+priv fn disclosure_inner<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    title: str,
+    lead_icon: Option<poraui.theme.IconName>,
+    expanded: bool,
+    suppress_expanded_hover: bool,
+    pill: bool,
+    surface_row: bool,
+    radii: Option<ui.CornerRadii>,
+    t: poraui.theme.Theme,
+    spec: Disclosure,
+    move toggle: Msg,
+    bind_keys: (mut ui.View<Msg>) -> (),
+    body: (mut ui.View<Msg>) -> (),
+) {
+    let rtl = v.rtl()
+    let has_icon = lead_icon.is_some()
+    let trigger_h = if pill && spec.trigger_height == 44.0 { control_height(.Md) }
+        else if surface_row && spec.trigger_height == 44.0 { 48.0 }
+        else { spec.trigger_height }
+    v.col(key, ui.Box {}) { mut v =>
+        let no_hover = spec.disabled || (suppress_expanded_hover && expanded)
+        let rest_ink: ui.Color = if pill { ink(for_blend(t.default, t.surface)) } else { ui.Color.clear() }
+        let hover_fill = if pill { for_blend(t.hover(.Default), t.surface) }
+            else if surface_row { for_blend(t.default, t.surface) }
+            else { for_blend(poraui.core.soft_mix(t.foreground, 0.03), t.background) }
+        let down_fill = if pill { for_blend(t.pressed(.Default), t.surface) } else { hover_fill }
+        let text_pad: f32 = if pill || surface_row { 16.0 } else { 4.0 }
+        let lead_space: f32 = if has_icon { 28.0 } else { 0.0 }
+        let arrow_pad: f32 = if pill { 36.0 } else if surface_row { 40.0 } else { 24.0 }
+        let arrow_inset: f32 = if pill { 14.0 } else if surface_row { 16.0 } else { 4.0 }
+        let pad_left: f32 = text_pad + lead_space
+        let pad_right: f32 = arrow_pad
+        let button = ui.Style {
+            font: font(t.font_sm, ui.FACE_MEDIUM), text_trim: .Cap, text_align: .Some(if rtl { .Right } else { .Left })
+            // Blood's directed_slot mirrors leaf Style.pad horizontally in RTL, so keep logical insets here.
+            pad: ui.Insets { left: pad_left, right: pad_right }, bg: .Some(rest_ink), color: .Some(ink(t.foreground))
+            hover_bg: if no_hover { .None } else { .Some(ink(hover_fill)) }
+            pressed_bg: if no_hover { .None } else { .Some(ink(down_fill)) }
+            opacity: opacity(t, spec.disabled)
+            corners: if pill { .Capsule } else { .Rounded }
+            radius: if pill { trigger_h * 0.5 } else if surface_row { 0.0 } else { t.radius }
+            radii: if pill { .None } else { radii }
+            transition: .Curve(motion.SWIFT.exit)
+        }
+        v.stack("header", ui.Box { h: .Fixed(trigger_h) }) { mut v =>
+            let owner = v.scope_id().child("trigger")
+            v.button_box("trigger", title, .Fill, .Fill, v.style(button.with_focus_for(owner)), move toggle)
+            v.describe(disabled_flag(spec.disabled) | (if expanded { ui.EXPANDED } else { 0u8 }), if expanded { "Expanded" } else { "Collapsed" })
+            if !spec.disabled { bind_keys(mut v) }
+            if lead_icon is .Some(ic) {
+                v.row("lead", ui.Box { h: .Fill, align: .Center, justify: .Start, pad: ui.Insets.xy(text_pad, 0.0) }) { mut v =>
+                    v.decorative()
+                    pora_icon(mut v, "icon", ic, 16.0, poraui.core.soft_mix(t.muted, opacity(t, spec.disabled)), "")
+                }
+            }
+            let angle = v.spring("chevron", if expanded { -180.0 } else { 0.0 }, motion.SNAP)
+            v.row("arrow", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets.xy(arrow_inset, 0.0) }) { mut v =>
+                v.decorative()
+                pora_icon_rotated(mut v, "glyph", .ChevronDown, 16.0, poraui.core.soft_mix(t.muted, opacity(t, spec.disabled)), angle, "")
+            }
+        }
+        let height = if expanded { std.f32.max(0.0, spec.height) } else { 0.0 }
+        let clip = ui.Style { clip_children: true }.with_transition(.Curve(motion.SWIFT.enter))
+        v.col("viewport", ui.Box { h: .Fixed(height), style: v.style(clip) }) { mut v =>
+            v.spring_size()
+            if expanded && height > 0.0 {
+                let transition = ui.Style { fade_enter: true, fade_exit: true, transition: .Curve(motion.SWIFT.enter) }
+                let body_top: f32 = if pill { 8.0 } else { 0.0 }
+                let body_side: f32 = if pill { 8.0 } else if surface_row { 16.0 } else { 4.0 }
+                v.col("body", ui.Box { pad: ui.Insets { left: body_side, right: body_side, top: body_top, bottom: 16.0 }, style: v.style(transition) }) { mut v =>
+                    body(mut v)
+                }
+            }
+        }
+    }
+}
+
+/// Toggle an accessible body with a pill trigger matching PoraUI and a spring-sized viewport.
+/// Set plain: true in spec to opt out of the capsule trigger fill. Closed children have no live routes.
+pub fn disclosure<Msg>(mut v: ui.View<Msg>, key: str, title: str, expanded: bool, t: poraui.theme.Theme, spec: Disclosure, move toggle: Msg, body: (mut ui.View<Msg>) -> ()) {
+    disclosure_inner(mut v, key, title, .None, expanded, false, !spec.plain, false, .None, t, spec, move toggle, { mut _v => () }, body)
+}
+
+priv fn accordion_inner<Msg: std.Storable>(
+    mut v: ui.View<Msg>,
+    key: str,
+    items: [Item],
+    expanded: poraui.core.SelectedKeys,
+    t: poraui.theme.Theme,
+    spec: Disclosure,
+    allow_focus: bool,
+    send: (DisclosureGroupEvent) -> Msg,
+) {
+    let detail_face = font(t.font_sm, ui.FACE_REGULAR)
+    let box_w = if spec.width > 0.0 { spec.width } else { std.f32.min(v.width(), 360.0) }
+    let avail = std.f32.max(120.0, box_w - 32.0) * 0.88
+    let line_h = t.font_sm * t.line_height
+    let custom_h = spec.fixed_height || (spec.height > 0.0 && spec.height != 64.0)
+    let card_radius = t.capped(t.radius * 3.0)
+    let surface_card = !spec.plain
+    let container = if spec.plain { ui.Style {} }
+        else if t.is_dark() { ui.Style { clip_children: true, ..solid(t.surface, card_radius) } }
+        else { ui.Style { clip_children: true, ..elevated(t, t.surface, card_radius, false) } }
+    let sep_color = if spec.plain { t.separator } else { for_blend(poraui.core.soft_mix(t.surface_foreground, 0.06), t.surface) }
+    v.col(key, ui.Box { pad: ui.Insets.all(0.0), style: v.style(container) }) { mut v =>
+        let parent = v.scope_id()
+        let border = v.style(solid(sep_color, 0.0))
+        let detail = v.style(label_style(t.muted, t.font_sm, ui.FACE_REGULAR))
+        for i in 0..items.len() {
+            let item = items[i]
+            let is_expanded = expanded.contains(item.key)
+            let row_h = if custom_h { spec.height }
+                else if !is_expanded || item.detail.is_empty() { 0.0 }
+                else { wrapped_lines(mut v, item.detail, detail_face, avail) * line_h + 16.0 }
+            let row_radii: Option<ui.CornerRadii> = if surface_card { .Some(ui.CornerRadii {}) } else { .None }
+            v.col_ix(i, ui.Box {}) { mut v =>
+                if i > 0 {
+                    v.row("sep", ui.Box { pad: ui.Insets.all(0.0) }) { mut v =>
+                        v.rect("separator", ui.Box { h: .Fixed(t.border_width), style: border })
+                    }
+                }
+                let row = Disclosure { height: row_h, disabled: spec.disabled || item.disabled, ..spec }
+                disclosure_inner(mut v, "section", item.label, item.icon, is_expanded, true, false, surface_card, row_radii, t, row, send(.Toggle { index: i }), { mut v =>
+                    if allow_focus {
+                        rove_axis(mut v, parent, items, i, true, disclosure_trigger_id) { nav => send(.Focus { nav }) }
+                    }
+                }) { mut v =>
+                    v.text_box("detail", item.detail, .Fill, .Hug, detail)
+                }
+            }
+        }
+    }
+}
+
+/// A set of disclosures. The supplied selection supports single or multiple expansion.
+pub fn accordion<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, items: [Item], expanded: poraui.core.SelectedKeys, t: poraui.theme.Theme, spec: Disclosure, send: (u64) -> Msg) {
+    accordion_inner(mut v, key, items, expanded, t, spec, false) { event =>
+        match event {
+            .Toggle { index } => send(index)
+            .Focus { .. } => send(0)
+        }
+    }
+}
+
+/// A set of disclosures with ArrowDown/ArrowUp/Home/End roving focus matching DisclosureGroup.
+pub fn accordion_with_focus<Msg: std.Storable>(
+    mut v: ui.View<Msg>,
+    key: str,
+    items: [Item],
+    expanded: poraui.core.SelectedKeys,
+    t: poraui.theme.Theme,
+    spec: Disclosure,
+    send: (DisclosureGroupEvent) -> Msg,
+) {
+    accordion_inner(mut v, key, items, expanded, t, spec, true, send)
+}
+
+/// Coordinated group of disclosures matching PoraUI DisclosureGroup.
+/// Supports single or multiple expansion, Up/Down/Home/End roving focus, RTL, animated height and chevron rotation.
+pub fn disclosure_group<Msg: std.Storable>(
+    mut v: ui.View<Msg>,
+    key: str,
+    items: [Item],
+    expanded: poraui.core.SelectedKeys,
+    t: poraui.theme.Theme,
+    spec: DisclosureGroup,
+    send: (DisclosureGroupEvent) -> Msg,
+) {
+    if items.len() == 0 { return }
+    let detail_face = font(t.font_sm, ui.FACE_REGULAR)
+    let box_w = if spec.width > 0.0 { spec.width } else { std.f32.min(v.width(), 360.0) }
+    let avail = std.f32.max(120.0, box_w - 32.0) * 0.88
+    let line_h = t.font_sm * t.line_height
+    let card_radius = t.capped(t.radius * 3.0)
+    let surface_card = !spec.plain
+    let container = if spec.plain { ui.Style {} }
+        else if t.is_dark() { ui.Style { clip_children: true, ..solid(t.surface, card_radius) } }
+        else { ui.Style { clip_children: true, ..elevated(t, t.surface, card_radius, false) } }
+    let sep_color = if spec.plain { t.separator } else { for_blend(poraui.core.soft_mix(t.surface_foreground, 0.06), t.surface) }
+    v.col(key, ui.Box { pad: ui.Insets.all(0.0), style: v.style(container) }) { mut v =>
+        let parent = v.scope_id()
+        let border = v.style(solid(sep_color, 0.0))
+        let detail = v.style(label_style(t.muted, t.font_sm, ui.FACE_REGULAR))
+        let shown_one = false
+        v.describe(disabled_flag(spec.disabled), if spec.allows_multiple_expanded { "Disclosure group" } else { "Single disclosure group" })
+        for i in 0..items.len() {
+            let item = items[i]
+            let raw_expanded = expanded.contains(item.key)
+            let is_expanded = if spec.allows_multiple_expanded { raw_expanded }
+                else if !shown_one && raw_expanded {
+                    shown_one = true
+                    true
+                } else { false }
+            let row_h = if spec.fixed_height { spec.height }
+                else if !is_expanded || item.detail.is_empty() { 0.0 }
+                else { wrapped_lines(mut v, item.detail, detail_face, avail) * line_h + 16.0 }
+            let row_radii: Option<ui.CornerRadii> = if surface_card { .Some(ui.CornerRadii {}) } else { .None }
+            let row = Disclosure { height: row_h, trigger_height: spec.trigger_height, plain: spec.plain, disabled: spec.disabled || item.disabled, width: spec.width, fixed_height: spec.fixed_height }
+            v.col_ix(i, ui.Box {}) { mut v =>
+                if spec.separators && i > 0 {
+                    v.row("sep", ui.Box { pad: ui.Insets.all(0.0) }) { mut v =>
+                        v.rect("separator", ui.Box { h: .Fixed(t.border_width), style: border })
+                    }
+                }
+                disclosure_inner(mut v, "section", item.label, item.icon, is_expanded, false, false, surface_card, row_radii, t, row, send(.Toggle { index: i }), { mut v =>
+                    rove_axis(mut v, parent, items, i, true, disclosure_trigger_id) { nav => send(.Focus { nav }) }
+                }) { mut v =>
+                    v.text_box("detail", item.detail, .Fill, .Hug, detail)
+                }
+            }
+        }
+    }
+}

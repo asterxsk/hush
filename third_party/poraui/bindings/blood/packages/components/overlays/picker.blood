@@ -1,0 +1,392 @@
+/// Searchable menus. Selection, projection and keyboard traversal are shared with ListBox.
+namespace poraui
+
+/// Events from a select, command palette, dropdown or editable picker.
+pub enum PickerEvent {
+    /// Open at an exact trigger and first row. The scroll offset defaults to zero.
+    Open { trigger: ui.Id, first: ui.Id, offset: f32 = 0.0, active: Option<u64> = .None }
+    /// Close and restore the trigger.
+    Close
+    /// Close without restoring keyboard focus (pointer dismissals).
+    Dismiss
+    /// Distinguish user focus from focus returned after a close.
+    FieldFocus { trigger: ui.Id }
+    /// The editable trigger lost focus.
+    FieldBlur
+    /// Replace the search query.
+    Query { value: str, trigger: ui.Id = ui.Id.none() }
+    /// Focus, scroll, sort or activate a row.
+    List { event: ListEvent }
+}
+
+/// Persistent picker state. Keep one instance per control.
+pub struct PickerState {
+    /// Original items, visible projection and selection.
+    pub data: Collection
+    /// Panel visibility and focus restoration.
+    pub overlay: OverlayState = OverlayState {}
+    priv editing: bool = false
+    priv returning: bool = false
+    priv opened_by_key: bool = true
+}
+
+/// Create a single-select picker with replace-on-activation behavior.
+pub fn PickerState.new(move items: Vec<Item>) -> PickerState {
+    let data = Collection.new(move items, .Single)
+    data.behavior = .Replace
+    PickerState { data: move data }
+}
+
+/// Apply a menu event and return the activated source index, including repeated activation.
+pub fn PickerState.apply<Msg>(mut state: PickerState, event: PickerEvent, mut cmds: ui.Cmds<Msg>) -> Option<u64> {
+    match event {
+        .Open { trigger, first, offset, active } => {
+            state.data.current = if active is .Some(i) && is_visible_enabled(state.data, i) { .Some(i) } else { .None }
+            if offset.is_finite() { state.data.offset = std.f32.max(0.0, offset) }
+            state.opened_by_key = !first.is_none()
+            state.overlay.show(trigger, first, mut cmds)
+        }
+        .FieldFocus(trigger) => {
+            state.editing = true
+            if !state.returning && !state.overlay.open {
+                state.opened_by_key = false
+                state.overlay.show(trigger, ui.Id.none(), mut cmds)
+            }
+            state.returning = false
+        }
+        .FieldBlur => {
+            state.editing = false
+            state.returning = false
+        }
+        .Close => {
+            state.returning = state.overlay.open && !state.editing && state.opened_by_key
+            if state.opened_by_key { state.overlay.dismiss(mut cmds) }
+            else { state.overlay.dismiss_quiet(mut cmds) }
+            state.opened_by_key = true
+            state.data.current = .None
+            state.data.focus_row = .None
+            state.data.search("")
+        }
+        .Dismiss => {
+            state.returning = false
+            state.opened_by_key = true
+            state.overlay.dismiss_quiet(mut cmds)
+            state.data.current = .None
+            state.data.focus_row = .None
+            state.data.search("")
+        }
+        .Query { value, trigger } => {
+            if !state.overlay.open {
+                state.opened_by_key = true
+                state.overlay.show(trigger, ui.Id.none(), mut cmds)
+            }
+            state.data.search(value)
+            state.overlay.open = true
+        }
+        .List(row_event) => {
+            if !state.overlay.open { return .None }
+            if row_event is .Pick(index) {
+                if !is_visible_enabled(state.data, index) { return .None }
+                let _ = state.data.apply(row_event, mut cmds)
+                if state.data.mode != .Multiple {
+                    state.returning = !state.editing && state.opened_by_key
+                    if state.opened_by_key { state.overlay.dismiss(mut cmds) }
+                    else { state.overlay.dismiss_quiet(mut cmds) }
+                    state.opened_by_key = true
+                    state.data.current = .None
+                    state.data.focus_row = .None
+                    state.data.search("")
+                }
+                return .Some(index)
+            }
+            let _ = state.data.apply(row_event, mut cmds)
+        }
+    }
+    .None
+}
+
+/// Menu geometry. Pass an anchor in a root stack to enable collision correction and an outside scrim.
+@derive(Copy)
+pub struct Picker {
+    /// Command palette backdrop, default Opaque.
+    pub backdrop: Backdrop = .Opaque
+    /// Position relative to a full-size parent stack, absent for an inline trigger.
+    pub anchor: Option<ui.Rect> = .None
+    /// Width of the trigger, default 256 points.
+    pub width: f32 = 256.0
+    /// Optional floating menu width. Zero matches the trigger (or at least 220 points for Dropdown).
+    pub menu_width: f32 = 0.0
+    /// Maximum visible options, default five.
+    pub rows: u64 = 5
+    /// Fixed row stride, default 40 points.
+    pub row_height: f32 = 40.0
+    /// Disable opening and editing, off by default.
+    pub disabled: bool = false
+    /// Announce invalidity, off by default.
+    pub invalid: bool = false
+    /// Optional caller-supplied revision for retained menu content.
+    pub revision: Option<u64> = .None
+}
+
+@derive(Copy, Eq)
+priv enum PickerKind { Dropdown, Select, Combo, Autocomplete }
+
+priv fn open_edge(c: Collection, target: ui.Id, parent: ui.Id, p: Projection, position: Option<u64>) -> PickerEvent {
+    if position is .Some(i) {
+        return .Open { trigger: target, first: parent.index(c.visible[i]), offset: reveal(p, i), active: .Some(c.visible[i]) }
+    }
+    .Open { trigger: target, first: ui.Id.none() }
+}
+
+priv fn picker_keys<Msg>(mut v: ui.View<Msg>, s: PickerState, target: ui.Id, rows: ui.Id, p: Projection, send: (move PickerEvent) -> Msg) {
+    let c = s.data
+    v.on_key(.Down, ui.Mods {}, send(open_edge(c, target, rows, p, c.first_enabled)))
+    v.on_key(.Up, ui.Mods {}, send(open_edge(c, target, rows, p, c.last_enabled)))
+    if s.overlay.open {
+        v.on_key(.Escape, ui.Mods {}, send(.Close))
+        let active: Option<u64> = if c.current is .Some(i) && is_visible_enabled(c, i) { .Some(i) }
+            else if c.first_enabled is .Some(i) { .Some(c.visible[i]) }
+            else { .None }
+        if active is .Some(index) { v.on_key(.Enter, ui.Mods {}, send(.List(.Pick(index)))) }
+    }
+}
+
+priv fn picker_field<Msg: std.Storable>(
+    mut v: ui.View<Msg>, label: str, kind: PickerKind, s: PickerState, t: poraui.theme.Theme, spec: Picker, anchor_h: f32, rows: ui.Id, send: (move PickerEvent) -> Msg
+) {
+    let root = v.scope_id()
+    let trigger = root.child("action")
+    let expanded = s.overlay.open && !spec.disabled
+    let edit = kind == .Combo || kind == .Autocomplete
+    let p = project(s.data, ListBox { rows: spec.rows, row_height: spec.row_height })
+    let rtl = v.rtl()
+    let align_text: ui.TextAlign = if rtl { .Right } else { .Left }
+    let icon_opacity = opacity(t, spec.disabled)
+    if edit {
+        let config = Input { disabled: spec.disabled, invalid: spec.invalid }
+        let base = input_style(t, config)
+        let value = if expanded { s.data.query() } else { s.data.label("") }
+        if kind == .Combo {
+            // Render the field chrome full width, then keep the editable leaf clear of the 28pt chevron button in both LTR and RTL.
+            let chrome_style = ui.Style { inherit_hover: !spec.disabled, ..base }
+            v.rect("chrome", ui.Box { w: .Fill, h: .Fill, style: v.style(chrome_style) })
+            v.decorative()
+            let input_w = std.f32.max(1.0, spec.width - 32.0)
+            let inner_style = ui.Style {
+                color: .Some(ink(t.field_foreground)), caret_ink: .Some(ink(t.accent)), font: base.font
+                bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear())
+                border: .None, border_w: 0.0, hover_border: .None, pressed_border: .None
+                shadow_alpha: 0.0, shadow_blur: 0.0, shadow_dy: 0.0
+                pad: ui.Insets { left: 12.0, right: 4.0 }, text_align: .Some(align_text), text_trim: .Cap
+                opacity: icon_opacity
+            }
+            let inner_config = Input { width: .Fixed(input_w), disabled: spec.disabled, invalid: spec.invalid }
+            field_leaf_ex(mut v, "action", label, value, inner_style, inner_config, ui.Id.none(), ink(t.field_placeholder)) { move raw => send(.Query { value: move raw, trigger }) }
+        } else {
+            let style = ui.Style {
+                pad: ui.Insets { left: 36.0, right: 12.0 }, text_align: .Some(align_text), text_trim: .Cap, ..base
+            }
+            field_leaf_ex(mut v, "action", label, value, style, config, ui.Id.none(), ink(t.field_placeholder)) { move raw => send(.Query { value: move raw, trigger }) }
+        }
+        if !spec.disabled {
+            v.on_input { move e =>
+                if e.kind is .Focus { return .Send(send(.FieldFocus(trigger))) }
+                if e.kind is .Blur { return .Send(send(.FieldBlur)) }
+                .Pass
+            }
+        }
+    } else if kind == .Dropdown {
+        let click_press = if expanded { PickerEvent.Dismiss } else { PickerEvent.Open { trigger, first: ui.Id.none() } }
+        let pill = ui.Style {
+            focus_for: trigger
+            font: font(control_font(t, .Md), ui.FACE_MEDIUM)
+            color: .Some(ink(t.foreground))
+            bg: .Some(ink(t.default))
+            hover_bg: .Some(ink(if spec.disabled { t.default } else { t.hover(.Default) }))
+            pressed_bg: .Some(ink(if spec.disabled { t.default } else { t.pressed(.Default) }))
+            corners: .Capsule, radius: anchor_h * 0.5
+            pad: ui.Insets { left: 16.0, right: 36.0 }
+            text_align: .Some(align_text), text_trim: .Cap
+            opacity: icon_opacity
+            transition: .Curve(motion.SWIFT.enter)
+        }
+        v.button_box("action", label, .Fill, .Fill, v.style(pill), send(move click_press))
+        if !spec.disabled {
+            v.on_key(.Space, ui.Mods {}, send(if expanded { PickerEvent.Close } else { open_edge(s.data, trigger, rows, p, s.data.first_enabled) }))
+            if !expanded { v.on_key(.Enter, ui.Mods {}, send(open_edge(s.data, trigger, rows, p, s.data.first_enabled))) }
+        }
+    } else {
+        let config = Input { disabled: spec.disabled, invalid: spec.invalid }
+        let base = input_style(t, config)
+        let style = ui.Style { focus_for: trigger, pad: ui.Insets { left: 12.0, right: 36.0 }, text_align: .Some(align_text), text_trim: .Cap, ..base }
+        let text: view str = s.data.label(label)
+        let empty = s.data.selected.len() == 0
+        let click_press = if expanded { PickerEvent.Dismiss } else { PickerEvent.Open { trigger, first: ui.Id.none() } }
+        let select_style = if empty { ui.Style { color: .Some(ink(t.field_placeholder)), ..style } } else { style }
+        v.button_box("action", text, .Fill, .Fill, v.style(select_style), send(move click_press))
+        if !spec.disabled {
+            v.on_key(.Space, ui.Mods {}, send(if expanded { PickerEvent.Close } else { open_edge(s.data, trigger, rows, p, s.data.first_enabled) }))
+            if !expanded { v.on_key(.Enter, ui.Mods {}, send(open_edge(s.data, trigger, rows, p, s.data.first_enabled))) }
+        }
+    }
+    // Tag editable pickers with SELECTABLE so hosts can expose role="combobox" and
+    // aria-expanded="false" while closed without corrupting the IME editing buffer in value.
+    let flags = field_flags(spec.disabled, spec.invalid)
+        | (if expanded { ui.EXPANDED } else { 0u8 })
+        | (if edit { ui.SELECTABLE } else { 0u8 })
+    if edit {
+        // The text field value is also the platform IME's editing buffer.
+        v.describe(flags, if expanded { s.data.query() } else { s.data.label("") })
+    } else {
+        v.describe(flags, if spec.invalid { "Invalid" } else if expanded { "Expanded" } else { "Collapsed" })
+    }
+    if !spec.disabled { picker_keys(mut v, s, trigger, rows, p, send) }
+    if kind == .Combo {
+        let spin = v.spring("chevron", if expanded { 180.0 } else { 0.0 }, motion.SWIFT)
+        let toggle_side = std.f32.min(28.0, anchor_h - 4.0)
+        let toggle_id = root.child("icon").child("mark").child("toggle")
+        let toggle_bg = ui.Style {
+            corners: .Capsule, pad: ui.Insets.all(0.0), bg: .Some(ui.Color.clear()), color: .Some(ui.Color.clear())
+            hover_bg: if spec.disabled { .None } else { .Some(ink(for_blend(t.default, t.field))) }
+            pressed_bg: if spec.disabled { .None } else { .Some(ink(for_blend(t.hover(.Default), t.field))) }
+            opacity: icon_opacity, focus_for: if spec.disabled { ui.Id.none() } else { toggle_id }
+            transition: .Curve(motion.SNAP.enter)
+        }
+        let toggle_pad = if rtl { ui.Insets { left: 4.0 } } else { ui.Insets { right: 4.0 } }
+        v.row("icon", ui.Box { h: .Fill, justify: .End, align: .Center, pad: toggle_pad }) { mut v =>
+            v.stack("mark", ui.Box { w: .Fixed(toggle_side), h: .Fixed(toggle_side) }) { mut v =>
+                if !spec.disabled {
+                    let click_toggle = if expanded { PickerEvent.Dismiss } else { PickerEvent.Open { trigger, first: ui.Id.none() } }
+                    v.button_box("toggle", if expanded { "Close options" } else { "Open options" }, .Fill, .Fill, v.style(toggle_bg), send(move click_toggle))
+                    v.on_key(.Enter, ui.Mods {}, send(if expanded { PickerEvent.Close } else { open_edge(s.data, trigger, rows, p, s.data.first_enabled) }))
+                    v.on_key(.Space, ui.Mods {}, send(if expanded { PickerEvent.Close } else { open_edge(s.data, trigger, rows, p, s.data.first_enabled) }))
+                    v.describe(if expanded { ui.EXPANDED } else { 0u8 }, if expanded { "Expanded" } else { "Collapsed" })
+                }
+                v.row("glyph_wrap", ui.Box { h: .Fill, justify: .Center, align: .Center, style: v.style(ui.Style { opacity: icon_opacity }) }) { mut v =>
+                    v.decorative()
+                    pora_icon_rotated(mut v, "glyph", .ChevronDown, 16.0, t.muted, spin, "")
+                }
+            }
+        }
+    } else if kind == .Autocomplete {
+        v.row("icon", ui.Box { h: .Fill, justify: .Start, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: v.style(ui.Style { opacity: icon_opacity }) }) { mut v =>
+            v.decorative()
+            pora_icon(mut v, "mark", .Search, 16.0, t.field_placeholder, "")
+        }
+    } else {
+        v.row("icon", ui.Box { h: .Fill, justify: .End, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: v.style(ui.Style { opacity: icon_opacity }) }) { mut v =>
+            v.decorative()
+            let spin = v.spring("chevron", if expanded { 180.0 } else { 0.0 }, motion.SWIFT)
+            v.row("mark", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), justify: .Center, align: .Center }) { mut v =>
+                pora_icon_rotated(mut v, "glyph", .ChevronDown, 16.0, t.muted, spin, "")
+            }
+        }
+    }
+}
+
+priv fn picker_control<Msg: std.Clone + std.Storable>(
+    mut v: ui.View<Msg>, key: str, label: str, kind: PickerKind, state: PickerState, t: poraui.theme.Theme, spec: Picker, send: (move PickerEvent) -> Msg
+) {
+    let open = state.overlay.open && !spec.disabled
+    let root = spec.anchor.is_some()
+    let anchor = spec.anchor ?? ui.Rect.new(0.0, 0.0, spec.width, 36.0)
+    let local = ui.Box { w: .Fixed(spec.width), h: .Fixed(anchor.h) }
+    let opts = ListBox { rows: spec.rows, row_height: spec.row_height, surface: false, revision: spec.revision }
+    let menu_pad: f32 = 8.0
+    let height = project(state.data, opts).height + menu_pad * 2.0
+    let panel_w = if spec.menu_width.is_finite() && spec.menu_width > 0.0 { spec.menu_width }
+        else if kind == .Dropdown { std.f32.max(spec.width, 220.0) }
+        else { spec.width }
+    let position = Popover { anchor, width: panel_w, height, padding: menu_pad }
+    let panel = if root { position.resolve(ui.Size { w: v.width(), h: v.height() }, v.rtl()) }
+        else { ui.Rect.new(0.0, anchor.h + 6.0, panel_w, height) }
+    let style = ui.Style { overlay: root && open, blocks_input: root && open }
+    let base = if root { ui.Box { h: .Fill, style: v.style(style) } } else { local }
+    v.stack(key, base) { mut v =>
+        let rows = v.scope_id().child("place").child("panel").child("menu").child("rows")
+        let outside = if root && open { dismiss_target(mut v, "outside", "Dismiss menu", send(.Dismiss)) }
+            else { ui.Id.none() }
+        v.col("field", ui.Box { w: .Fixed(anchor.x + spec.width), pad: ui.Insets { top: anchor.y, left: anchor.x } }) { mut v =>
+            v.stack("control", local) { mut v => picker_field(mut v, label, kind, state, t, spec, anchor.h, rows, send) }
+        }
+        if open {
+            v.key(.Escape, ui.Mods {}, send(.Close))
+            let enter = layer_motion(motion.SWIFT, anchor_enter_dy(panel, anchor))
+            v.col("place", ui.Box { w: .Fixed(panel.x + panel.w), pad: ui.Insets { left: panel.x, top: panel.y }, style: v.style(enter) }) { mut v =>
+                let panel_style = floating(t, t.capped(t.radius * 3.0), motion.SWIFT, true).with_focus_for(outside)
+                v.col("panel", ui.Box { w: .Fixed(panel.w), pad: ui.Insets.all(menu_pad), style: v.style(panel_style) }) { mut v =>
+                    list_box(mut v, "menu", state.data, t, opts) { e => send(.List(e)) }
+                }
+            }
+        }
+    }
+}
+
+/// Single or multiple select using the persistent collection and a controlled disclosure.
+pub fn select<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, label: str, s: PickerState, t: poraui.theme.Theme, spec: Picker, send: (move PickerEvent) -> Msg) {
+    picker_control(mut v, key, label, .Select, s, t, spec, send)
+}
+
+/// Action menu. Activation leaves the trigger label unchanged.
+pub fn dropdown<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, label: str, s: PickerState, t: poraui.theme.Theme, spec: Picker, send: (move PickerEvent) -> Msg) {
+    picker_control(mut v, key, label, .Dropdown, s, t, spec, send)
+}
+
+/// Editable select with a persistent query, selection and native keyboard routing.
+pub fn combo_box<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, label: str, s: PickerState, t: poraui.theme.Theme, spec: Picker, send: (move PickerEvent) -> Msg) {
+    picker_control(mut v, key, label, .Combo, s, t, spec, send)
+}
+
+/// Search suggestions using a once-folded Unicode pattern.
+pub fn autocomplete<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, label: str, s: PickerState, t: poraui.theme.Theme, spec: Picker, send: (move PickerEvent) -> Msg) {
+    picker_control(mut v, key, label, .Autocomplete, s, t, spec, send)
+}
+
+/// Resolve the initial text-field focus target for an instance of command_palette.
+pub fn command_query_id(palette: ui.Id) -> ui.Id {
+    palette.child("place").child("panel").child("search").child("query")
+}
+
+/// Modal command search with an editable query, section headings and roving result focus.
+pub fn command_palette<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, s: PickerState, t: poraui.theme.Theme, spec: Picker, send: (move PickerEvent) -> Msg) {
+    if !s.overlay.open || spec.disabled { return }
+    let panel = Panel { backdrop: spec.backdrop, width: spec.width, padding: 8.0, gap: 0.0, close_button: false }
+    let top_inset = std.f32.min(72.0, std.f32.max(0.0, v.height() - 120.0))
+    dialog_layer(mut v, key, "", t, panel, .None, .None, true, top_inset, send(.Close)) { mut v =>
+        let root = v.scope_id()
+        let field = root.child("search").child("query")
+        let available = std.f32.max(1.0, v.height() - top_inset - 86.0)
+        let stride = if spec.row_height.is_finite() { std.f32.clamp(spec.row_height, 24.0, 256.0) } else { 40.0 }
+        let count = std.num.max(1u64, std.num.min(spec.rows, (available / stride).to_u64()))
+        let list = ListBox { rows: count, row_height: stride, revision: spec.revision, checkmarks: false, surface: false, highlight_active: true }
+        let search_bg = for_blend(t.fill, t.surface)
+        let search_hover = for_blend(t.fill_hover, t.surface)
+        let search_border = for_blend(t.surface_ring(), search_bg)
+        let search_style = ui.Style {
+            bg: .Some(ink(search_bg)), hover_bg: .Some(ink(search_hover))
+            border: .Some(ink(search_border)), border_w: t.border_width
+            radius: t.capped(t.radius * 2.0)
+            transition: .Curve(motion.SNAP.enter)
+        }
+        v.row("search", ui.Box { h: .Fixed(40.0), gap: 10.0, pad: ui.Insets { left: 12.0, right: 8.0 }, align: .Center, style: v.style(search_style) }) { mut v =>
+            pora_icon(mut v, "icon", .Search, 16.0, t.muted, "")
+            let style = ui.Style { color: .Some(ink(t.foreground)), caret_ink: .Some(ink(t.accent)), bg: .Some(ui.Color.clear()), font: font(t.font_md, ui.FACE_REGULAR), pad: ui.Insets.all(0.0) }
+            field_leaf_ex(mut v, "query", "Type a command or search…", s.data.query(), style, Input {}, ui.Id.none(), ink(t.field_placeholder)) { move raw => send(.Query { value: move raw, trigger: field }) }
+            picker_keys(mut v, s, field, root.child("results").child("rows"), project(s.data, list), send)
+            let esc_id = v.scope_id().child("escape")
+            let esc_style = ui.Style {
+                bg: .Some(ink(t.surface)), hover_bg: .Some(ink(t.hover(.Default))), pressed_bg: .Some(ink(t.pressed(.Default)))
+                border: .Some(ink(t.border)), border_w: t.border_width
+                color: .Some(ink(t.muted)), font: font(t.font_xs, ui.FACE_MEDIUM), radius: t.radius
+                pad: ui.Insets.xy(8.0, 0.0), text_align: .Some(.Center), text_trim: .Cap
+                focus_for: esc_id, transition: .Curve(motion.SWIFT.enter)
+            }
+            v.button_box("escape", "Esc", .Hug, .Fixed(24.0), v.style(esc_style), send(.Close))
+            v.describe(0, "Close command palette")
+        }
+        v.spacer("search-gap", .Hug, .Fixed(8.0))
+        separator(mut v, "divider", .Horizontal, t)
+        v.spacer("results-gap", .Hug, .Fixed(4.0))
+        list_box(mut v, "results", s.data, t, list) { e => send(.List(e)) }
+    }
+}

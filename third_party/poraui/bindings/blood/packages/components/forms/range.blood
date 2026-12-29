@@ -1,0 +1,165 @@
+/// Range controls share normalized value mapping, accessible names and spring timing.
+namespace poraui
+
+/// Horizontal slider behavior and geometry, expressed in application units.
+@derive(Copy)
+pub struct Slider {
+    /// Optional visual preview, default Rest uses native interaction.
+    pub preview: poraui.core.Interaction = .Rest
+    /// Minimum, default 0.
+    pub min: f32 = 0.0
+    /// Maximum, default 100.
+    pub max: f32 = 100.0
+    /// Increment from the minimum. Zero enables continuous motion.
+    pub step: f32 = 1.0
+    /// Logical width, default 256 points.
+    pub width: f32 = 256.0
+    /// Active fill, default Accent.
+    pub color: poraui.core.Color = .Accent
+    /// Disable drag and keyboard actions, off by default.
+    pub disabled: bool = false
+    /// Show label and numeric value above the track, enabled by default.
+    pub show_label: bool = true
+}
+
+priv fn range_spec(spec: Slider) -> ui.kit.SliderSpec {
+    ui.kit.SliderSpec { min: spec.min, max: spec.max, step: spec.step, width: spec.width, disabled: spec.disabled }
+}
+
+priv fn value_header<Msg>(mut v: ui.View<Msg>, label: str, display: str, t: poraui.theme.Theme) {
+    v.row("header", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        caption(mut v, "name", label, t.foreground, t.font_sm, ui.FACE_MEDIUM)
+        v.spacer("gap", .Fill, .Hug)
+        caption(mut v, "value", display, t.foreground, t.font_sm, ui.FACE_MEDIUM)
+    }
+}
+
+priv fn slider_keys<Msg>(mut v: ui.View<Msg>, value: f32, range: ui.kit.SliderSpec, send: (f32) -> Msg) {
+    let rtl = v.rtl()
+    let down = ui.kit.slider_step_by(value, -1, range)
+    let up = ui.kit.slider_step_by(value, 1, range)
+    v.on_key(if rtl { .Right } else { .Left }, ui.Mods {}, send(down))
+    v.on_key(.Down, ui.Mods {}, send(down))
+    v.on_key(if rtl { .Left } else { .Right }, ui.Mods {}, send(up))
+    v.on_key(.Up, ui.Mods {}, send(up))
+    v.on_key(.PageDown, ui.Mods {}, send(ui.kit.slider_step_by(value, -10, range)))
+    v.on_key(.PageUp, ui.Mods {}, send(ui.kit.slider_step_by(value, 10, range)))
+    v.on_key(.Home, ui.Mods {}, send(ui.kit.slider_from_ratio(0.0, range)))
+    v.on_key(.End, ui.Mods {}, send(ui.kit.slider_from_ratio(1.0, range)))
+}
+
+priv fn track_action<Msg>(mut v: ui.View<Msg>, label: str, display: str, value: f32, range: ui.kit.SliderSpec, thumb: f32, send: (f32) -> Msg) {
+    let style = ui.Style { color: .Some(ui.Color.clear()), bg: .Some(ui.Color.clear()), pad: ui.Insets.all(0.0), text_trim: .Cap }
+    v.button_box("action", label, .Fill, .Fill, v.style(style), send(ui.kit.slider_step_by(value, 1, range)))
+    v.describe(disabled_flag(range.disabled), display)
+    if !range.disabled {
+        let rtl = v.rtl()
+        v.on_drag { ev =>
+            if ev.kind == .Cancel { return .None }
+            let ratio = poraui.core.unit((ev.x - ev.rect.x - thumb * 0.5) / std.f32.max(1.0, ev.rect.w - thumb))
+            let next = ui.kit.slider_from_ratio(if rtl { 1.0 - ratio } else { ratio }, range)
+            if next == value { .None } else { .Some(send(next)) }
+        }
+        slider_keys(mut v, value, range, send)
+    }
+}
+
+/// Controlled slider with pointer capture, Home, End, page steps and RTL-aware arrow keys.
+pub fn slider<Msg>(mut v: ui.View<Msg>, key: str, label: str, value: f32, t: poraui.theme.Theme, spec: Slider, send: (f32) -> Msg) {
+    let w = std.f32.max(32.0, spec.width)
+    let range = range_spec(spec)
+    let amount = ui.kit.slider_snap(value, range)
+    let display = decimal_label(amount)
+    let color = range_fill(t, spec.color)
+    v.col(key, ui.Box { w: .Fixed(w), gap: 6.0, style: v.style(ui.Style { opacity: opacity(t, spec.disabled) }) }) { mut v =>
+        if spec.show_label { value_header(mut v, label, display, t) }
+        let x = poraui.core.unit(v.spring("amount", ui.kit.slider_ratio(amount, range), motion.SETTLE)) * (w - 24.0)
+        v.stack("slider", ui.Box { h: .Fixed(24.0) }) { mut v =>
+            let owner = v.scope_id().child("action")
+            let hovered = !spec.disabled && v.is_hovered(owner)
+            let target_scale: f32 = if spec.disabled || !continuous(v) { 1.0 }
+                else if spec.preview == .Pressed { 0.90 }
+                else if spec.preview == .Hover || hovered { 1.05 }
+                else { 1.0 }
+            let scale = v.spring("thumb_scale", target_scale, motion.SNAP)
+            track_action(mut v, label, display, amount, range, 24.0, send)
+            v.row("rail", ui.Box { h: .Fill, align: .Center }) { mut v =>
+                v.decorative()
+                v.row("track", ui.Box { h: .Fixed(16.0), style: v.style(rounded(poraui.core.mix_oklab(t.default, t.foreground, 0.06))) }) { mut v =>
+                    v.rect("fill", ui.Box { w: .Fixed(x + 12.0), h: .Fill, style: v.style(rounded(color)) })
+                }
+            }
+            v.row("handle", ui.Box { h: .Fill, align: .Center }) { mut v =>
+                v.decorative()
+                v.spacer("offset", .Fixed(x), .Hug)
+                let white = poraui.core.rgba32(0xffffffff)
+                let edge = if spec.preview == .Pressed && !spec.disabled { poraui.core.mix_oklab(color, poraui.core.RgbaColor {}, 0.24) }
+                    else if !spec.disabled && (spec.preview == .Hover || hovered) { poraui.core.mix_oklab(color, white, 0.14) }
+                    else { color }
+                let style = ui.Style {
+                    focus_for: owner, corners: .Capsule, bg: .Some(ink(white)), scale
+                    shadow_alpha: 0.16, shadow_dy: 1.0, shadow_blur: 3.0
+                    border: .Some(ink(edge)), border_w: 2.0
+                }
+                v.rect("thumb", ui.Box { w: .Fixed(24.0), h: .Fixed(16.0), style: v.style(style) })
+            }
+            if spec.preview == .Focus {
+                v.row("ring", ui.Box { h: .Fill, align: .Center }) { mut v =>
+                    v.decorative()
+                    let pad_x = std.f32.min(x, 3.0)
+                    v.spacer("lead", .Fixed(x - pad_x), .Hug)
+                    let ring = ui.Style { corners: .Capsule, border: .Some(ink(t.focus)), border_w: 1.5 }
+                    v.rect("outline", ui.Box { w: .Fixed(24.0 + pad_x * 2.0), h: .Fixed(22.0), style: v.style(ring) })
+                }
+            }
+        }
+    }
+}
+
+/// Progress and meter presentation.
+@derive(Copy)
+pub struct Progress {
+    /// Track width in points, default 256.
+    pub width: f32 = 256.0
+    /// Track height, default 8 points.
+    pub height: f32 = 8.0
+    /// Filled portion, default Accent.
+    pub color: poraui.core.Color = .Accent
+    /// Show a percentage beside the label, enabled by default.
+    pub show_value: bool = true
+    /// Dim the indicator and mark it disabled for assistive technology. Default false.
+    pub disabled: bool = false
+}
+
+/// Determinate or indeterminate progress. None requests a travelling highlight.
+pub fn progress_bar<Msg>(mut v: ui.View<Msg>, key: str, label: str, value: Option<f32>, t: poraui.theme.Theme, spec: Progress) {
+    let w = std.f32.max(8.0, spec.width)
+    let h = std.f32.clamp(spec.height, 1.0, w)
+    let color = range_fill(t, spec.color)
+    let amount = poraui.core.unit(value ?? 0.0)
+    let display = if value.is_none() { "Busy" } else { "${std.f32.round(amount * 100.0).to_u64()}%" }
+    v.col(key, ui.Box { w: .Fixed(w), gap: 4.0, style: v.style(ui.Style { opacity: opacity(t, spec.disabled) }) }) { mut v =>
+        if !label.is_empty() { value_header(mut v, label, if spec.show_value { display } else { "" }, t) }
+        let bar = ui.Style { clip_children: true, ..rounded(t.default) }
+        v.row("track", ui.Box { h: .Fixed(h), style: v.style(bar) }) { mut v =>
+            if value.is_some() {
+                let fraction = poraui.core.unit(v.spring("amount", amount, motion.SETTLE))
+                v.rect("fill", ui.Box { w: .Fixed(fraction * w), h: .Fill, style: v.style(rounded(color)) })
+            } else {
+                let rtl = v.rtl()
+                let drift: ui.canvas.Drift = if continuous(v) { .Slide(1500000000) } else { .Still }
+                v.canvas("progress", ui.Size { w, h }) { mut ctx, _ =>
+                    let a = ui.canvas.Pt.new(if rtl { w } else { 0.0 }, h * 0.5)
+                    let b = ui.canvas.Pt.new(if rtl { 0.0 } else { w }, h * 0.5)
+                    ctx.line(a, b, ui.canvas.StrokeStyle { width: h, ink: ink(color), s1: 0.40, caps: ui.CAP_ROUND, drift })
+                }
+            }
+        }
+    }
+    v.describe(ui.READ_ONLY | disabled_flag(spec.disabled), display)
+}
+
+/// Read-only normalized gauge for a bounded quantity.
+pub fn meter<Msg>(mut v: ui.View<Msg>, key: str, label: str, value: f32, t: poraui.theme.Theme, spec: Progress) {
+    progress_bar(mut v, key, label, .Some(value), t, spec)
+}

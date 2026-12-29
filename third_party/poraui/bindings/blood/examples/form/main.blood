@@ -1,0 +1,154 @@
+/// A local workspace signup flow. Validation and reset stay in the model.
+namespace form
+
+@derive(Copy)
+priv enum Field { Name, Email, Address }
+
+priv enum Msg {
+    Edit { field: Field, value: str }
+    Plan { nav: poraui.Navigation }
+    Terms
+    Updates
+    Submit
+    Reset
+}
+
+priv struct Model {
+    theme: poraui.theme.Theme
+    name: str = ""
+    email: str = ""
+    address: str = ""
+    plans: Vec<poraui.Item>
+    plan: u64 = 0
+    accepted: bool = false
+    updates: bool = true
+    submitted: bool = false
+    errors: poraui.core.ValidationErrors
+}
+
+priv fn validate(mut s: Model) {
+    s.errors = poraui.core.ValidationErrors.new()
+    if s.name.trim().is_empty() { s.errors.set("name", "Enter your full name.") }
+    let parts = s.email.trim().split("@")
+    if parts.len() != 2 || parts[0].is_empty() || !parts[1].contains(".") || parts[1].starts_with(".") || parts[1].ends_with(".") || s.email.contains(" ") {
+        s.errors.set("email", "Enter your work email address.")
+    }
+    let valid = !s.address.is_empty() && s.address.len() <= 63 && !s.address.starts_with("-") && !s.address.ends_with("-")
+    for ch in s.address.chars() {
+        if !(ch >= 97 && ch <= 122) && !(ch >= 48 && ch <= 57) && ch != 45 { valid = false }
+    }
+    if !valid { s.errors.set("address", "Use lowercase letters, digits and internal hyphens.") }
+    if !s.accepted { s.errors.set("terms", "Accept the terms to continue.") }
+    s.submitted = s.errors.is_empty()
+}
+
+priv fn create(dark: bool, scene: str, accent: poraui.theme.Preset) -> Model {
+    let s = Model {
+        theme: poraui.theme.Theme.skin(if dark { .Dark } else { .Light }, accent)
+        plans: [poraui.Item { key: "starter", label: "Starter", detail: "For personal projects and prototypes" },
+            poraui.Item { key: "team", label: "Team", detail: "Shared design tokens and review workflows" }]
+        errors: poraui.core.ValidationErrors.new()
+    }
+    if scene == "filled" || scene == "submitted" {
+        s.name = "Ada Lovelace"
+        s.email = "ada@example.com"
+        s.address = "analytical-engine"
+        s.accepted = true
+        s.plan = 1
+    }
+    if scene == "submitted" || scene == "error" { validate(mut s) }
+    move s
+}
+
+priv fn error(mut v: ui.View<Msg>, s: Model, key: str) {
+    if s.errors.get(key) is .Some(errors) { poraui.field_error(mut v, "error", errors[0], s.theme) }
+}
+
+priv fn fields(s: Model, mut v: ui.View<Msg>) {
+    let t = s.theme
+    poraui.field(mut v, "name", "Full name", true, t) { mut v =>
+        let config = poraui.Input { secondary: true, invalid: s.errors.get("name").is_some() }
+        poraui.input(mut v, "input", "Full name", s.name, t, config) { move value => .Edit { field: .Name, value: move value } }
+        error(mut v, s, "name")
+    }
+    poraui.field(mut v, "email", "Work email", true, t) { mut v =>
+        let config = poraui.Input { secondary: true, invalid: s.errors.get("email").is_some() }
+        poraui.input(mut v, "input", "ada@example.com", s.email, t, config) { move value => .Edit { field: .Email, value: move value } }
+        error(mut v, s, "email")
+    }
+    poraui.field(mut v, "workspace", "Workspace URL", true, t) { mut v =>
+        let config = poraui.Input { secondary: true, invalid: s.errors.get("address").is_some() }
+        let affixes = poraui.Affixes { prefix: "https://", suffix: ".porabuild.com" }
+        poraui.input_group(mut v, "input", "studio", s.address, affixes, t, config) { move value => .Edit { field: .Address, value: move value } }
+        error(mut v, s, "address")
+    }
+    poraui.field(mut v, "plan", "Plan", false, t) { mut v =>
+        poraui.radio_group(mut v, "options", s.plans.view_of(), s.plan, t, poraui.Choice {}) { nav => .Plan(nav) }
+    }
+    let invalid = s.errors.get("terms").is_some()
+    v.col("agreement", ui.Box { gap: 4.0 }) { mut v =>
+        poraui.checkbox(mut v, "terms", "I agree to the terms of service", s.accepted, t, poraui.Choice { invalid }, .Terms)
+        error(mut v, s, "terms")
+    }
+    poraui.switch(mut v, "updates", "Product updates", s.updates, t, poraui.Choice { color: .Success }, .Updates)
+}
+
+impl ui.App<Msg> for Model {
+    fn draw(s: Model, mut v: ui.View<Msg>) {
+        let t = s.theme
+        let width = std.f32.clamp(v.width() - 48.0, 246.0, 460.0)
+        let height = v.height()
+        v.scroll("scroll", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(poraui.ink(t.background)) }) }) { mut v =>
+            v.col("page", ui.Box { min_h: height, align: .Center, justify: .Center, pad: ui.Insets.all(20.0) }) { mut v =>
+                poraui.card(mut v, "workspace", t, poraui.Card { width: .Fixed(width), padding: 22.0, gap: 14.0 }) { mut v =>
+                    poraui.card_header(mut v) { mut v =>
+                        poraui.heading(mut v, "title", "Create a workspace", t, .H2)
+                        poraui.card_description(mut v, "Configure your team and choose a plan.", t)
+                    }
+                    if s.submitted {
+                        let message = poraui.Alert { title: "Workspace ready", description: "This example keeps your data in memory.", color: .Success }
+                        poraui.alert(mut v, "submitted", t, message, .None)
+                    }
+                    if !s.errors.is_empty() {
+                        poraui.alert(mut v, "invalid", t, poraui.Alert { title: "Check the highlighted fields", color: .Danger }, .None)
+                    }
+                    fields(s, mut v)
+                    poraui.card_footer(mut v) { mut v =>
+                        poraui.button(mut v, "reset", "Reset", t, poraui.Button { variant: .Tertiary }, .Reset)
+                        v.spacer("space", .Fill, .Hug)
+                        poraui.button(mut v, "submit", "Create workspace", t, poraui.Button { disabled: s.submitted }, .Submit)
+                    }
+                }
+            }
+        }
+    }
+
+    fn on(mut s: Model, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+        s.submitted = false
+        match msg {
+            .Edit { field, value } => match field {
+                .Name => { s.name = value.clone()
+                    s.errors.clear("name") }
+                .Email => { s.email = value.clone()
+                    s.errors.clear("email") }
+                .Address => { s.address = value.clone()
+                    s.errors.clear("address") }
+            }
+            .Terms => { s.accepted = !s.accepted
+                s.errors.clear("terms") }
+            .Updates => s.updates = !s.updates
+            .Plan(nav) => s.plan = nav.focus(mut cmds)
+            .Submit => validate(mut s)
+            .Reset => s = create(s.theme.is_dark(), "empty", s.theme.preset)
+        }
+    }
+}
+
+/// Launch a local form. Use --scene error, filled or submitted for deterministic states.
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        poraui.capture.command<Model, Msg>("PoraUI · Form", poraui.capture.Size { width: 580, height: 760 }, ["empty", "error", "filled", "submitted"]) { o =>
+            create(o.dark, o.scene, o.accent)
+        }
+    }
+}

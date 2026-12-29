@@ -1,0 +1,309 @@
+/// Legend switches and the floating readout.
+namespace poraui
+
+@derive(Copy, Eq)
+priv enum Mark {
+    Line
+    Dash
+    Block
+    // Whatever each series is drawn as.
+    Mixed
+}
+
+priv fn series_mark(data: ChartData, mark: Mark, series: u64) -> Mark {
+    let line = mark == .Line || (mark == .Mixed && data.columns[series].line)
+    if !line { return .Block }
+    // A forecast often shares its color with the known values, so the key shows the dashes too.
+    if data.columns[series].dashed { .Dash } else { .Line }
+}
+
+priv const LEGEND_HEIGHT: f32 = 28.0
+
+// A pie's legend lists its categories. Every other chart lists its series.
+priv fn entry_label(data: ChartData, slices: bool, index: u64) -> view str from { data } {
+    if slices { data.labels[index] } else { data.columns[index].label }
+}
+
+priv fn swatch<Msg>(mut v: ui.View<Msg>, key: str, mark: Mark, c: poraui.core.RgbaColor) {
+    if mark == .Dash {
+        v.row(key, ui.Box { w: .Fixed(12.0), gap: 2.0, align: .Center }) { mut v =>
+            for i in 0..2 { v.row_ix(i, ui.Box { w: .Fixed(5.0), h: .Fixed(3.0), style: v.style(solid(c, 1.5)) }) { mut _v => () } }
+        }
+        return
+    }
+    let (w, h, r) = if mark == .Line { (12.0f32, 3.0f32, 1.5f32) } else { (10.0f32, 10.0f32, 3.0f32) }
+    v.rect(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(solid(c, r)) })
+}
+
+priv fn legend_item<Msg>(
+    mut v: ui.View<Msg>, index: u64, label: str, width: f32, mark: Mark, color: poraui.core.RgbaColor,
+    on: bool, disabled: bool, t: poraui.theme.Theme, send: (ChartEvent) -> Msg
+) {
+    v.stack_ix(index, ui.Box { w: .Fixed(width), h: .Fixed(LEGEND_HEIGHT) }) { mut v =>
+        let owner = v.scope_id().child("toggle")
+        let lit = v.spring("hover", if !disabled && v.is_hovered(owner) { 1.0 } else { 0.0 }, motion.SNAP)
+        let presence = poraui.core.unit(v.spring("on", if on { 1.0 } else { 0.0 }, motion.SETTLE))
+        let back = ui.Style { focus_for: owner, radius: 8.0, bg: .Some(ink(poraui.core.with_alpha(t.default, t.default.a * lit))) }
+        v.rect("back", ui.Box { h: .Fill, style: v.style(back) })
+        v.row("label", ui.Box { h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets { left: 8.0, right: 8.0 } }) { mut v =>
+            v.decorative()
+            swatch(mut v, "swatch", mark, poraui.core.mix_oklab(t.edge(true), color, presence))
+            caption(mut v, "name", label, poraui.core.mix_oklab(t.muted, t.foreground, presence), t.font_xs, ui.FACE_MEDIUM)
+        }
+        let clear_style = ui.Style { color: .Some(ui.Color.clear()), bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), pad: ui.Insets.all(0.0) }
+        v.button_box("toggle", label, .Fill, .Fill, v.style(clear_style), send(.Toggle { index }))
+        v.describe_switch(on)
+        // The value separates a switch from a check box in the browser's tree.
+        v.describe(disabled_flag(disabled) | (if on { ui.CHECKED } else { 0u8 }), if on { "On" } else { "Off" })
+    }
+}
+
+/// One switch per entry, wrapped to the chart's width and centered under a round one. Switching one off
+/// never recolors the rest. Returns its height.
+priv fn chart_legend<Msg>(
+    mut v: ui.View<Msg>, data: ChartData, slices: bool, state: ChartState, width: f32, mark: Mark, centered: bool,
+    t: poraui.theme.Theme, disabled: bool, send: (ChartEvent) -> Msg
+) -> f32 {
+    let rows: u64 = 0
+    let count = std.num.min(CHART_LIMIT, if slices { data.len() } else { data.series() })
+    let face = font(t.font_xs, ui.FACE_MEDIUM)
+    v.col("legend", ui.Box { gap: 2.0 }) { mut v =>
+        let from: u64 = 0
+        let row: u64 = 0
+        while from < count {
+            let to = from
+            let used: f32 = 0.0
+            while to < count {
+                let w = std.f32.ceil(measure_ui_text(mut v, entry_label(data, slices, to), face)) + (if series_mark(data, mark, to) == .Block { 34.0 } else { 36.0 })
+                if to > from && used + w > width { break }
+                used += w + 4.0
+                to += 1
+            }
+            let first = from
+            let last = to
+            v.row_ix(row, ui.Box { gap: 4.0, justify: if centered { .Center } else { .Start } }) { mut v =>
+                for i in first..last {
+                    let label = entry_label(data, slices, i)
+                    let own = series_mark(data, mark, i)
+                    let w = std.f32.min(width, std.f32.ceil(measure_ui_text(mut v, label, face)) + (if own == .Block { 34.0 } else { 36.0 }))
+                    let color = if slices { slice_color(data, t, i) } else { series_color(data, t, i) }
+                    legend_item(mut v, i, label, w, own, color, state.is_visible(i), disabled, t, send)
+                }
+            }
+            from = to
+            row += 1
+        }
+        rows = row
+    }
+    rows.to_f32() * (LEGEND_HEIGHT + 2.0) - (if rows > 0 { 2.0 } else { 0.0 })
+}
+
+priv const TIP_ROWS: u64 = 10
+priv const TIP_LINE: f32 = 20.0
+
+priv fn tip_row<Msg>(mut v: ui.View<Msg>, index: u64, label: str, value: str, mark: Mark, color: poraui.core.RgbaColor, t: poraui.theme.Theme) {
+    v.row_ix(index, ui.Box { h: .Fixed(TIP_LINE), align: .Center, gap: 8.0 }) { mut v =>
+        swatch(mut v, "swatch", mark, color)
+        caption(mut v, "name", label, t.muted, t.font_xs, ui.FACE_REGULAR)
+        v.spacer("gap", .Fill, .Hug)
+        caption(mut v, "value", value, t.foreground, t.font_xs, ui.FACE_SEMIBOLD)
+    }
+}
+
+priv fn tip_total<Msg>(mut v: ui.View<Msg>, label: str, value: str, t: poraui.theme.Theme) {
+    v.row("total", ui.Box { h: .Fixed(TIP_LINE), align: .Center }) { mut v =>
+        caption(mut v, "name", label, t.muted, t.font_xs, ui.FACE_REGULAR)
+        v.spacer("gap", .Fill, .Hug)
+        caption(mut v, "value", value, t.foreground, t.font_xs, ui.FACE_SEMIBOLD)
+    }
+}
+
+priv fn slice_total(data: ChartData, state: ChartState) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..std.num.min(CHART_LIMIT, data.len()) { if state.is_visible(i) { sum += slice_size(data, i, 0.0) } }
+    sum
+}
+
+priv fn slice_share(data: ChartData, index: u64, total: f64) -> str {
+    poraui.core.ChartFormat.Percent.text(if total > 0.0 { slice_size(data, index, 0.0) / total } else { 0.0 })
+}
+
+// Sum of the stacked series in one category, and how many there are.
+priv fn series_total(data: ChartData, state: ChartState, mark: Mark, index: u64) -> (f64, u64) {
+    let sum: f64 = 0.0
+    let parts: u64 = 0
+    for s in 0..data.series() {
+        let x = data.columns[s].now[index]
+        if !state.is_visible(s) || !x.is_finite() || (mark == .Mixed && data.columns[s].line) { continue }
+        sum += x
+        parts += 1
+    }
+    (sum, parts)
+}
+
+// Size of everything visible in one category, for charts of shares.
+priv fn share_whole(data: ChartData, state: ChartState, index: u64) -> f64 {
+    let whole: f64 = 0.0
+    for s in 0..data.series() {
+        let x = data.columns[s].now[index]
+        if state.is_visible(s) && x.is_finite() { whole += x.abs() }
+    }
+    whole
+}
+
+// A value as the readout spells it. With a whole to compare to, that is its share.
+priv fn value_text(data: ChartData, whole: Option<f64>, x: f64) -> str {
+    if whole is .Some(sum) && x.is_finite() { poraui.core.ChartFormat.Percent.text(if sum > 0.0 { x / sum } else { 0.0 }) } else { data.text(x) }
+}
+
+/// Size of a readout and what it adds under its rows.
+priv struct TipFrame { width: f32, height: f32, more: u64, summed: bool, tail: str, whole: Option<f64> }
+
+priv fn tip_frame<Msg>(mut v: ui.View<Msg>, data: ChartData, slices: bool, state: ChartState, index: u64, w: f32, mark: Mark, stack: Stacking, t: poraui.theme.Theme) -> TipFrame {
+    let whole: Option<f64> = if stack == .Share { .Some(share_whole(data, state, index)) } else { .None }
+    let small = font(t.font_xs, ui.FACE_REGULAR)
+    let strong = font(t.font_xs, ui.FACE_SEMIBOLD)
+    let series: u64 = if slices { 1 } else { data.series() }
+    let inner = if slices { 0.0 } else { measure_ui_text(mut v, data.labels[index], strong) }
+    let rows: u64 = 0
+    let total: u64 = 0
+    for s in 0..series {
+        if !slices && !state.is_visible(s) { continue }
+        total += 1
+        if rows == TIP_ROWS { continue }
+        rows += 1
+        let label = if slices { data.labels[index] } else { data.columns[s].label }
+        let value = value_text(data, whole, data.columns[s].now[index])
+        inner = std.f32.max(inner, 12.0 + 8.0 + 24.0 + measure_ui_text(mut v, label, small) + measure_ui_text(mut v, value, strong))
+    }
+    let more = total - rows
+    let (sum, parts) = if slices { (slice_total(data, state), total) } else { series_total(data, state, mark, index) }
+    // A slice always shows its share. A stack shows its total once there is something to add up.
+    let summed = slices || (stack != .Off && parts > 1)
+    let tail = if slices { slice_share(data, index, sum) } else { data.text(sum) }
+    if summed { inner = std.f32.max(inner, 24.0 + measure_ui_text(mut v, if slices { "Share" } else { "Total" }, small) + measure_ui_text(mut v, tail, strong)) }
+    let note = data.note(index)
+    if !note.is_empty() { inner = std.f32.max(inner, measure_ui_text(mut v, note, small)) }
+    let width = std.f32.min(w, std.f32.ceil(inner) + 24.0)
+    let lines = rows + (if slices { 0 } else { 1 }) + (if more > 0 { 1 } else { 0 }) + (if summed { 1 } else { 0 }) + (if note.is_empty() { 0 } else { 1 })
+    let height = lines.to_f32() * TIP_LINE + 16.0
+    TipFrame { width, height, more, summed, tail, whole }
+}
+
+/// Readout beside an inspected point. It flips before it would leave the chart and glides between
+/// points. With `clear` set, it opens below a row that tall ending at `y`, or above it. With a negative
+/// `clear`, the corner goes exactly to `x` and `y`.
+priv fn chart_tip<Msg>(
+    mut v: ui.View<Msg>, data: ChartData, slices: bool, state: ChartState, index: u64,
+    x: f32, y: f32, clear: f32, w: f32, h: f32, mark: Mark, rtl: bool, stack: Stacking, t: poraui.theme.Theme
+) {
+    let series: u64 = if slices { 1 } else { data.series() }
+    let note = data.note(index)
+    let f = tip_frame(mut v, data, slices, state, index, w, mark, stack, t)
+    let (width, height) = (f.width, f.height)
+    // Open toward the end of the line, or back over the start when there is no room.
+    let after = x + 12.0
+    let before = x - 12.0 - width
+    let target = if rtl { if before >= 0.0 { before } else { after } } else if after + width <= w { after } else { before }
+    let row = y
+    if clear < 0.0 {
+        target = x
+    }
+    if clear > 0.0 {
+        target = if rtl { x } else { x - width }
+        if y + height > h { row = y - clear - height }
+    }
+    let left = v.spring("tip_x", std.f32.clamp(target, 0.0, std.f32.max(0.0, w - width)), motion.LEAD)
+    let top = v.spring("tip_y", std.f32.clamp(row, 0.0, std.f32.max(0.0, h - height)), motion.LEAD)
+    // The entry fade belongs to the moving parent, which stays out of hit testing.
+    let layer = ui.Style { blocks_input: false, fade_enter: true, fade_exit: true, transition: .Curve(motion.SWIFT.enter) }
+    v.row("tip", ui.Box { w: .Hug, pad: ui.Insets { left, top }, style: v.style(layer) }) { mut v =>
+        v.decorative()
+        // The plot lays out left to right, so restore the reading direction for the words.
+        let direction: ui.Direction = if rtl { .RightToLeft } else { .LeftToRight }
+        let panel = ui.Style { direction, blocks_input: false, clip_children: true, ..elevated(t, t.overlay, t.radius * 1.25, true) }
+        v.col("panel", ui.Box { w: .Fixed(width), h: .Fixed(height), pad: ui.Insets { left: 12.0, right: 12.0, top: 8.0, bottom: 8.0 }, style: v.style(panel) }) { mut v =>
+            if !slices {
+                v.row("title", ui.Box { h: .Fixed(TIP_LINE), align: .Center }) { mut v =>
+                    caption(mut v, "text", data.labels[index], t.foreground, t.font_xs, ui.FACE_SEMIBOLD)
+                }
+            }
+            let shown: u64 = 0
+            // Lines over a stack come after its total, which leaves them out.
+            for over in [false, true] {
+                for s in 0..series {
+                    if shown == TIP_ROWS || (!slices && !state.is_visible(s)) || (!slices && mark == .Mixed && data.columns[s].line) != over { continue }
+                    shown += 1
+                    let label = if slices { data.labels[index] } else { data.columns[s].label }
+                    let color = if slices { slice_color(data, t, index) } else { series_color(data, t, s) }
+                    tip_row(mut v, s, label, value_text(data, f.whole, data.columns[s].now[index]), if slices { mark } else { series_mark(data, mark, s) }, color, t)
+                }
+                if f.summed && !over { tip_total(mut v, if slices { "Share" } else { "Total" }, f.tail, t) }
+            }
+            if f.more > 0 {
+                v.row("more", ui.Box { h: .Fixed(TIP_LINE), align: .Center }) { mut v =>
+                    caption(mut v, "text", "+${f.more} more", t.muted, t.font_xs, ui.FACE_REGULAR)
+                }
+            }
+            if !note.is_empty() {
+                v.row("note", ui.Box { h: .Fixed(TIP_LINE), align: .Center }) { mut v => caption(mut v, "text", note, t.muted, t.font_xs, ui.FACE_REGULAR) }
+            }
+        }
+    }
+}
+
+priv fn push_clipped(mut out: [u8; 512], mut at: u64, text: str) -> bool {
+    // Never cut inside a UTF-8 sequence. Stop at the last whole phrase instead.
+    if at + text.len() > out.len() { return false }
+    for i in 0..text.len() { out[at + i] = text.byte(i) }
+    at += text.len()
+    true
+}
+
+/// Speak the inspected category, its visible values, a stack's total and the note from a stack buffer.
+priv fn describe_point<Msg>(mut v: ui.View<Msg>, data: ChartData, state: ChartState, index: u64, g: Plot, flags: u8) {
+    let out: [u8; 512] = [0u8; 512]
+    let at: u64 = 0
+    let _ = push_clipped(mut out, mut at, data.labels[index])
+    let separator = ": "
+    let (sum, parts) = series_total(data, state, if g.share { .Block } else { .Mixed }, index)
+    let whole: Option<f64> = if g.share { .Some(share_whole(data, state, index)) } else { .None }
+    let summed = g.stacked && parts > 1
+    // A total follows the parts it adds up. Lines over the stack come after it.
+    for over in [false, true] {
+        for s in 0..data.series() {
+            if !state.is_visible(s) || (summed && is_overlay(g, s)) != over { continue }
+            let x = data.columns[s].now[index]
+            let before = at
+            let whole = push_clipped(mut out, mut at, separator) && push_clipped(mut out, mut at, data.columns[s].label)
+                && push_clipped(mut out, mut at, " ") && push_clipped(mut out, mut at, if x.is_finite() { value_text(data, whole, x) } else { "no data" })
+            if !whole {
+                at = before
+                break
+            }
+            separator = ", "
+        }
+        if summed && !over { push_phrase(mut out, mut at, ", total ", data.text(sum), "") }
+    }
+    if !data.note(index).is_empty() { push_phrase(mut out, mut at, ". ", data.note(index), "") }
+    v.describe_bytes(flags, out[0..at])
+}
+
+// All three parts or none of them.
+priv fn push_phrase(mut out: [u8; 512], mut at: u64, a: str, b: str, c: str) {
+    let mark = at
+    if !(push_clipped(mut out, mut at, a) && push_clipped(mut out, mut at, b) && push_clipped(mut out, mut at, c)) { at = mark }
+}
+
+/// Speak which categories a zoomed chart shows, then the summary when there is room for all of it.
+priv fn describe_window<Msg>(mut v: ui.View<Msg>, data: ChartData, state: ChartState, flags: u8) {
+    let out: [u8; 512] = [0u8; 512]
+    let at: u64 = 0
+    let (first, last) = state.window(data.len())
+    if last > first {
+        push_phrase(mut out, mut at, "Showing ", data.labels[first], "")
+        push_phrase(mut out, mut at, " to ", data.labels[last - 1], ". ")
+    }
+    push_phrase(mut out, mut at, "", data.summary, "")
+    v.describe_bytes(flags, out[0..at])
+}

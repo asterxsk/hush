@@ -1,0 +1,672 @@
+/// Line, area and bar charts on one value axis.
+namespace poraui
+
+/// How the series of one category share the plot.
+@derive(Copy, Eq, Hash, Show, std.Name)
+pub enum Stacking {
+    /// Bars side by side, or areas over each other.
+    Off
+    /// On top of each other, with negative bars growing the other way.
+    Sum
+    /// Stacked and stretched to 100%, to compare how each category divides rather than how much it
+    /// holds. Reference lines, fixed ends and `line: true` do not apply.
+    Share
+}
+
+/// Shared options for line, area and bar charts.
+@derive(Copy)
+pub struct Chart {
+    /// Overall width in points, default 560. Narrower containers shrink it. See [[available_width]].
+    pub width: f32 = 560.0
+    /// Grow to the container's full width instead of stopping at width, off by default.
+    pub stretch: bool = false
+    /// Plot height in points without the legend, default 260. [[FILL]] takes what the container has
+    /// left, legend included. See [[available_height]].
+    pub height: f32 = 260.0
+    /// Width divided by height. When set, a narrow chart also gets shorter, and height is the most it takes.
+    pub aspect: Option<f32> = .None
+    /// Path between points, default Smooth. Bars ignore it.
+    pub curve: poraui.core.ChartCurve = .Smooth
+    /// Stack the bars or areas of a category, off by default. Lines ignore it.
+    pub stack: Stacking = .Off
+    /// Mark every data point on a line, off by default.
+    pub points: bool = false
+    /// Horizontal hairlines, on by default.
+    pub grid: bool = true
+    /// Value and category labels, on by default.
+    pub axes: bool = true
+    /// Legend switches, on by default. A single series never needs one.
+    pub legend: bool = true
+    /// Readout beside the inspected point, on by default.
+    pub tooltip: bool = true
+    /// Start the value axis at zero, on by default. Bars and areas always do.
+    pub from_zero: bool = true
+    /// About how many gridline steps to aim for, from 1 to 20. None picks 5, or 3 on a short plot.
+    pub ticks: Option<u8> = .None
+    /// Line thickness in points, default 2.
+    pub line_width: f32 = 2.0
+    /// Widest a bar gets in points, default 24. Bars always leave a gap between categories.
+    pub bar_width: f32 = 24.0
+    /// Corner radius at the free end of a bar, default 4.
+    pub bar_radius: f32 = 4.0
+    /// Play the entrance and glide between data updates, on by default. Reduced motion skips both.
+    pub animate: bool = true
+    /// Color behind the chart, used for rings and gaps. Defaults to the theme's surface.
+    pub ground: Option<poraui.core.RgbaColor> = .None
+    /// Dim the chart and ignore input, off by default.
+    pub disabled: bool = false
+    /// Run bars sideways, with long category names beside them. Off by default. Bar charts only.
+    pub horizontal: bool = false
+    /// Write each value past the end of its bar, beside its point on a line, or the total past a stack
+    /// of bars. Bars show them only when all fit, and lines leave out the ones without room. Off by default.
+    pub values: bool = false
+    /// Let the reader drag across a range to zoom in, off by default. A range bar beside the plot pans,
+    /// plus, minus and 0 work from the keyboard, and a double click shows everything.
+    pub zoom: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum ChartKind { Line, Area, Bars }
+
+priv const AXIS_ROW: f32 = 28.0
+priv const TICK_HEIGHT: f32 = 16.0
+priv const TITLE_ROW: f32 = 20.0
+
+priv fn sane(x: f32, fallback: f32, floor: f32) -> f32 { if x.is_finite() { std.f32.clamp(x, floor, 8192.0) } else { fallback } }
+
+// Shrink to the container, or fill it.
+priv fn chart_width<Msg>(mut v: ui.View<Msg>, wanted: f32, stretch: bool, fallback: f32, floor: f32) -> f32 {
+    let room = available_width(mut v)
+    std.f32.max(floor, if stretch { sane(room, fallback, floor) } else { std.f32.min(room, sane(wanted, fallback, floor)) })
+}
+
+priv fn axis_label<Msg>(mut v: ui.View<Msg>, name: str, index: u64, label: str, x: f32, y: f32, width: f32, align: ui.TextAlign, t: poraui.theme.Theme) {
+    place(mut v, name, index, x, y) { mut v =>
+        let style = ui.Style { text_align: .Some(align), ..label_style(t.muted, t.font_xs, ui.FACE_REGULAR) }
+        v.text_box("text", label, .Fixed(width), .Fixed(TICK_HEIGHT), v.style(style))
+    }
+}
+
+// Thin the category labels until the widest one fits its share of the axis.
+priv fn label_stride<Msg>(mut v: ui.View<Msg>, data: ChartData, g: Plot, face: ui.Font) -> u64 {
+    let (first, last) = plot_range(g)
+    if last - first < 2 { return 1 }
+    let pitch = std.f32.max(0.001, if g.bands { plot_slot(g) } else { g.iw / std.f32.max(1.0, (if g.zoomed { g.span } else { g.count.to_f32() }) - 1.0) })
+    if g.flip { return std.num.max(1, std.f32.ceil(TICK_HEIGHT / pitch).to_u64()) }
+    let stride = std.num.max(1, std.f32.ceil(28.0 / pitch).to_u64())
+    let widest: f32 = 0.0
+    // Count from a whole multiple, so panning slides the labels instead of swapping them.
+    let i = (first + stride - 1) / stride * stride
+    while i < last {
+        widest = std.f32.max(widest, measure_ui_text(mut v, data.labels[i], face))
+        i += stride
+    }
+    std.num.max(stride, std.f32.ceil((std.f32.min(widest, g.iw * 0.5) + 12.0) / pitch).to_u64())
+}
+
+priv fn chart_categories<Msg>(mut v: ui.View<Msg>, data: ChartData, g: Plot, t: poraui.theme.Theme) {
+    let face = font(t.font_xs, ui.FACE_REGULAR)
+    let stride = std.num.max(1, label_stride(mut v, data, g, face))
+    let (first, last) = plot_range(g)
+    let i = (first + stride - 1) / stride * stride
+    while i < last {
+        if !plot_shows(g, i) {
+            i += stride
+            continue
+        }
+        if g.flip {
+            // At the outer edge, clear of the values that negative bars write on this side.
+            axis_label(mut v, "category", i, data.labels[i], if g.rtl { g.w - g.names } else { 0.0 }, plot_middle(g, i) - TICK_HEIGHT * 0.5, g.names, if g.rtl { .Left } else { .Right }, t)
+        } else {
+            let w = std.f32.min(g.iw * 0.5, std.f32.ceil(measure_ui_text(mut v, data.labels[i], face)) + 2.0)
+            let x = std.f32.clamp(plot_x(g, i) - w * 0.5, 0.0, std.f32.max(0.0, g.w - w))
+            axis_label(mut v, "category", i, data.labels[i], x, g.top + g.ih + AXIS_ROW - TICK_HEIGHT - 2.0, w, .Center, t)
+        }
+        i += stride
+    }
+}
+
+// An axis of shares runs from 0 to 1 whatever the values are.
+priv fn axis_text(data: ChartData, share: bool, value: f64) -> str { if share { poraui.core.ChartFormat.Percent.text(value) } else { data.text(value) } }
+
+// Upright gridlines with the values below them, for bars that run sideways.
+priv fn value_columns<Msg>(mut v: ui.View<Msg>, data: ChartData, g: Plot, scale: poraui.core.ChartScale, spec: Chart, t: poraui.theme.Theme) {
+    let face = font(t.font_xs, ui.FACE_REGULAR)
+    let pitch = std.f32.max(1.0, (plot_value(g, scale.step) - plot_value(g, 0.0)).abs())
+    let every = std.num.max(1, std.f32.ceil((tick_gutter(mut v, data, g.share, scale, t) + 8.0) / pitch).to_u64())
+    for i in 0..scale.ticks() {
+        let value = scale.tick(i)
+        let x = plot_value(g, value)
+        if x < g.left - 1.0 || x > g.left + g.iw + 1.0 { continue }
+        if spec.grid {
+            let c = if value == 0.0 { t.edge(false) } else { t.chart_grid() }
+            place(mut v, "grid", i, std.f32.round(x), g.top) { mut v =>
+                v.rect("line", ui.Box { w: .Fixed(1.0), h: .Fixed(g.ih), style: v.style(solid(c, 0.0)) })
+            }
+        }
+        // Count from zero, so it always keeps its label.
+        if spec.axes && std.f64.round((value / scale.step).abs()).to_u64() % every == 0 {
+            let label = axis_text(data, g.share, value)
+            let w = std.f32.ceil(measure_ui_text(mut v, label, face)) + 2.0
+            axis_label(mut v, "tick", i, label, std.f32.clamp(x - w * 0.5, 0.0, std.f32.max(0.0, g.w - w)), g.top + g.ih + AXIS_ROW - TICK_HEIGHT - 2.0, w, .Center, t)
+        }
+    }
+}
+
+priv fn chart_axes<Msg>(mut v: ui.View<Msg>, data: ChartData, g: Plot, scale: poraui.core.ChartScale, spec: Chart, t: poraui.theme.Theme) {
+    if spec.axes { chart_categories(mut v, data, g, t) }
+    if g.flip {
+        value_columns(mut v, data, g, scale, spec, t)
+        return
+    }
+    for i in 0..scale.ticks() {
+        let value = scale.tick(i)
+        let y = plot_y(g, value)
+        // While the axis moves, a line can sit outside the plot for a few frames.
+        if y < g.top - 1.0 || y > g.top + g.ih + 1.0 { continue }
+        if spec.grid {
+            let c = if value == 0.0 { t.edge(false) } else { t.chart_grid() }
+            place(mut v, "grid", i, g.left, std.f32.round(y)) { mut v =>
+                v.rect("line", ui.Box { w: .Fixed(g.iw), h: .Fixed(1.0), style: v.style(solid(c, 0.0)) })
+            }
+        }
+        if spec.axes {
+            let gutter = (if g.rtl { g.w - g.left - g.iw } else { g.left }) - 8.0
+            let x = if g.rtl { g.left + g.iw + 8.0 } else { 0.0 }
+            axis_label(mut v, "tick", i, axis_text(data, g.share, value), x, y - TICK_HEIGHT * 0.5, gutter, if g.rtl { .Left } else { .Right }, t)
+        }
+    }
+}
+
+// Discs from zero-length round strokes: a ring in the ground color, then the point itself.
+priv fn dot(mut ctx: ui.canvas.Ctx, g: Plot, along: f32, across: f32, size: f32, c: poraui.core.RgbaColor) {
+    let at = plot_point(g, along, across)
+    ctx.line(at, at, ui.canvas.StrokeStyle { width: size + 4.0, ink: ink(g.ground), caps: ui.CAP_ROUND })
+    ctx.line(at, at, ui.canvas.StrokeStyle { width: size, ink: ink(c), caps: ui.CAP_ROUND })
+}
+
+priv fn paint_points<Msg>(mut v: ui.View<Msg>, data: ChartData, g: Plot, series: u64, color: poraui.core.RgbaColor, reveal: f32) {
+    let (first, last) = plot_range(g)
+    if (last - first).to_f32() * 12.0 > plot_length(g) || g.vis[series] < 0.5 { return }
+    v.canvas_static("points$series", ui.Size { w: g.w, h: g.h }) { mut ctx =>
+        clip_reveal(mut ctx, g, reveal, 5.0)
+        for i in first..std.num.min(last, first + ui.canvas.CTX_STROKES / 2) {
+            if !plot_shows(g, i) { continue }
+            let y = plot_edge(g, data, series, i, false)
+            if y.is_finite() && plot_holds(g, y) { dot(mut ctx, g, plot_middle(g, i), y, 6.0, color) }
+        }
+    }
+}
+
+priv fn paint_cursor<Msg>(mut v: ui.View<Msg>, data: ChartData, g: Plot, state: ChartState, index: u64, t: poraui.theme.Theme) {
+    v.canvas_static("cursor", ui.Size { w: g.w, h: g.h }) { mut ctx =>
+        let x = plot_middle(g, index)
+        if !g.bands {
+            // Center the hairline on a pixel so it does not blur across two.
+            let snapped = std.f32.floor(x) + 0.5
+            ctx.line(ui.canvas.Pt.new(snapped, g.top), ui.canvas.Pt.new(snapped, g.top + g.ih), ui.canvas.StrokeStyle { width: 1.0, ink: ink(t.edge(true)) })
+        }
+        for s in 0..data.series() {
+            // Lit bars mark their own category. Only the lines over them need a dot.
+            if (g.bands && !is_overlay(g, s)) || !state.is_visible(s) || !data.columns[s].now[index].is_finite() { continue }
+            let y = plot_edge(g, data, s, index, false)
+            if y.is_finite() && plot_holds(g, y) { dot(mut ctx, g, x, y, 8.0, series_color(data, t, s)) }
+        }
+    }
+}
+
+// Where the label of a point goes: above it, below it, or nowhere when other lines are in the way.
+// Two labels fit between lines that far apart, so an upper and a lower one never meet.
+priv fn label_side(data: ChartData, g: Plot, state: ChartState, axis: poraui.core.ChartScale, series: u64, index: u64) -> Option<bool> {
+    let own = axis.ratio(data.columns[series].now[index]) * g.ih
+    let up = std.f32.INFINITY
+    let down = std.f32.INFINITY
+    for s in 0..data.series() {
+        let x = data.columns[s].now[index]
+        if s == series || !state.is_visible(s) || !x.is_finite() { continue }
+        let away = axis.ratio(x) * g.ih - own
+        // Of two equal values, the first series keeps its label.
+        if away > 0.0 || (away == 0.0 && s < series) { up = std.f32.min(up, away) } else { down = std.f32.min(down, -away) }
+    }
+    if up >= TICK_HEIGHT + 10.0 { return .Some(true) }
+    if down >= 2.0 * (TICK_HEIGHT + 8.0) && own >= TICK_HEIGHT + 2.0 { .Some(false) } else { .None }
+}
+
+/// Write each value beside its point, and leave out the ones without room. `axis` is where the scale
+/// will settle, so labels do not hop while it moves.
+priv fn paint_point_values<Msg>(mut v: ui.View<Msg>, data: ChartData, g: Plot, state: ChartState, axis: poraui.core.ChartScale, enter: f32, t: poraui.theme.Theme) {
+    let (first, last) = plot_range(g)
+    if g.stacked || last <= first || last - first > CHART_LIMIT { return }
+    let face = font(t.font_xs, ui.FACE_MEDIUM)
+    let pitch = g.iw / std.f32.max(1.0, (if g.zoomed { g.span } else { g.count.to_f32() }) - 1.0)
+    let widest: f32 = 0.0
+    let peak = first
+    let top = -std.f64.INFINITY
+    for i in first..last {
+        for s in 0..data.series() {
+            let x = data.columns[s].now[i]
+            if !state.is_visible(s) || !x.is_finite() { continue }
+            widest = std.f32.max(widest, measure_ui_text(mut v, data.text(x), face))
+            if x > top {
+                peak = i
+                top = x
+            }
+        }
+    }
+    // The outer labels move inward by up to half their width.
+    let stride = std.num.max(1, std.f32.ceil((widest * 1.5 + 6.0) / std.f32.max(1.0, pitch)).to_u64())
+    v.stack("values", ui.Box { h: .Fill, style: v.style(ui.Style { opacity: enter }) }) { mut v =>
+        for s in 0..data.series() {
+            if !state.is_visible(s) { continue }
+            v.stack_ix(s, ui.Box { h: .Fill }) { mut v =>
+                // Thinned labels still include the highest point.
+                let i = first + (peak - first) % stride
+                while i < last {
+                    // Next to an outer label there is less room to dodge the line.
+                    let edge = (i.to_f32() - (first + stride).to_f32()) * pitch < widest * 0.5 || (last.to_f32() - 1.0 - (i + stride).to_f32()).abs() * pitch < widest * 0.5 || i + 1 == last
+                    let slack = pitch * stride.to_f32() - widest - 6.0
+                    point_value(mut v, data, g, state, axis, s, i, std.f32.max(0.0, if edge { slack - widest * 0.5 } else { slack * 0.5 }), face, t)
+                    i += stride
+                }
+            }
+        }
+    }
+}
+
+priv fn point_value<Msg>(mut v: ui.View<Msg>, data: ChartData, g: Plot, state: ChartState, axis: poraui.core.ChartScale, series: u64, index: u64, slack: f32, face: ui.Font, t: poraui.theme.Theme) {
+    let y = plot_edge(g, data, series, index, false)
+    if !y.is_finite() || !plot_shows(g, index) || !plot_holds(g, y) || !data.columns[series].now[index].is_finite() { return }
+    let .Some(above) = label_side(data, g, state, axis, series, index) else { return }
+    let label = data.text(data.columns[series].now[index])
+    let w = std.f32.ceil(measure_ui_text(mut v, label, face)) + 2.0
+    // Stay clear of the numbers on the value axis.
+    let low = if g.rtl { 0.0 } else { g.left - 4.0 }
+    let high = if g.rtl { g.left + g.iw + 4.0 } else { g.w }
+    // A steep line would cut through a centered label, so move toward the open side.
+    let before = if index > 0 { plot_edge(g, data, series, index - 1, false) } else { y }
+    let after = if index + 1 < g.count { plot_edge(g, data, series, index + 1, false) } else { y }
+    let rise = if before.is_finite() && after.is_finite() { std.f32.clamp((before - after) / 48.0, -1.0, 1.0) } else { 0.0 }
+    let lean = rise * std.f32.min(slack, w * 0.5) * (if above != g.rtl { -1.0 } else { 1.0 })
+    let x = std.f32.clamp(plot_x(g, index) - w * 0.5 + lean, low, std.f32.max(low, high - w))
+    place(mut v, "value", index, x, if above { y - TICK_HEIGHT - 6.0 } else { y + 6.0 }) { mut v =>
+        let style = ui.Style { text_align: .Some(.Center), ..label_style(t.foreground, t.font_xs, ui.FACE_MEDIUM) }
+        v.text_box("text", label, .Fixed(w), .Fixed(TICK_HEIGHT), v.style(style))
+    }
+}
+
+priv fn step_index(at: Option<u64>, count: u64, by: u64, forward: bool) -> u64 {
+    let .Some(i) = at else { return if forward { 0 } else { count - 1 } }
+    if forward { std.num.min(count - 1, i + by) } else if i > by { i - by } else { 0 }
+}
+
+priv fn chart_keys<Msg>(mut v: ui.View<Msg>, at: Option<u64>, count: u64, g: Plot, send: (ChartEvent) -> Msg) {
+    let rtl = g.rtl
+    let page = std.num.max(1, count / 10)
+    v.on_key(.Right, ui.Mods {}, send(.Inspect { index: step_index(at, count, 1, !rtl) }))
+    v.on_key(.Left, ui.Mods {}, send(.Inspect { index: step_index(at, count, 1, rtl) }))
+    if g.flip {
+        v.on_key(.Down, ui.Mods {}, send(.Inspect { index: step_index(at, count, 1, true) }))
+        v.on_key(.Up, ui.Mods {}, send(.Inspect { index: step_index(at, count, 1, false) }))
+    }
+    v.on_key(.PageDown, ui.Mods {}, send(.Inspect { index: step_index(at, count, page, true) }))
+    v.on_key(.PageUp, ui.Mods {}, send(.Inspect { index: step_index(at, count, page, false) }))
+    v.on_key(.Home, ui.Mods {}, send(.Inspect { index: 0 }))
+    v.on_key(.End, ui.Mods {}, send(.Inspect { index: count - 1 }))
+    // Claim Escape only while there is something to close, so dialogs still receive it.
+    if at.is_some() { v.on_key(.Escape, ui.Mods {}, send(.Leave)) }
+}
+
+/// The plot's one focus target.
+priv fn chart_action<Msg>(
+    mut v: ui.View<Msg>, title: str, data: ChartData, state: ChartState, disabled: bool, zoom: bool, g: Plot,
+    send: (ChartEvent) -> Msg
+) {
+    let count = data.len()
+    let at: Option<u64> = if disabled { .None } else { inspected(state, count) }
+    let clear_ink = ui.Color.clear()
+    let style = ui.Style { color: .Some(clear_ink), bg: .Some(clear_ink), hover_bg: .Some(clear_ink), pressed_bg: .Some(clear_ink), pad: ui.Insets.all(0.0) }
+    let start = if zoom { state.window(count).0 } else { 0 }
+    v.button_box("action", title, .Fill, .Fill, v.style(style), send(if count == 0 { .Leave } else { .Inspect { index: at ?? start } }))
+    if at is .Some(i) { describe_point(mut v, data, state, i, g, 0) }
+    else if zoom && state.is_zoomed(count) { describe_window(mut v, data, state, disabled_flag(disabled)) }
+    else { v.describe(disabled_flag(disabled || count == 0), data.summary) }
+    if disabled || count == 0 { return }
+    chart_keys(mut v, at, count, g, send)
+    if zoom { zoom_keys(mut v, state, at, count, send) }
+    v.on_input { move e =>
+        let k = if e.rect.w > 0.0 { g.w / e.rect.w } else { 1.0 }
+        let x = e.x * k
+        let y = e.y * k
+        if zoom {
+            match e.kind {
+                .Wheel { dx, dy, .. } => {
+                    let pivot = (plot_position(g, x, y) - g.from) / std.f32.max(1.0, g.span)
+                    return if wheel_zoom(g, state, count, pivot, dx, dy, e.mods) is .Some(event) { .Send(send(event)) } else { .Pass }
+                }
+                .Down { button: .Left, clicks } => {
+                    let i = plot_index(g, x, y)
+                    return .Send(send(if clicks == 2 { .Zoom { from: 0.0, to: 0.0, glide: true } } else { .Select { from: i, to: i } }))
+                }
+                .Up { .. } => return .Send(send(.Drop))
+                .Move => if state.anchor is .Some(from) {
+                    let i = plot_index(g, x, y)
+                    return if at == .Some(i) { .Take } else { .Send(send(.Select { from: from.to_u64(), to: i })) }
+                }
+                _ => ()
+            }
+        }
+        let pressed = e.kind is .Down { button: .Left, .. }
+        let next: Option<u64> = if pressed || e.kind is .Move { .Some(plot_index(g, x, y)) }
+            else if e.kind is .Leave || e.kind is .Blur || e.kind is .Cancel { .None }
+            else { return .Pass }
+        // Capture a press so a finger can scrub past the plot's edge.
+        if next == at { return if pressed { .Take } else { .Pass } }
+        .Send(send(if next is .Some(index) { .Inspect { index } } else { .Leave }))
+    }
+}
+
+priv fn chart_notice<Msg>(mut v: ui.View<Msg>, message: str, t: poraui.theme.Theme) {
+    v.row("notice", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.decorative()
+        caption(mut v, "text", message, t.muted, t.font_sm, ui.FACE_REGULAR)
+    }
+}
+
+priv fn axis_scale(data: ChartData, state: ChartState, spec: Chart, kind: ChartKind, short: bool) -> Option<poraui.core.ChartScale> {
+    let share = spec.stack == .Share
+    let stacked = spec.stack != .Off
+    let over = overlay_bits(data, share)
+    // Fit the values on show, so zooming in also spreads them out.
+    let (from, to) = if spec.zoom { chart_window(state, data.len()) } else { (0.0f32, data.len().to_f32()) }
+    let first = std.f32.max(0.0, std.f32.floor(from + WINDOW_SLACK)).to_u64()
+    let last = std.num.min(data.len(), std.f32.ceil(to - WINDOW_SLACK).to_u64())
+    let found = chart_extent(data, state, stacked, over, first, last)
+    // A window over a gap keeps its axis instead of claiming there is no data.
+    if found.is_none() && spec.zoom { found = chart_extent(data, state, stacked, over, 0, data.len()) }
+    let (lo, hi) = found?
+    let steps = if spec.ticks is .Some(n) { std.num.clamp(n.to_u64(), 1u64, 20u64) } else if short { 3 } else { 5 }
+    if share {
+        // Halves and quarters read more easily than thirds.
+        let low: f64 = if lo < 0.0 { -1.0 } else { 0.0 }
+        let high: f64 = if hi > 0.0 || low == 0.0 { 1.0 } else { 0.0 }
+        return .Some(poraui.core.ChartScale.nice(low, high, if short { 2 } else { steps }))
+    }
+    if spec.from_zero || kind != .Line {
+        lo = std.f64.min(0.0, lo)
+        hi = std.f64.max(0.0, hi)
+    }
+    for x in data.targets {
+        if !x.value.is_finite() { continue }
+        lo = std.f64.min(lo, x.value)
+        hi = std.f64.max(hi, x.value)
+    }
+    let (min, max) = axis_bounds(data, kind)
+    // Round the gridlines for the range on show, not for data beyond a fixed end.
+    let nice = poraui.core.ChartScale.nice(min ?? lo, max ?? hi, steps)
+    .Some(nice.within(min, max))
+}
+
+// Bars and areas measure from zero, so a fixed end may never cut it off.
+priv fn axis_bounds(data: ChartData, kind: ChartKind) -> (Option<f64>, Option<f64>) {
+    if kind == .Line { return (data.min, data.max) }
+    let min: Option<f64> = if data.min is .Some(x) { .Some(std.f64.min(0.0, x)) } else { .None }
+    let max: Option<f64> = if data.max is .Some(x) { .Some(std.f64.max(0.0, x)) } else { .None }
+    (min, max)
+}
+
+priv fn tick_gutter<Msg>(mut v: ui.View<Msg>, data: ChartData, share: bool, scale: poraui.core.ChartScale, t: poraui.theme.Theme) -> f32 {
+    let face = font(t.font_xs, ui.FACE_REGULAR)
+    let widest: f32 = 0.0
+    for i in 0..scale.ticks() { widest = std.f32.max(widest, measure_ui_text(mut v, axis_text(data, share, scale.tick(i)), face)) }
+    std.f32.ceil(widest) + 2.0
+}
+
+// Lines end on the last category, so leave room for the outer half of its label.
+priv fn end_inset<Msg>(mut v: ui.View<Msg>, data: ChartData, kind: ChartKind, width: f32, t: poraui.theme.Theme) -> f32 {
+    if kind == .Bars || data.len() == 0 { return 8.0 }
+    let half = std.f32.ceil(measure_ui_text(mut v, data.labels[data.len() - 1], font(t.font_xs, ui.FACE_REGULAR)) * 0.5) + 1.0
+    std.f32.clamp(half, 8.0, std.f32.max(8.0, width * 0.1))
+}
+
+priv fn chart_marks<Msg>(mut v: ui.View<Msg>, data: ChartData, g: Plot, state: ChartState, at: Option<u64>, axis: poraui.core.ChartScale, kind: ChartKind, spec: Chart, enter: f32, t: poraui.theme.Theme) {
+    let count = std.num.min(CHART_LIMIT, data.series())
+    if kind == .Bars {
+        let dim = poraui.core.unit(v.spring("dim", if at.is_some() { 1.0 } else { 0.0 }, motion.SNAP))
+        let path = bar_path(g, data)
+        for s in 0..count { if g.vis[s] > 0.001 && !is_overlay(g, s) { paint_bars(mut v, data, g, path, s, series_color(data, t, s), enter, at, dim) } }
+        if spec.values { paint_values(mut v, data, g, path, state, enter, t) }
+    }
+    if kind == .Area {
+        let zero = plot_baseline(g)
+        // Fills blend in linear light, where the same alpha reads much stronger over a dark surface.
+        let band: f32 = if t.is_dark() { 0.13 } else { 0.26 }
+        let wash = if g.stacked { Wash { near: band, far: band, zero, reach: 1.0 } }
+            else { Wash { near: 0.02, far: if t.is_dark() { 0.18 } else { 0.26 }, zero, reach: std.f32.max(zero - g.top, g.top + g.ih - zero) } }
+        let shared: Option<u64> = .None
+        let path = Path { len: 0 }
+        for s in 0..count {
+            if g.vis[s] <= 0.0 || is_overlay(g, s) { continue }
+            if shared.is_none() || (path.dense && !g.stacked) { path = plot_path(g, data, s) }
+            shared = .Some(s)
+            paint_area(mut v, data, g, path, s, t.chart_wash(series_color(data, t, s)), wash, enter)
+        }
+    }
+    let width = sane(spec.line_width, 2.0, 0.5)
+    let last: Option<bool> = .None
+    let path = Path { len: 0 }
+    // Lines marked as overlays go last, on top of every stacked edge.
+    for over in [false, true] {
+        for s in 0..count {
+            let overlay = is_overlay(g, s) && kind != .Line
+            if g.vis[s] <= 0.001 || overlay != over || (kind == .Bars && !overlay) { continue }
+            let c = series_color(data, t, s)
+            if last != .Some(over) || (path.dense && (!g.stacked || over)) { path = plot_path(g, data, s) }
+            last = .Some(over)
+            paint_line(mut v, data, g, path, s, c, width, enter)
+            if spec.points && !plot_dense(g) { paint_points(mut v, data, g, s, c, enter) }
+        }
+    }
+    if at is .Some(i) { paint_cursor(mut v, data, g, state, i, t) }
+    if spec.values && kind != .Bars { paint_point_values(mut v, data, g, state, axis, enter, t) }
+}
+
+// Dashed so it never reads as data, with the name at the start, where the newest values are not.
+priv fn chart_targets<Msg>(mut v: ui.View<Msg>, data: ChartData, g: Plot, enter: f32, t: poraui.theme.Theme) {
+    if data.targets.is_empty() || g.share { return }
+    v.stack("targets", ui.Box { h: .Fill, style: v.style(ui.Style { opacity: enter }) }) { mut v =>
+        for i in 0..data.targets.len() {
+            let at = plot_value(g, data.targets[i].value)
+            let (low, high) = if g.flip { (g.left, g.left + g.iw) } else { (g.top, g.top + g.ih) }
+            if !data.targets[i].value.is_finite() || at < low - 1.0 || at > high + 1.0 { continue }
+            let c = data.targets[i].color ?? poraui.core.mix_oklab(t.muted, t.foreground, 0.4)
+            v.canvas_static("target$i", ui.Size { w: g.w, h: g.h }) { mut ctx =>
+                let line = ui.canvas.StrokeStyle { width: 1.5, ink: ink(c), caps: ui.CAP_DASH, dash_period: 7.0, dash_duty: 0.6 }
+                if g.flip { ctx.line(ui.canvas.Pt.new(at, g.top), ui.canvas.Pt.new(at, g.top + g.ih), line) }
+                else { ctx.line(ui.canvas.Pt.new(g.left, at), ui.canvas.Pt.new(g.left + g.iw, at), line) }
+            }
+            let label = data.targets[i].label
+            if label.is_empty() { continue }
+            let w = std.f32.min(g.iw, std.f32.ceil(measure_ui_text(mut v, label, font(t.font_xs, ui.FACE_MEDIUM))) + 10.0)
+            let above = at - TICK_HEIGHT - 3.0
+            // Sideways bars leave a row above the plot for the names.
+            let x = if g.flip { std.f32.clamp(at - w * 0.5, 0.0, std.f32.max(0.0, g.w - w)) } else if g.rtl { g.left + g.iw - w } else { g.left }
+            place(mut v, "name", i, x, if g.flip { g.top - TICK_HEIGHT - 2.0 } else if above >= 0.0 { above } else { at + 3.0 }) { mut v =>
+                let back = ui.Style { text_align: .Some(.Center), bg: .Some(ink(poraui.core.with_alpha(g.ground, 0.85))), radius: 4.0, ..label_style(t.foreground, t.font_xs, ui.FACE_MEDIUM) }
+                v.text_box("text", label, .Fixed(w), .Fixed(TICK_HEIGHT), v.style(back))
+            }
+        }
+    }
+}
+
+// The upright axis is named above its labels, and the other one below the plot.
+priv fn axis_titles<Msg>(mut v: ui.View<Msg>, data: ChartData, g: Plot, floor: f32, t: poraui.theme.Theme) {
+    let side = if g.flip { data.category_title } else { data.value_title }
+    let below = if g.flip { data.value_title } else { data.category_title }
+    if !side.is_empty() { axis_label(mut v, "title", 0, side, 0.0, 0.0, g.w, if g.rtl { .Right } else { .Left }, t) }
+    if !below.is_empty() { axis_label(mut v, "title", 1, below, g.left, floor - TICK_HEIGHT, g.iw, .Center, t) }
+}
+
+// Widest category name beside sideways bars. Long ones get up to 40% of the chart. Zooming can show
+// any of them, so there the height is endless and only very long lists are sampled.
+priv fn name_gutter<Msg>(mut v: ui.View<Msg>, data: ChartData, width: f32, height: f32, t: poraui.theme.Theme) -> f32 {
+    let face = font(t.font_xs, ui.FACE_REGULAR)
+    let stride = std.num.max(1 + data.len() / 512, std.f32.ceil(data.len().to_f32() * TICK_HEIGHT / std.f32.max(1.0, height)).to_u64())
+    let widest: f32 = 0.0
+    let i: u64 = 0
+    while i < data.len() {
+        widest = std.f32.max(widest, measure_ui_text(mut v, data.labels[i], face))
+        i += stride
+    }
+    std.f32.min(std.f32.ceil(widest) + 4.0, width * 0.4)
+}
+
+// How far a value past the longest sideways bar would reach outside the plot. Most of it usually
+// fits between the bar and the end of the axis.
+priv fn value_room<Msg>(mut v: ui.View<Msg>, data: ChartData, axis: poraui.core.ChartScale, far: f64, end: f64, across: f32, t: poraui.theme.Theme) -> f32 {
+    // A shorter bar can carry a wider number, such as 199.5 beside 200.
+    let label = measure_ui_text(mut v, data.text(far), font(t.font_xs, ui.FACE_MEDIUM)) * 1.3 + 12.0
+    let slack = ((far - end).abs() / std.f64.max(1.0e-300, axis.hi - axis.lo)).to_f32() * across
+    std.f32.ceil(std.f32.clamp(label - slack, 0.0, label))
+}
+
+/// Space around the plot: beside the labels, at the far side, above and below.
+@derive(Copy)
+priv struct Margins { side: f32, edge: f32, top: f32, bottom: f32, names: f32 = 0.0 }
+
+priv fn margins<Msg>(mut v: ui.View<Msg>, data: ChartData, state: ChartState, axis: poraui.core.ChartScale, spec: Chart, kind: ChartKind, w: f32, h: f32, blank: bool, t: poraui.theme.Theme) -> Margins {
+    let titled: (bool, bool) = if spec.horizontal { (!data.category_title.is_empty(), !data.value_title.is_empty()) } else { (!data.value_title.is_empty(), !data.category_title.is_empty()) }
+    let top = TICK_HEIGHT * 0.5 + (if spec.axes && titled.0 { TITLE_ROW } else { 0.0 })
+    let bottom = (if spec.axes { AXIS_ROW } else { 6.0 }) + (if spec.axes && titled.1 { TITLE_ROW } else { 0.0 }) + (if spec.zoom && !spec.horizontal { RANGE_ROW } else { 0.0 })
+    let share = spec.stack == .Share
+    let stacked = spec.stack != .Off
+    let values = spec.values && kind == .Bars && !share
+    if spec.horizontal {
+        let named = false
+        for x in data.targets { if !x.label.is_empty() && x.value.is_finite() && !share { named = true } }
+        let names: f32 = if spec.axes && !blank { name_gutter(mut v, data, w, if spec.zoom { std.f32.INFINITY } else { h }, t) } else { 0.0 }
+        let gutter: f32 = if names > 0.0 { names + 10.0 } else { 0.0 }
+        let before: f32 = 0.0
+        let after: f32 = 0.0
+        if values && chart_extent(data, state, stacked, overlay_bits(data, share), 0, data.len()) is .Some((lo, hi)) {
+            // Half the chart is the least the plot keeps, so this never leaves too little.
+            if lo < 0.0 { before = value_room(mut v, data, axis, lo, axis.lo, w * 0.4, t) }
+            if hi > 0.0 { after = value_room(mut v, data, axis, hi, axis.hi, w * 0.4, t) }
+        }
+        let half = if spec.axes { std.f32.ceil(measure_ui_text(mut v, axis_text(data, share, axis.hi), font(t.font_xs, ui.FACE_REGULAR)) * 0.5) + 2.0 } else { 6.0 }
+        return Margins { side: gutter + before, edge: std.f32.max(half, after) + (if spec.zoom { RANGE_ROW } else { 0.0 }), top: top + (if named { TICK_HEIGHT } else { 0.0 }), bottom, names }
+    }
+    let gutter: f32 = if spec.axes && !blank { tick_gutter(mut v, data, share, axis, t) } else { -8.0 }
+    let edge: f32 = if spec.axes { end_inset(mut v, data, kind, w, t) } else { 6.0 }
+    let room: f32 = if values || (spec.values && !stacked && kind != .Bars) { TICK_HEIGHT } else { 0.0 }
+    Margins { side: gutter + 8.0, edge, top: top + (if axis.hi > 0.0 { room } else { 0.0 }), bottom: bottom + (if axis.lo < 0.0 && kind == .Bars { room } else { 0.0 }) }
+}
+
+// Where the readout opens, and how tall a row it must keep clear. Sideways bars get it under the end
+// of the longest bar, or above when there is no room, so it never covers the bars it describes.
+priv fn tip_anchor(g: Plot, data: ChartData, state: ChartState, index: u64) -> (f32, f32, f32) {
+    if !g.flip { return (plot_x(g, index), g.top, 0.0) }
+    let row = std.f32.min(plot_slot(g), if g.stacked { g.bar_width + 8.0 } else { plot_slot(g) * 0.76 + 8.0 })
+    let far = plot_baseline(g)
+    for s in 0..std.num.min(CHART_LIMIT, data.series()) {
+        if !state.is_visible(s) { continue }
+        if is_overlay(g, s) {
+            let at = plot_edge(g, data, s, index, false)
+            if at.is_finite() { far = if g.rtl { std.f32.min(far, at) } else { std.f32.max(far, at) } }
+            continue
+        }
+        let b = plot_bar(g, data, s, index, 1.0)
+        if b.drawn { far = if g.rtl { std.f32.min(far, b.x) } else { std.f32.max(far, b.x + b.w) } }
+    }
+    (far, plot_middle(g, index) + row * 0.5, row)
+}
+
+priv fn cartesian<Msg>(
+    mut v: ui.View<Msg>, key: str, title: str, data: ChartData, state: ChartState, t: poraui.theme.Theme,
+    options: Chart, kind: ChartKind, send: (ChartEvent) -> Msg
+) {
+    let flip = options.horizontal && kind == .Bars
+    let spec = Chart { horizontal: flip, ..options }
+    let w = chart_width(mut v, spec.width, spec.stretch, 560.0, 96.0)
+    let filled = spec.height == FILL
+    let tall = if filled { sane(available_height(mut v), 260.0, 64.0) } else { sane(spec.height, 260.0, 64.0) }
+    if spec.aspect is .Some(ratio) && ratio > 0.0 && ratio.is_finite() { tall = std.f32.clamp(w / ratio, std.f32.min(tall, 96.0), tall) }
+    let rtl = v.rtl()
+    let mark: Mark = if kind == .Line { .Line } else if spec.stack == .Share { .Block } else { .Mixed }
+    v.col(key, ui.Box { w: .Fixed(w), gap: 8.0, style: v.style(ui.Style { opacity: opacity(t, spec.disabled) }) }) { mut v =>
+        let h = tall
+        if spec.legend && data.series() > 1 {
+            let used = chart_legend(mut v, data, false, state, w, mark, false, t, spec.disabled, send)
+            if filled { h = std.f32.max(64.0, h - used - 8.0) }
+        }
+        // Plot coordinates are physical. Mirroring happens in Plot, not in layout.
+        v.stack("plot", ui.Box { h: .Fixed(h), style: v.style(ui.Style { direction: .LeftToRight }) }) { mut v =>
+            let count = data.len()
+            let scale = axis_scale(data, state, spec, kind, if flip { w < 320.0 } else { h < 160.0 })
+            let axis = scale ?? poraui.core.ChartScale {}
+            let m = margins(mut v, data, state, axis, spec, kind, w, h, scale.is_none(), t)
+            let side = v.spring("gutter", m.side, motion.REFLOW)
+            let edge = if spec.axes { v.spring("edge", m.edge, motion.REFLOW) } else { m.edge }
+            let share = spec.stack == .Share
+            let (low, high) = if share { (Option<f64>.None, Option<f64>.None) } else { axis_bounds(data, kind) }
+            let g = Plot {
+                w, h, iw: std.f32.max(16.0, w - side - edge), ih: std.f32.max(16.0, h - m.top - m.bottom)
+                left: if rtl { edge } else { side }, top: m.top, count, rtl, flip, names: m.names, over: if kind == .Line { 0 } else { overlay_bits(data, share) }, bands: kind == .Bars, span: count.to_f32()
+                stacked: spec.stack != .Off, share, smooth: spec.curve == .Smooth, step: spec.curve == .Step, cut: low.is_some() || high.is_some()
+                bar_width: sane(spec.bar_width, 24.0, 1.0), bar_radius: sane(spec.bar_radius, 4.0, 0.0), ground: spec.ground ?? t.surface
+                phase: morph_phase(mut v, data, spec.animate)
+                lo: axis_end(mut v, "lo", axis.lo), hi: axis_end(mut v, "hi", axis.hi)
+            }
+            if spec.zoom {
+                let (from, to) = chart_window(state, count)
+                let glide = state.glide && spec.animate
+                g.from = std.f32.max(0.0, window_end(mut v, "from", from, glide))
+                g.span = std.f32.clamp(window_end(mut v, "to", to, glide) - g.from, std.f32.min(2.0, count.to_f32()), std.f32.max(1.0, count.to_f32()))
+                g.zoomed = g.span < count.to_f32() - WINDOW_SLACK
+            }
+            let at: Option<u64> = if spec.disabled { .None } else { inspected(state, count) }
+            // A crosshair can stay behind when the window moves on. The spoken readout keeps it.
+            if at is .Some(i) && !plot_shows(g, i) { at = .None }
+            series_presence(mut v, data.series(), state, mut g.vis)
+            let enter = entrance(mut v, "enter", spec.animate, motion.DRIFT)
+            if scale.is_none() {
+                chart_notice(mut v, if count == 0 || data.series() == 0 { "No data" } else if chart_extent(data, ChartState {}, false, 0, 0, count).is_none() { "No data" } else { "Every series is hidden" }, t)
+            } else {
+                v.stack("marks", ui.Box { h: .Fill }) { mut v =>
+                    v.decorative()
+                    if spec.zoom { paint_selection(mut v, g, state, count, t) }
+                    chart_axes(mut v, data, g, axis, spec, t)
+                    if spec.axes { axis_titles(mut v, data, g, if spec.zoom && !flip { h - RANGE_ROW } else { h }, t) }
+                    chart_marks(mut v, data, g, state, at, axis, kind, spec, enter, t)
+                    chart_targets(mut v, data, g, enter, t)
+                }
+            }
+            v.rect("ring", ui.Box { h: .Fill, style: v.style(ui.Style { focus_for: v.scope_id().child("action"), radius: 8.0 }) })
+            chart_action(mut v, title, data, state, spec.disabled, spec.zoom, g, send)
+            if spec.zoom && scale.is_some() { range_bar(mut v, g, state, count, spec.disabled, t, send) }
+            if at is .Some(i) && spec.tooltip && scale.is_some() {
+                let (x, y, clear) = tip_anchor(g, data, state, i)
+                chart_tip(mut v, data, false, state, i, x, y, clear, w, h, mark, rtl, spec.stack, t)
+            }
+        }
+    }
+}
+
+/// Trend of one or more series over ordered categories.
+///
+/// The plot is one tab stop. Arrow keys, Home, End, Page Up and Page Down move a crosshair that
+/// reads out every visible series, and each legend entry is a switch.
+pub fn line_chart<Msg>(mut v: ui.View<Msg>, key: str, title: str, data: ChartData, state: ChartState, t: poraui.theme.Theme, spec: Chart, send: (ChartEvent) -> Msg) {
+    cartesian(mut v, key, title, data, state, t, Chart { stack: .Off, ..spec }, .Line, send)
+}
+
+/// Volume under one or more series: overlaid, stacked, or stretched to 100%.
+pub fn area_chart<Msg>(mut v: ui.View<Msg>, key: str, title: str, data: ChartData, state: ChartState, t: poraui.theme.Theme, spec: Chart, send: (ChartEvent) -> Msg) {
+    cartesian(mut v, key, title, data, state, t, spec, .Area, send)
+}
+
+/// Magnitude per category, upright or sideways. The value axis always includes zero.
+///
+/// Series sit side by side unless `stack` puts them on top of each other. A series with `line: true` is drawn over the bars on the same axis, for a target or a trend.
+pub fn bar_chart<Msg>(mut v: ui.View<Msg>, key: str, title: str, data: ChartData, state: ChartState, t: poraui.theme.Theme, spec: Chart, send: (ChartEvent) -> Msg) {
+    cartesian(mut v, key, title, data, state, t, spec, .Bars, send)
+}

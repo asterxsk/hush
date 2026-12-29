@@ -1,0 +1,257 @@
+/// Width and height that a view can know before layout runs.
+namespace poraui
+
+/// Points a child declared here can be wide, worked out from the open containers around it. Use it to
+/// size something that must know its width, such as a canvas, or to choose between a row and a column.
+///
+/// Columns, stacks, cards, scroll areas and grids with fixed or fractional tracks are exact. A row
+/// declares its later children after this one, so there the answer only leaves out the fixed ones
+/// before it. Put side-by-side panels in [[columns]], or divide the row's own width.
+@budget(max_heap_allocs: 0)
+pub fn available_width<Msg>(mut v: ui.View<Msg>) -> f32 {
+    let room = v.width()
+    for k in 0..v.open.len() {
+        let i = v.open[k].to_u64()
+        let next = if k + 1 < v.open.len() { v.open[k + 1].to_u64() } else { v.decl.len() }
+        room = child_width(v.decl, i, next, inner_width(v.decl, i, room))
+    }
+    room
+}
+
+// Width inside a container that was given `room`.
+priv fn inner_width(d: ui.engine.Decl, i: u64, room: f32) -> f32 {
+    let width = match d.w[i] { .Fixed { pt } => pt, _ => room }
+    if d.max_w[i] > 0.0 { width = std.f32.min(width, d.max_w[i]) }
+    width = std.f32.max(width, d.min_w[i])
+    let pad = d.pad_of(i)
+    std.f32.max(0.0, width - std.f32.max(0.0, pad.left) - std.f32.max(0.0, pad.right))
+}
+
+// Width that a container leaves for the child declared at `next`.
+priv fn child_width(d: ui.engine.Decl, i: u64, next: u64, inner: f32) -> f32 {
+    match d.kind[i] {
+        .Row { .. } => row_room(d, i, next, inner)
+        .Grid { at, cols } => track_room(d, i, next, inner, at.to_u64(), cols.to_u64())
+        _ => inner
+    }
+}
+
+/// Give this to a chart's height to take all the room its container has left.
+pub const FILL: f32 = std.f32.INFINITY
+
+/// Points a child declared here can be tall, worked out like [[available_width]].
+///
+/// Give the containers around it a height, or let them fill the window. A column leaves out the
+/// children before this one, wrapped text and nested rows and columns included. It cannot know what
+/// comes later, so declare this child last. A window measures each new text once, and later frames
+/// reuse that without touching the heap.
+pub fn available_height<Msg>(mut v: ui.View<Msg>) -> f32 {
+    let room = v.height()
+    let wide = v.width()
+    for k in 0..v.open.len() {
+        let i = v.open[k].to_u64()
+        let height = match v.decl.h[i] { .Fixed { pt } => pt, _ => room }
+        if v.decl.max_h[i] > 0.0 { height = std.f32.min(height, v.decl.max_h[i]) }
+        height = std.f32.max(height, v.decl.min_h[i])
+        let pad = v.decl.pad_of(i)
+        let inner = std.f32.max(0.0, height - std.f32.max(0.0, pad.top) - std.f32.max(0.0, pad.bottom))
+        let next = if k + 1 < v.open.len() { v.open[k + 1].to_u64() } else { v.decl.len() }
+        let across = inner_width(v.decl, i, wide)
+        room = if v.decl.kind[i] is .Col { .. } { col_room(mut v, i, next, inner, across) } else { inner }
+        wide = child_width(v.decl, i, next, across)
+    }
+    room
+}
+
+priv fn col_room<Msg>(mut v: ui.View<Msg>, col: u64, next: u64, inner: f32, across: f32) -> f32 {
+    let room = inner
+    let j = col + 1
+    while j < next {
+        room -= std.f32.max(0.0, v.decl.gap[col]) + natural_height(mut v, j, across)
+        j = v.decl.end[j].to_u64()
+    }
+    std.f32.max(0.0, room)
+}
+
+// How tall a finished child will be when it gets `room` points of width. Children that stretch take
+// what is left over themselves, so they count as nothing.
+priv fn natural_height<Msg>(mut v: ui.View<Msg>, i: u64, room: f32) -> f32 {
+    let pad = v.decl.pad_of(i)
+    let frame = std.f32.max(0.0, pad.top) + std.f32.max(0.0, pad.bottom)
+    let inner = inner_width(v.decl, i, room)
+    let height = match v.decl.h[i] {
+        .Fixed { pt } => std.f32.max(0.0, pt)
+        .Fill => 0.0
+        .Hug => frame + content_height(mut v, i, inner)
+    }
+    if v.decl.max_h[i] > 0.0 { height = std.f32.min(height, v.decl.max_h[i]) }
+    std.f32.max(height, v.decl.min_h[i])
+}
+
+priv fn content_height<Msg>(mut v: ui.View<Msg>, i: u64, inner: f32) -> f32 {
+    let end = v.decl.end[i].to_u64()
+    let gap = std.f32.max(0.0, v.decl.gap[i])
+    match v.decl.kind[i] {
+        .Text => text_height(mut v, i, inner)
+        .Button => text_height(mut v, i, std.f32.INFINITY)
+        .Col { .. } => {
+            let sum: f32 = 0.0
+            let j = i + 1
+            while j < end {
+                sum += natural_height(mut v, j, inner) + (if j > i + 1 { gap } else { 0.0 })
+                j = v.decl.end[j].to_u64()
+            }
+            sum
+        }
+        .Row { .. } => tallest(mut v, i, end, row_room(v.decl, i, end, inner + gap))
+        .Stack => tallest(mut v, i, end, inner)
+        .Grid { at, cols } => {
+            let sum: f32 = 0.0
+            let most: f32 = 0.0
+            let cell: u64 = 0
+            let j = i + 1
+            while j < end {
+                if cell > 0 && cols > 0 && cell % cols.to_u64() == 0 {
+                    sum += most + gap
+                    most = 0.0
+                }
+                let wide = track_room(v.decl, i, j, inner, at.to_u64(), cols.to_u64())
+                most = std.f32.max(most, natural_height(mut v, j, wide))
+                cell += 1
+                j = v.decl.end[j].to_u64()
+            }
+            sum + most
+        }
+        _ => 0.0
+    }
+}
+
+priv fn tallest<Msg>(mut v: ui.View<Msg>, i: u64, end: u64, room: f32) -> f32 {
+    let most: f32 = 0.0
+    let j = i + 1
+    while j < end {
+        most = std.f32.max(most, natural_height(mut v, j, room))
+        j = v.decl.end[j].to_u64()
+    }
+    most
+}
+
+priv const RUN: u64 = 96
+
+// Width of part of the frame's text. Measuring needs the view, so copy the bytes out of it first.
+// Splitting a long run between two letters costs only their kerning.
+priv fn run_width<Msg>(mut v: ui.View<Msg>, from: u64, to: u64, face: ui.Font) -> f32 {
+    let sum: f32 = 0.0
+    let at = from
+    while at < to {
+        let end = std.num.min(to, at + RUN)
+        // Never cut a character in half.
+        while end < to && end > at + 1 && (v.decl.bytes[end] & 0xc0u8) == 0x80u8 { end -= 1 }
+        let run: [u8; 96] = [0u8; 96]
+        for k in at..end { run[k - at] = v.decl.bytes[k] }
+        sum += v.measure_bytes(run[0..end - at], face)
+        at = end
+    }
+    sum
+}
+
+// The line box Blood falls back to, 16 points at the 13 point body size. Inter and the system fonts
+// are at most that tall, so text never turns out taller than this.
+priv fn text_height<Msg>(mut v: ui.View<Msg>, i: u64, room: f32) -> f32 {
+    let face = v.decl.font[i]
+    let from = v.decl.text_at[i].to_u64()
+    let to = from + v.decl.text_len[i].to_u64()
+    let lines: u64 = 1
+    if v.decl.styles[v.decl.style[i].to_u64()].text_trim != .Cap {
+        // Break at spaces like the engine does. A word wider than the line takes several.
+        let used: f32 = 0.0
+        let word = from
+        let at = from
+        while at < to {
+            let c = v.decl.bytes[at]
+            at += 1
+            if c != 32 && c != 10 && at < to { continue }
+            // A space at the end of a line hangs over it.
+            let last = if c == 32 || c == 10 { at - 1 } else { at }
+            let wide = run_width(mut v, word, last, face)
+            if used > 0.0 && used + wide > room + 0.5 {
+                lines += 1
+                used = 0.0
+            }
+            if wide > room + 0.5 && room > 0.0 {
+                lines += std.f32.floor(wide / room).to_u64()
+                wide = wide % room
+            }
+            used += wide + run_width(mut v, last, at, face)
+            word = at
+            if c == 10 {
+                lines += 1
+                used = 0.0
+            }
+        }
+    }
+    face.block_height(16.0 * face.effective_scale(), lines)
+}
+
+/// How [[columns]] divides its container.
+@derive(Copy)
+pub struct Columns {
+    /// Narrowest a column may get before the grid drops one, default 320 points.
+    pub min_width: f32 = 320.0
+    /// Space between columns and between rows, default 24.
+    pub gap: f32 = 24.0
+    /// Most columns to use, from 1 to 12, default 2. Match it to the number of children in a row.
+    pub most: u64 = 2
+}
+
+/// Lay children out side by side in equal columns, with fewer columns as the container narrows.
+/// Children fill their column, so a chart needs only `stretch: true`.
+@inline
+pub fn columns<Msg>(mut v: ui.View<Msg>, key: str, spec: Columns, body: |mut ui.View<Msg>| -> ()) {
+    let gap = if spec.gap.is_finite() { std.f32.max(0.0, spec.gap) } else { 24.0 }
+    let count = column_count(available_width(mut v), spec, gap)
+    let tracks: [ui.GridTrack; 12] = [ui.GridTrack.fr(1.0); 12]
+    v.grid(key, ui.Box { gap }, tracks[0..count]) { mut v => body(mut v) }
+}
+
+priv fn column_count(room: f32, spec: Columns, gap: f32) -> u64 {
+    let least = if spec.min_width.is_finite() { std.f32.max(1.0, spec.min_width) } else { 320.0 }
+    let fits = std.f32.clamp(std.f32.floor((room + gap) / (least + gap)), 1.0, 12.0).to_u64()
+    std.num.clamp(fits, 1u64, std.num.clamp(spec.most, 1u64, 12u64))
+}
+
+priv fn row_room(d: ui.engine.Decl, row: u64, next: u64, inner: f32) -> f32 {
+    let room = inner
+    let j = row + 1
+    while j < next {
+        room -= std.f32.max(0.0, d.gap[row])
+        if d.w[j] is .Fixed { pt } { room -= std.f32.max(0.0, pt) }
+        j = d.end[j].to_u64()
+    }
+    std.f32.max(0.0, room)
+}
+
+priv fn track_room(d: ui.engine.Decl, grid: u64, next: u64, inner: f32, at: u64, cols: u64) -> f32 {
+    if cols == 0 { return inner }
+    let cell: u64 = 0
+    let j = grid + 1
+    while j < next {
+        cell += 1
+        j = d.end[j].to_u64()
+    }
+    let left = inner - std.f32.max(0.0, d.gap[grid]) * (cols - 1).to_f32()
+    let shares: f32 = 0.0
+    for c in 0..cols {
+        match d.tracks[at + c] {
+            .Fixed { pt } => left -= std.f32.max(0.0, pt)
+            .Fr { n } => shares += std.f32.max(0.0, n)
+            .Auto => ()
+        }
+    }
+    left = std.f32.max(0.0, left)
+    match d.tracks[at + cell % cols] {
+        .Fixed { pt } => std.f32.max(0.0, pt)
+        .Fr { n } => if shares > 0.0 { left * std.f32.max(0.0, n) / shares } else { 0.0 }
+        .Auto => left
+    }
+}

@@ -1,0 +1,34 @@
+namespace theme_switch
+
+test "the website theme preview restores its launch preset and offers Poracode" {
+    let model = create(poraui.capture.Options { scene: "default", accent: .BloodRed })
+    let h = poraui.scene.Harness.open<Model, Msg>(move model, 640.0, 600.0, false)
+    h.redraw()
+    assert h.model.theme.preset == .BloodRed
+    assert h.click("page/card/palette/#0/#1/skin")
+    assert h.settle(240)
+    assert h.model.theme.preset == .Poracode
+    assert h.click("page/card/footer/restore/action")
+    assert h.settle(240)
+    assert h.model.theme.preset == .BloodRed
+}
+
+test "theme and palette changes survive unrelated updates and restore preserves appearance" {
+    let model = create(poraui.capture.Options { scene: "emerald" })
+    let h = poraui.scene.Harness.open<Model, Msg>(move model, 640.0, 600.0, false)
+    h.redraw()
+    let accent = h.model.theme.accent
+    assert h.model.theme.preset == .Emerald
+    assert h.click("page/card/title/theme/action")
+    assert h.settle(240)
+    assert h.model.theme.is_dark() && h.model.theme.preset == .Emerald
+    let old = h.model.notify
+    assert h.click("page/card/notify/action")
+    assert h.settle(240)
+    assert h.model.notify != old
+    assert h.click("page/card/footer/restore/action")
+    assert h.settle(240)
+    assert h.model.theme.preset == .Default && h.model.theme.is_dark()
+    assert h.model.theme.accent != accent
+    assert h.model.source.resolve() == h.model.theme
+}

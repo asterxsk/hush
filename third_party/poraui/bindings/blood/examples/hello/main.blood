@@ -1,0 +1,57 @@
+/// A two-way switch and button sharing the same application state.
+namespace hello
+
+@derive(Copy, Eq)
+priv enum Msg { Toggle }
+
+priv struct Model {
+    theme: poraui.theme.Theme
+    on: bool = false
+    presses: u64 = 0
+}
+
+impl ui.App<Msg> for Model {
+    fn draw(s: Model, mut v: ui.View<Msg>) {
+        let t = s.theme
+        let width = std.f32.clamp(v.width() - 40.0, 220.0, 380.0)
+        poraui.page(mut v, "page", t) { mut v =>
+            poraui.card(mut v, "card", t, poraui.Card { width: .Fixed(width), padding: 20.0, gap: 18.0 }) { mut v =>
+                poraui.card_header(mut v) { mut v =>
+                    v.row("status", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        poraui.pora_icon(mut v, "logo", .Sparkles, 20.0, t.accent, "")
+                        poraui.card_title(mut v, "PoraUI", t)
+                        v.spacer("space", .Fill, .Hug)
+                        poraui.chip(mut v, "status", if s.on { "On" } else { "Off" }, t, poraui.Chip { color: if s.on { .Success } else { .Default }, size: .Sm })
+                    }
+                    poraui.card_description(mut v, "A switch and a button share one setting.", t)
+                }
+                poraui.card_content(mut v) { mut v =>
+                    poraui.switch(mut v, "lights", "Studio lights", s.on, t, poraui.Choice { color: .Success }, Msg.Toggle)
+                }
+                poraui.card_footer(mut v) { mut v =>
+                    poraui.text(mut v, "count", "Presses ${s.presses}", t, poraui.Text { muted: true })
+                    v.spacer("space", .Fill, .Hug)
+                    poraui.button(mut v, "toggle", "Toggle", t, poraui.Button { icon: .Some(.Zap) }, Msg.Toggle)
+                }
+            }
+        }
+    }
+
+    fn on(mut s: Model, msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+        match msg {
+            .Toggle => {
+                s.on = !s.on
+                s.presses += 1
+            }
+        }
+    }
+}
+
+/// Launch the example or render the off and on scenes.
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        poraui.capture.command<Model, Msg>("Hello · PoraUI", poraui.capture.Size { width: 460, height: 340 }, ["off", "on"]) { o =>
+            Model { theme: poraui.theme.Theme.skin(if o.dark { .Dark } else { .Light }, o.accent), on: o.scene == "on" }
+        }
+    }
+}

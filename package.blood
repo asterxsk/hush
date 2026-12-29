@@ -1,0 +1,133 @@
+Package {
+    name: "hush"
+    version: "0.2.6"
+    entry: "hush.main.main"
+    src: "src"
+    windows: Windows {
+        icon: "assets/hush.ico"
+        product: "Hush"
+        description: "Private local voice dictation powered by Blood and transcribe.cpp"
+        company: "Hush"
+        copyright: "MIT License"
+    }
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "poraui.core", source: .Path { path: "third_party/poraui/bindings/blood/packages/core" } }
+        Dep { name: "poraui.theme", source: .Path { path: "third_party/poraui/bindings/blood/packages/theme" } }
+        Dep { name: "poraui", source: .Path { path: "third_party/poraui/bindings/blood/packages/components" } }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "hush_*"
+        ]
+        windows: Link {
+            c_sources: [
+                "native/hush_hotkey.c"
+                "native/hush_audio.c"
+                "native/hush_transcribe.c"
+                "native/hush_system.c"
+            ]
+            include_dirs: [
+                "native"
+                "native/transcribe_include"
+            ]
+            c_flags: [
+                "-DTRANSCRIBE_STATIC"
+                "-DUNICODE"
+                "-D_UNICODE"
+                "-DWIN32_LEAN_AND_MEAN"
+                "-DNOMINMAX"
+                "-D_CRT_SECURE_NO_WARNINGS"
+                "-O2"
+            ]
+            lib_dirs: [
+                "third_party/transcribe/transcribe/lib"
+            ]
+            libs: [
+                "transcribe"
+                "ggml"
+                "ggml-cpu"
+                "ggml-vulkan"
+                "ggml-base"
+                "vulkan-1"
+                "user32"
+                "shell32"
+                "ole32"
+                "uuid"
+                "advapi32"
+                "winhttp"
+                "bcrypt"
+                "winmm"
+                "comdlg32"
+                "psapi"
+                "propsys"
+            ]
+            ld_flags: [
+                "-Wl,/SUBSYSTEM:WINDOWS"
+            ]
+        }
+        macos: Link {
+            c_sources: [
+                "native/hush_transcribe.c"
+                "native/macos/hush_macos.m"
+            ]
+            include_dirs: [
+                "native"
+                "native/transcribe_include"
+            ]
+            c_flags: [
+                "-fobjc-arc"
+                "-O2"
+            ]
+            lib_dirs: [
+                "third_party/transcribe/transcribe/lib"
+            ]
+            libs: [
+                "transcribe"
+            ]
+            frameworks: [
+                "Foundation"
+                "AppKit"
+                "CoreGraphics"
+                "AudioToolbox"
+                "CoreAudio"
+                "Security"
+                "Carbon"
+            ]
+            ld_flags: [
+                "-Wl,-rpath,@loader_path/lib"
+            ]
+        }
+        linux: Link {
+            c_sources: [
+                "native/hush_transcribe.c"
+                "native/linux/hush_linux.c"
+            ]
+            include_dirs: [
+                "native"
+                "native/transcribe_include"
+            ]
+            c_flags: [
+                "-O2"
+            ]
+            lib_dirs: [
+                "third_party/transcribe/transcribe/lib"
+            ]
+            libs: [
+                "transcribe"
+                "asound"
+                "curl"
+                "crypto"
+                "pthread"
+                "m"
+                "dl"
+            ]
+            ld_flags: [
+                "-pthread"
+            ]
+        }
+    }
+}

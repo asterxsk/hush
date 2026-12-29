@@ -1,0 +1,261 @@
+/// Appearance and semantic theme tokens.
+namespace poraui.theme
+
+/// Contrast polarity for the page and its foregrounds.
+@derive(Copy, Eq, Hash, Show, std.Json, std.Name)
+pub enum Appearance { Light, Dark }
+
+/// Live accent families tuned for each appearance.
+@derive(Copy, Eq, Hash, Show, std.Json, std.Name)
+pub enum Preset { Default, Poracode, Emerald, Rose, Amber, Violet, Cyan, BloodRed }
+
+/// Global pointer cursor policy for interactive controls.
+/// Auto uses system Default (arrow) on native desktop and Pointer on Web/Wasm.
+@derive(Copy, Eq, Hash, Show, std.Json, std.Name)
+pub enum CursorPolicy { Auto, Default, Pointer }
+
+/// Read a cursor policy ID from a gallery command or URL. Unknown names return None.
+pub fn CursorPolicy.parse(value: str) -> Option<CursorPolicy> {
+    match value {
+        "auto" => .Some(.Auto)
+        "default" => .Some(.Default)
+        "pointer" => .Some(.Pointer)
+        _ => .None
+    }
+}
+
+/// Global scroll interpolation policy for discrete wheel ticks and keyboard jumps.
+@derive(Copy, Eq, Hash, Show, std.Json, std.Name)
+pub enum ScrollBehavior { Smooth, Instant }
+
+/// Read a scroll behavior ID from a gallery command or URL. Unknown names return None.
+pub fn ScrollBehavior.parse(value: str) -> Option<ScrollBehavior> {
+    match value {
+        "smooth" => .Some(.Smooth)
+        "instant" => .Some(.Instant)
+        _ => .None
+    }
+}
+
+/// Read a preset ID from a gallery command or website URL. Unknown names return None.
+pub fn Preset.parse(value: str) -> Option<Preset> {
+    match value {
+        "blood-red" => .Some(.BloodRed)
+        "default" | "pora-crimson" | "default-blue" => .Some(.Default)
+        "poracode" => .Some(.Poracode)
+        "emerald" => .Some(.Emerald)
+        "rose" => .Some(.Rose)
+        "amber" => .Some(.Amber)
+        "violet" => .Some(.Violet)
+        "cyan" => .Some(.Cyan)
+        _ => .None
+    }
+}
+
+/// Preset accent expressed in D65 OKLCH.
+pub fn Preset.accent(p: Preset, dark: bool) -> poraui.core.RgbaColor {
+    match p {
+        .Default | .BloodRed => if dark { poraui.core.oklch(0.57, 0.215, 20.0) } else { poraui.core.oklch(0.515, 0.195, 20.0) }
+        .Poracode => if dark { poraui.core.oklch(0.6916, 0.1365, 277.54) } else { poraui.core.oklch(0.5766, 0.1653, 274.86) }
+        .Emerald => if dark { poraui.core.oklch(0.70, 0.17, 162.0) } else { poraui.core.oklch(0.52, 0.14, 160.0) }
+        .Rose => if dark { poraui.core.oklch(0.69, 0.20, 12.0) } else { poraui.core.oklch(0.60, 0.22, 12.0) }
+        .Amber => if dark { poraui.core.oklch(0.76, 0.16, 75.0) } else { poraui.core.oklch(0.68, 0.17, 70.0) }
+        .Violet => if dark { poraui.core.oklch(0.72, 0.16, 296.0) } else { poraui.core.oklch(0.54, 0.23, 296.0) }
+        .Cyan => if dark { poraui.core.oklch(0.78, 0.12, 208.0) } else { poraui.core.oklch(0.52, 0.11, 208.0) }
+    }
+}
+
+/// A semantic paint pair and optional explicit interaction color.
+@derive(Copy, Eq, Hash)
+pub struct RoleColor {
+    /// Opaque or translucent base fill.
+    pub color: poraui.core.RgbaColor
+    /// Label color for the solid role.
+    pub foreground: poraui.core.RgbaColor
+    /// Explicit hover, absent by default so the live mix applies.
+    pub hover: Option<poraui.core.RgbaColor> = .None
+}
+
+/// Begin with the default light palette.
+pub fn Theme.light() -> Theme { ThemeDocument {}.resolve() }
+
+/// Begin with the default dark palette.
+pub fn Theme.dark() -> Theme { ThemeDocument { appearance: .Dark }.resolve() }
+
+/// Resolve a built-in skin for an appearance.
+pub fn Theme.skin(appearance: Appearance, preset: Preset) -> Theme { ThemeDocument { appearance, preset }.resolve() }
+
+/// True for the dark palette.
+pub fn Theme.is_dark(t: Theme) -> bool { t.appearance == .Dark }
+
+/// Resolve a semantic role without looking up strings or allocating.
+pub fn Theme.role(t: Theme, role: poraui.core.Color) -> RoleColor {
+    match role {
+        .Default => RoleColor { color: t.default, foreground: t.default_foreground, hover: t.default_hover }
+        .Accent => RoleColor { color: t.accent, foreground: t.accent_foreground, hover: t.accent_hover }
+        .Success => RoleColor { color: t.success, foreground: t.success_foreground, hover: t.success_hover }
+        .Warning => RoleColor { color: t.warning, foreground: t.warning_foreground, hover: t.warning_hover }
+        .Danger => RoleColor { color: t.danger, foreground: t.danger_foreground, hover: t.danger_hover }
+    }
+}
+
+// Pora Crimson, Blood Red, and Poracode deepen on hover and press so white labels retain contrast.
+// Custom accents that resolve to dark text move toward white instead.
+priv fn interaction_target(t: Theme, role: poraui.core.Color, r: RoleColor) -> poraui.core.RgbaColor {
+    if role == .Accent && (t.preset == .Default || t.preset == .BloodRed || t.preset == .Poracode) {
+        return if poraui.core.luminance(r.foreground) > 0.5 { poraui.core.RgbaColor {} }
+            else { poraui.core.RgbaColor { r: 1.0, g: 1.0, b: 1.0 } }
+    }
+    r.foreground
+}
+
+/// Derive hover in OKLab, preserving bright labels on Blood Red unless overridden.
+pub fn Theme.hover(t: Theme, role: poraui.core.Color) -> poraui.core.RgbaColor {
+    let r = t.role(role)
+    r.hover ?? poraui.core.mix_oklab(r.color, interaction_target(t, role, r), if role == .Default { 0.04 } else { 0.10 })
+}
+
+/// Pressed fill derived in OKLab, preserving foreground contrast and staying distinct from hover.
+pub fn Theme.pressed(t: Theme, role: poraui.core.Color) -> poraui.core.RgbaColor {
+    let r = t.role(role)
+    let h = t.hover(role)
+    if role == .Default { return poraui.core.mix_oklab(h, t.default_foreground, 0.06) }
+    let shift = if poraui.core.luminance(r.foreground) > 0.5 { poraui.core.RgbaColor {} }
+        else { poraui.core.RgbaColor { r: 1.0, g: 1.0, b: 1.0 } }
+    poraui.core.mix_oklab(h, shift, 0.10)
+}
+
+/// Translucent role with the v3 appearance-specific weights.
+pub fn Theme.soft(t: Theme, role: poraui.core.Color, hovered: bool) -> poraui.core.RgbaColor {
+    let fraction: f32 = if role == .Default { if hovered { 0.60 } else { 0.50 } }
+        else if t.is_dark() && role != .Danger { if hovered { 0.16 } else { 0.12 } }
+        else if hovered { 0.20 } else { 0.15 }
+    poraui.core.soft_mix(t.role(role).color, fraction)
+}
+
+/// Ink for translucent controls. Recomputes against the current foreground.
+pub fn Theme.soft_foreground(t: Theme, role: poraui.core.Color) -> poraui.core.RgbaColor {
+    if role == .Default { return t.default_foreground }
+    let base = t.role(role).color
+    let fraction: f32 = if t.vibrant { 0.08 } else if t.is_dark() { 0.30 }
+        else { match role { .Success => 60.0 / 140.0, .Warning => 70.0 / 150.0, .Danger => 40.0 / 110.0, _ => 0.30 } }
+    let candidate = poraui.core.mix_oklab(base, t.foreground, fraction)
+    if !t.is_dark() { return candidate }
+    let soft_bg = poraui.core.mix(t.surface, poraui.core.with_alpha(base, 1.0), t.soft(role, false).a)
+    if poraui.core.contrast(candidate, soft_bg) >= 4.5 && poraui.core.contrast(candidate, t.surface) >= 4.5 && poraui.core.contrast(candidate, t.default) >= 4.5 {
+        return candidate
+    }
+    // Nudge dark semantic text toward foreground only enough to satisfy WCAG AA on soft, surface and secondary fills.
+    let lo = fraction
+    let hi: f32 = 1.0
+    for _ in 0..8 {
+        let mid = (lo + hi) * 0.5
+        let probe = poraui.core.mix_oklab(base, t.foreground, mid)
+        if poraui.core.contrast(probe, soft_bg) >= 4.5 && poraui.core.contrast(probe, t.surface) >= 4.5 && poraui.core.contrast(probe, t.default) >= 4.5 {
+            hi = mid
+        } else { lo = mid }
+    }
+    poraui.core.mix_oklab(base, t.foreground, hi)
+}
+
+/// Resolve a corner token to points for the current base radius.
+pub fn Theme.corner(t: Theme, radius: poraui.core.Radius) -> f32 {
+    match radius { .None => 0.0, .Sm => t.radius * 0.5, .Md => t.radius * 0.75, .Lg => t.radius, .Full => 999.0 }
+}
+
+/// Low-emphasis page background.
+pub fn Theme.background_secondary(t: Theme) -> poraui.core.RgbaColor { poraui.core.mix_oklab(t.background, t.foreground, 0.04) }
+
+/// High-emphasis page background.
+pub fn Theme.background_tertiary(t: Theme) -> poraui.core.RgbaColor { poraui.core.mix_oklab(t.background, t.foreground, 0.08) }
+
+/// Secondary and tertiary separators, derived from the surface pair.
+pub fn Theme.divider(t: Theme, tertiary: bool) -> poraui.core.RgbaColor { poraui.core.mix_oklab(t.surface, t.surface_foreground, if tertiary { 0.19 } else { 0.15 }) }
+
+/// Secondary and tertiary borders, derived from the surface pair.
+pub fn Theme.edge(t: Theme, tertiary: bool) -> poraui.core.RgbaColor { poraui.core.mix_oklab(t.surface, t.surface_foreground, if tertiary { 0.34 } else { 0.22 }) }
+
+/// Cap large corner radii at PoraUI's 32-point overlay/card limit.
+pub fn Theme.capped(_t: Theme, radius: f32) -> f32 { std.f32.min(32.0, radius) }
+
+/// Translucent 1-point ring approximating PoraUI surface and field shadows.
+pub fn Theme.surface_ring(t: Theme) -> poraui.core.RgbaColor {
+    if t.is_dark() { poraui.core.RgbaColor { r: 1.0, g: 1.0, b: 1.0, a: 0.07 } }
+    else { poraui.core.RgbaColor { a: 0.04 } }
+}
+
+/// Hovered card or surface fill mixed 8% toward surface foreground.
+pub fn Theme.surface_hover(t: Theme) -> poraui.core.RgbaColor {
+    poraui.core.mix_oklab(t.surface, t.surface_foreground, 0.08)
+}
+
+/// Inverse page background for high-contrast surfaces and tooltips.
+pub fn Theme.background_inverse(t: Theme) -> poraui.core.RgbaColor { t.foreground }
+
+/// Focused input fill matching PoraUI.
+pub fn Theme.field_focus(t: Theme) -> poraui.core.RgbaColor { t.field }
+
+/// Hovered input fill with normalized CSS weights.
+pub fn Theme.field_hover(t: Theme) -> poraui.core.RgbaColor { poraui.core.mix_oklab(t.field, t.field_foreground, 2.0 / 92.0) }
+
+/// Field border for hover or keyboard focus.
+pub fn Theme.field_edge(t: Theme, focused: bool) -> poraui.core.RgbaColor {
+    poraui.core.mix_oklab(t.field_border, t.field_foreground, if focused { 22.0 / 96.0 } else { 10.0 / 98.0 })
+}
+
+/// A single elevation layer expressed in logical points.
+@derive(Copy, Eq, Hash, std.Json)
+pub struct Elevation {
+    /// Vertical displacement, default 0.
+    pub y: f32 = 0.0
+    /// Blur radius, default 0.
+    pub blur: f32 = 0.0
+    /// Black shadow opacity, default 0.
+    pub opacity: f32 = 0.0
+}
+
+/// PoraUI elevation layers. Surfaces use a 1-point ring plus drop shadow in both themes; dark overlays use a hairline.
+pub fn Theme.elevation(t: Theme, overlay: bool) -> [Elevation; 3] {
+    if overlay {
+        if t.is_dark() { return [Elevation {}, Elevation {}, Elevation {}] }
+        return [Elevation { y: 2.0, blur: 8.0, opacity: 0.06 }, Elevation { y: -6.0, blur: 12.0, opacity: 0.03 }, Elevation { y: 14.0, blur: 28.0, opacity: 0.08 }]
+    }
+    let drop = Elevation { y: 1.0, blur: 2.0, opacity: if t.is_dark() { 0.40 } else { 0.04 } }
+    [drop, Elevation {}, Elevation {}]
+}
+
+/// Sparse authoring state. Mutate the document or use the convenience methods before resolving.
+pub struct ThemeBuilder {
+    /// Overrides, initially the unmodified light palette.
+    pub document: ThemeDocument = ThemeDocument {}
+}
+
+/// Start from an appearance and accent family.
+pub fn ThemeBuilder.new(appearance: Appearance, preset: Preset) -> ThemeBuilder {
+    ThemeBuilder { document: ThemeDocument { appearance, preset } }
+}
+
+/// Replace the accent, allowing its text and focus colors to follow unless overridden.
+pub fn ThemeBuilder.accent(mut b: ThemeBuilder, value: poraui.core.RgbaColor) { b.document.accent = .Some(value) }
+
+/// Set the base corner unit. Field corners follow at 1.5 times the base.
+pub fn ThemeBuilder.radius(mut b: ThemeBuilder, points: f32) { b.document.radius = .Some(points) }
+
+/// Set the global pointer cursor policy (Auto = desktop Default arrow, web Pointer).
+pub fn ThemeBuilder.cursor_policy(mut b: ThemeBuilder, policy: CursorPolicy) { b.document.cursor_policy = policy }
+
+/// Set the global scroll interpolation policy (Smooth or Instant).
+pub fn ThemeBuilder.scroll_behavior(mut b: ThemeBuilder, behavior: ScrollBehavior) { b.document.scroll_behavior = behavior }
+
+/// Resolve the current document. The builder remains usable for subsequent edits.
+pub fn ThemeBuilder.build(b: ThemeBuilder) -> Theme { b.document.resolve() }
+
+/// Decode a sparse theme. The decoder rejects malformed JSON and invalid typed values.
+pub fn ThemeDocument.from_json(source: str) -> ThemeDocument fails { std.json.Bad } { std.json.decode<ThemeDocument>(source)? }
+
+/// Encode base tokens and explicit overrides only.
+pub fn ThemeDocument.to_json(doc: ThemeDocument) -> str { std.json.encode(doc) }
+
+priv fn bounded(value: f32, fallback: f32, lo: f32, hi: f32) -> f32 requires lo <= hi {
+    if value.is_finite() { std.f32.clamp(value, lo, hi) } else { fallback }
+}

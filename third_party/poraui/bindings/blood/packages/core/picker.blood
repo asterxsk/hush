@@ -1,0 +1,195 @@
+/// Color-picker math. Channel controls operate in encoded sRGB, painting in linear RGB.
+namespace poraui.core
+
+/// Coordinate space used by the color field and area.
+@derive(Copy, Eq, Show)
+pub enum ColorSpace { Hsb, Hsl, Rgb }
+
+/// Editable channels. RGB uses byte units, hue uses degrees, others use 0..1.
+@derive(Copy, Eq, Show)
+pub enum ColorChannel { Hue, Saturation, Brightness, Lightness, Alpha, Red, Green, Blue }
+
+/// Upper bound for an absolute channel input. Every channel starts at zero.
+pub fn ColorChannel.maximum(channel: ColorChannel) -> f32 {
+    match channel { .Hue => 360.0, .Red => 255.0, .Green => 255.0, .Blue => 255.0, _ => 1.0 }
+}
+
+/// HSB and straight alpha with independently addressable hue endpoints.
+@derive(Copy, Eq, Show)
+pub struct HsbCoordinates {
+    /// Hue in degrees, default 0.
+    pub hue: f32 = 0.0
+    /// Saturation, default 0.
+    pub saturation: f32 = 0.0
+    /// Brightness, default 0.
+    pub brightness: f32 = 0.0
+    /// Opacity, default 1.
+    pub alpha: f32 = 1.0
+}
+
+/// Picker state retaining hue at gray and HSL saturation at black and white.
+@derive(Copy, Eq, Show)
+pub struct PickerColor {
+    priv coords: HsbCoordinates
+    priv hsl_s: f32
+    priv hsl_l: f32
+}
+
+priv fn hue_degrees(v: f32) -> f32 {
+    if !v.is_finite() { return 0.0 }
+    if v >= 0.0 && v <= 360.0 { return v }
+    std.f32.rem_euclid(v, 360.0)
+}
+
+/// Construct from encoded hue, saturation and brightness.
+pub fn PickerColor.hsb(hue: f32, saturation: f32, brightness: f32) -> PickerColor {
+    let v = unit(brightness)
+    let s = unit(saturation)
+    let l = v * (1.0 - s * 0.5)
+    let denom = std.f32.min(l, 1.0 - l)
+    PickerColor {
+        coords: HsbCoordinates { hue: hue_degrees(hue), saturation: s, brightness: v }
+        hsl_s: if denom > 0.0 { unit((v - l) / denom) } else { s }
+        hsl_l: l
+    }
+}
+
+/// Construct from encoded hue, saturation and lightness.
+pub fn PickerColor.hsl(hue: f32, saturation: f32, lightness: f32) -> PickerColor {
+    let l = unit(lightness)
+    let s = unit(saturation)
+    let v = l + s * std.f32.min(l, 1.0 - l)
+    let sat = if v > 0.0 { unit(2.0 * (v - l) / v) } else { s }
+    PickerColor { coords: HsbCoordinates { hue: hue_degrees(hue), saturation: sat, brightness: v }, hsl_s: s, hsl_l: l }
+}
+
+/// Read the point on the hue strip, area and opacity track.
+pub fn PickerColor.coordinates(p: PickerColor) -> HsbCoordinates { p.coords }
+
+/// Set opacity, retaining the current color model.
+pub fn PickerColor.with_alpha(p: PickerColor, value: f32) -> PickerColor {
+    PickerColor { coords: HsbCoordinates { alpha: unit(value), ..p.coords }, ..p }
+}
+
+/// Convert unit encoded sRGB coordinates to picker state.
+pub fn PickerColor.from_rgb(red: f32, green: f32, blue: f32) -> PickerColor {
+    let r = unit(red)
+    let g = unit(green)
+    let b = unit(blue)
+    let v = std.f32.max(r, std.f32.max(g, b))
+    let diff = v - std.f32.min(r, std.f32.min(g, b))
+    if diff == 0.0 { return PickerColor.hsb(0.0, 0.0, v) }
+    let h = if v == r { (g - b) / diff } else if v == g { 2.0 + (b - r) / diff } else { 4.0 + (r - g) / diff }
+    PickerColor.hsb(60.0 * h, diff / v, v)
+}
+
+/// Convert normalized HSB to encoded sRGB without quantization.
+pub fn PickerColor.to_rgb(p: PickerColor) -> color.Rgb {
+    let h = p.coords.hue / 60.0
+    let v = p.coords.brightness
+    let c = v * p.coords.saturation
+    let m = v - c
+    let x = m + c * (1.0 - (std.f32.rem_euclid(h, 2.0) - 1.0).abs())
+    if h < 1.0 { color.Rgb.new(v, x, m) }
+    else if h < 2.0 { color.Rgb.new(x, v, m) }
+    else if h < 3.0 { color.Rgb.new(m, v, x) }
+    else if h < 4.0 { color.Rgb.new(m, x, v) }
+    else if h < 5.0 { color.Rgb.new(x, m, v) }
+    else { color.Rgb.new(v, m, x) }
+}
+
+/// Convert to straight linear RGBA for a swatch.
+pub fn PickerColor.linear(p: PickerColor) -> RgbaColor {
+    RgbaColor.from_rgba(color.Transfer.Srgb.decode_rgb(p.to_rgb()).with_alpha(p.coords.alpha))
+}
+
+/// Convert linear RGBA, retaining alpha.
+pub fn PickerColor.from_linear(c: RgbaColor) -> PickerColor {
+    let rgb = color.Transfer.Srgb.encode_rgb(c.to_rgba().rgb())
+    PickerColor.from_rgb(rgb.r, rgb.g, rgb.b).with_alpha(c.a)
+}
+
+/// Parse 3, 4, 6 or 8 hexadecimal digits, optionally prefixed by #.
+pub fn PickerColor.from_hex(input: str) -> Option<PickerColor> {
+    let start: u64 = if input.starts_with("#") { 1 } else { 0 }
+    let count = input.len() - start
+    if count != 3 && count != 4 && count != 6 && count != 8 { return .None }
+    let bits: u32 = 0
+    for i in start..input.len() {
+        let c = input.byte(i)
+        let digit: u8 = if c >= '0' && c <= '9' { c - '0' }
+            else if c >= 'A' && c <= 'F' { c - 'A' + 10 }
+            else if c >= 'a' && c <= 'f' { c - 'a' + 10 }
+            else { return .None }
+        bits = bits * 16 + digit.to_u32()
+        if count <= 4 { bits = bits * 16 + digit.to_u32() }
+    }
+    if count == 3 || count == 6 { bits = (bits << 8) | 255 }
+    .Some(PickerColor.from_linear(rgba32(bits)))
+}
+
+/// Uppercase CSS hex. Opaque colors omit alpha.
+pub fn PickerColor.to_hex(p: PickerColor) -> str {
+    let bits = p.linear().packed().to_u64()
+    let out = "#"
+    if p.coords.alpha < 1.0 { out.push_hex_u64_upper(bits, 8) } else { out.push_hex_u64_upper(bits >> 8, 6) }
+    move out
+}
+
+/// Read a channel with space-specific saturation.
+pub fn PickerColor.channel(p: PickerColor, channel: ColorChannel, space: ColorSpace) -> f32 {
+    match channel {
+        .Hue => p.coords.hue
+        .Saturation => if space == .Hsl { p.hsl_s } else { p.coords.saturation }
+        .Brightness => p.coords.brightness
+        .Lightness => p.hsl_l
+        .Alpha => p.coords.alpha
+        .Red => p.to_rgb().r * 255.0
+        .Green => p.to_rgb().g * 255.0
+        .Blue => p.to_rgb().b * 255.0
+    }
+}
+
+/// Change one channel and retain hue when editing a neutral color.
+pub fn PickerColor.with_channel(p: PickerColor, channel: ColorChannel, space: ColorSpace, value: f32) -> PickerColor {
+    let x = if value.is_finite() { std.f32.clamp(value, 0.0, channel.maximum()) } else { return p }
+    let c = p.coords
+    let next = match channel {
+        .Alpha => return p.with_alpha(x)
+        .Hue => return PickerColor { coords: HsbCoordinates { hue: x, ..c }, ..p }
+        .Saturation => if space == .Hsl { PickerColor.hsl(c.hue, x, p.hsl_l) } else { PickerColor.hsb(c.hue, x, c.brightness) }
+        .Brightness => PickerColor.hsb(c.hue, c.saturation, x)
+        .Lightness => PickerColor.hsl(c.hue, p.hsl_s, x)
+        _ => {
+            let rgb = p.to_rgb()
+            let y = x / 255.0
+            let updated = PickerColor.from_rgb(if channel == .Red { y } else { rgb.r }, if channel == .Green { y } else { rgb.g }, if channel == .Blue { y } else { rgb.b })
+            if updated.coords.saturation < 0.000001 { PickerColor.hsb(c.hue, 0.0, updated.coords.brightness) } else { updated }
+        }
+    }
+    next.with_alpha(c.alpha)
+}
+
+/// Human-readable channel with the applicable unit symbol.
+pub fn format_channel_value(p: PickerColor, channel: ColorChannel, space: ColorSpace) -> str {
+    let value = p.channel(channel, space)
+    if channel == .Hue { return "${std.f32.round(value).to_u64()}°" }
+    if channel.maximum() == 1.0 { return "${std.f32.round(value * 100.0).to_u64()}%" }
+    "${std.f32.round(value).to_u64()}"
+}
+
+/// Parse a whole color or one numeric channel, accepting its optional unit suffix.
+pub fn parse_color_input(base: PickerColor, channel: Option<ColorChannel>, space: ColorSpace, input: str) -> Option<PickerColor> {
+    let text = input.trim()
+    let .Some(ch) = channel else {
+        if color.parse_rgb_strict(text) is .Some(c) { return .Some(PickerColor.from_linear(RgbaColor.from_rgba(c))) }
+        return PickerColor.from_hex(text)
+    }
+    let percent = ch.maximum() == 1.0
+    let raw = if ch == .Hue { text.strip_suffix("°") ?? text.clone() }
+        else if percent { text.strip_suffix("%") ?? text.clone() }
+        else { text.clone() }
+    let value = std.num.parse_f32(raw.trim()) catch { std.Malformed { .. } => return .None }
+    if !value.is_finite() { return .None }
+    .Some(base.with_channel(ch, space, if percent { value / 100.0 } else { value }))
+}

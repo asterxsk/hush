@@ -1,0 +1,263 @@
+/// Shared model for virtualized selectable controls.
+namespace poraui
+
+/// One stable row. Keep application-owned keys unique.
+@derive(Eq, Hash)
+pub struct Item {
+    /// Stable, application-defined key.
+    pub key: str
+    /// Human-readable name and primary search target.
+    pub label: str
+    /// Optional context shown on a second line. Empty by default.
+    pub detail: str = ""
+    /// Trailing keyboard hint or status. Empty by default.
+    pub hint: str = ""
+    /// Leading Lucide glyph, absent by default.
+    pub icon: Option<poraui.theme.IconName> = .None
+    /// Additional table cells, empty by default.
+    pub cells: Vec<str> = []
+    /// Optional semantic treatment for the final table cell, absent by default.
+    pub status: Option<poraui.core.Color> = .None
+    /// Noninteractive section heading. Hidden when its section has no matches, off by default.
+    pub heading: bool = false
+    /// Unavailable rows remain visible but have no gesture or keyboard targets.
+    pub disabled: bool = false
+    /// Destructive action styling, off by default.
+    pub danger: bool = false
+}
+
+/// Input passed to the owner, with source indices stable under filtering and sorting.
+@derive(Copy, Eq, Show)
+pub enum ListEvent {
+    /// Attach keyboard focus feedback to one row or column header without selecting it.
+    Focus { index: u64, header: bool = false }
+    /// Activate a row in the source dataset.
+    Pick { index: u64 }
+    /// Rove focus to a row, bringing its rectangle into the viewport.
+    Navigate { index: u64, target: ui.Id, offset: f32, follow: bool = false }
+    /// Update the scroll position in points.
+    Scroll { offset: f32, smooth: bool = false }
+    /// Toggle sorting on a column.
+    Sort { column: u64 }
+}
+
+/// Current sort direction for one table column.
+@derive(Copy, Eq, Hash, Show)
+pub struct TableSort {
+    /// Column zero is the primary row label.
+    pub column: u64 = 0
+    /// Ascending by default.
+    pub descending: bool = false
+}
+
+/// Reusable source, projection and selection. Rebuild the projection only when its inputs change.
+pub struct Collection {
+    priv items: Vec<Item>
+    priv indices: Map<str, u64>
+    priv visible: Vec<u64>
+    priv first_enabled: Option<u64> = .None
+    priv last_enabled: Option<u64> = .None
+    priv query: str = ""
+    priv matcher: poraui.core.Filter
+    priv order: Option<TableSort> = .None
+    priv offset: f32 = 0.0
+    priv smooth_scroll: bool = false
+    priv dataset: u64 = 0
+    priv revision: u64 = 0
+    priv current: Option<u64> = .None
+    // Keep focus separate from the highlighted option. Tab must never change selection.
+    priv focus_row: Option<u64> = .None
+    priv focus_header: Option<u64> = .None
+    /// Stable keys, including selected rows hidden by a filter.
+    pub selected: poraui.core.SelectedKeys
+    /// Selection cardinality.
+    pub mode: poraui.core.SelectionMode
+    /// Allow toggling an active entry off by default.
+    pub required: bool = false
+    /// Toggle membership unless replacement is requested.
+    pub behavior: poraui.core.SelectionBehavior = .Toggle
+}
+
+/// Construct a collection. Duplicate keys resolve to the first occurrence.
+pub fn Collection.new(move items: Vec<Item>, mode: poraui.core.SelectionMode) -> Collection {
+    let c = Collection {
+        items: [], indices: Map.new(), visible: Vec.with_capacity(items.len()), matcher: poraui.core.Filter.query("", .Base), selected: poraui.core.SelectedKeys.new(), mode
+    }
+    c.replace(move items)
+    move c
+}
+
+/// Change the data set and reconcile selection without retaining deleted rows.
+pub fn Collection.replace(mut c: Collection, move items: Vec<Item>) {
+    let seen = Map.with_capacity<str, u64>(items.len())
+    let rows = Vec.with_capacity<Item>(items.len())
+    for item in move items {
+        if !seen.contains_str(item.key) {
+            seen.insert(item.key.clone(), rows.len())
+            let row = move item
+            if row.heading { row.disabled = true }
+            rows.push(move row)
+        }
+    }
+    let keep: Vec<str> = []
+    for key in c.selected.items() {
+        if seen.get_view(key) is .Some(i) {
+            if !rows[i].heading { keep.push(key.clone()) }
+        }
+    }
+    c.selected = poraui.core.SelectedKeys.from_keys(keep.view_of(), c.mode)
+    c.dataset = rows.hash()
+    c.items = move rows
+    c.indices = move seen
+    c.current = .None
+    c.focus_row = .None
+    c.focus_header = .None
+    c.project()
+}
+
+/// Number of rows after filtering.
+pub fn Collection.len(c: Collection) -> u64 { c.visible.len() }
+
+/// Number of unique rows before filtering.
+pub fn Collection.total(c: Collection) -> u64 { c.items.len() }
+
+/// Read an immutable source row without a clone.
+pub fn Collection.item(c: Collection, index: u64) -> Option<view Item> { c.items.get_view(index) }
+
+/// Current search text.
+pub fn Collection.query(c: Collection) -> view str { c.query }
+
+/// Active sort column and direction.
+pub fn Collection.sort(c: Collection) -> Option<TableSort> { c.order }
+
+/// Current scroll offset in logical points.
+pub fn Collection.scroll_offset(c: Collection) -> f32 { c.offset }
+
+/// Return a source index for an on-screen position.
+pub fn Collection.source(c: Collection, position: u64) -> Option<u64> { c.visible.get_cloned(position) }
+
+/// Active row in the source array.
+pub fn Collection.active(c: Collection) -> Option<u64> { c.current }
+
+priv fn is_visible_enabled(c: Collection, index: u64) -> bool {
+    if index >= c.items.len() { return false }
+    let row = c.items[index]
+    if row.disabled || row.heading { return false }
+    c.matcher.is_empty() || c.matcher.matches(row.label) || c.matcher.matches(row.detail)
+}
+
+/// Accessible label for the last selected row, or the supplied placeholder.
+pub fn Collection.label(c: Collection, fallback: str) -> view str from { c, fallback } {
+    if c.current is .Some(i) {
+        if i < c.items.len() && c.selected.contains(c.items[i].key) { return c.items[i].label }
+    }
+    if c.selected.len() > 0 {
+        if c.indices.get_view(c.selected.items()[0]) is .Some(i) { return c.items[i].label }
+    }
+    fallback
+}
+
+priv fn cell(row: Item, column: u64) -> view str {
+    if column == 0 { return row.label }
+    if column <= row.cells.len() { return row.cells[column - 1] }
+    ""
+}
+
+priv fn project_rows(rows: [Item], matcher: poraui.core.Filter, order: Option<TableSort>, mut visible: Vec<u64>) {
+    visible.clear()
+    let section: Option<u64> = .None
+    for i in 0..rows.len() {
+        if rows[i].heading {
+            if order.is_none() { section = .Some(i) }
+            continue
+        }
+        if matcher.is_empty() || matcher.matches(rows[i].label) || matcher.matches(rows[i].detail) {
+            if section is .Some(heading) {
+                visible.push(heading)
+                section = .None
+            }
+            visible.push(i)
+        }
+    }
+    if order is .Some(sort) {
+        visible.sort_by { a, b =>
+            let x = cell(rows[a], sort.column)
+            let y = cell(rows[b], sort.column)
+            if sort.descending { std.text.cmp(y, x) } else { std.text.cmp(x, y) }
+        }
+    }
+}
+
+priv fn Collection.project(mut c: Collection) {
+    project_rows(c.items.view_of(), c.matcher, c.order, mut c.visible)
+    // Cache positions after filtering and sorting, including long disabled
+    // prefixes and suffixes. Opening a picker never scans all source rows.
+    c.first_enabled = .None
+    c.last_enabled = .None
+    for i in 0..c.visible.len() {
+        if !c.items[c.visible[i]].disabled {
+            c.first_enabled = .Some(i)
+            break
+        }
+    }
+    for i in 0..c.visible.len() {
+        let j = c.visible.len() - 1 - i
+        if !c.items[c.visible[j]].disabled {
+            c.last_enabled = .Some(j)
+            break
+        }
+    }
+    c.offset = 0.0
+    c.revision = std.hash.mix64(std.hash.mix64(c.dataset ^ c.query.hash()) ^ c.order.hash())
+}
+
+/// Compile a query exactly once, then filter all source rows with a reused vector.
+pub fn Collection.search(mut c: Collection, query: str) {
+    if query == c.query { return }
+    c.current = .None
+    c.focus_row = .None
+    c.matcher = poraui.core.Filter.query(query, .Base)
+    c.query.clear()
+    c.query.push(query)
+    c.project()
+}
+
+/// Apply a pointer, keyboard, wheel or sort action. Returns true when membership changed.
+pub fn Collection.apply<Msg>(mut c: Collection, event: ListEvent, mut cmds: ui.Cmds<Msg>) -> bool {
+    match event {
+        .Focus { index, header } => {
+            if header { c.focus_header = .Some(index) }
+            else if index < c.items.len() && !c.items[index].disabled { c.focus_row = .Some(index) }
+        }
+        .Scroll { offset, smooth } => {
+            if offset.is_finite() {
+                c.offset = std.f32.max(0.0, offset)
+                c.smooth_scroll = smooth
+            }
+        }
+        .Navigate { index, target, offset, follow } => {
+            if index < c.items.len() && !c.items[index].disabled && offset.is_finite() {
+                c.current = .Some(index)
+                c.focus_row = .Some(index)
+                c.offset = std.f32.max(0.0, offset)
+                c.smooth_scroll = false
+                cmds.focus(target)
+                if follow && c.mode == .Single {
+                    return c.selected.activate(c.items[index].key, .Single, .Replace, true)
+                }
+            }
+        }
+        .Pick(index) => {
+            if index < c.items.len() && !c.items[index].disabled {
+                c.current = .Some(index)
+                return c.selected.activate(c.items[index].key, c.mode, c.behavior, c.required)
+            }
+        }
+        .Sort(column) => {
+            let descending = if c.order is .Some(order) { order.column == column && !order.descending } else { false }
+            c.order = .Some(TableSort { column, descending })
+            c.project()
+        }
+    }
+    false
+}

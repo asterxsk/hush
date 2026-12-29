@@ -1,0 +1,286 @@
+/// A local project dashboard with search, sorting, keyboard commands and scoped panels.
+namespace workspace
+
+@derive(Copy, Eq)
+priv enum Page { Projects, Deployments, Settings }
+
+@derive(Copy, Eq)
+priv enum Panel { None, Project, Create, Commands }
+
+priv enum Msg {
+    Navigate { page: Page }
+    ToggleMode
+    Notifications
+    Search { query: str }
+    List { event: poraui.ListEvent }
+    Open { panel: Panel, owner: ui.Id }
+    Close
+    Command { event: poraui.PickerEvent }
+    Rename { value: str }
+    Add
+    Dismiss { key: str }
+}
+
+priv struct Model {
+    control_height: f32 = 0.0
+    theme: poraui.theme.Theme
+    page: Page = .Projects
+    panel: Panel = .None
+    layer: poraui.OverlayState = poraui.OverlayState {}
+    projects: poraui.Collection
+    source: Vec<poraui.Item>
+    columns: Vec<poraui.TableColumn>
+    commands: poraui.PickerState
+    name: str = ""
+    error: str = ""
+    notices: Vec<poraui.Toast> = []
+    notify: bool = true
+    current: u64 = 0
+}
+
+priv fn project(name: str, branch: str, status: str, tone: poraui.core.Color) -> poraui.Item {
+    poraui.Item { key: name.clone(), label: name.clone(), cells: [branch.clone(), status.clone()], status: .Some(tone) }
+}
+
+priv fn create(o: poraui.capture.Options) -> Model {
+    let source: Vec<poraui.Item> = [
+        project("Atlas", "main", "Ready", .Success),
+        project("Gateway", "staging", "Building", .Warning),
+        project("Foundation", "main", "Ready", .Success),
+        project("Analytics", "preview", "Review", .Accent),
+        project("Documentation", "main", "Ready", .Success)
+    ]
+    let page: Page = match o.scene { "deployments" => .Deployments, "settings" => .Settings, _ => .Projects }
+    let panel: Panel = match o.scene { "drawer-open" => .Project, "modal-open" => .Create, "palette-open" => .Commands, _ => .None }
+    let commands = poraui.PickerState.new([
+        poraui.Item { key: "create", label: "Create project", icon: .Some(.Plus), hint: "⌘N" },
+        poraui.Item { key: "deployments", label: "View deployments", icon: .Some(.Rocket) },
+        poraui.Item { key: "settings", label: "Workspace settings", icon: .Some(.Settings) },
+        poraui.Item { key: "mode", label: "Switch appearance", icon: .Some(.SunMoon) }
+    ])
+    commands.overlay.open = panel == .Commands
+    Model {
+        control_height: o.control_area().h
+        theme: poraui.theme.Theme.skin(if o.dark || o.scene == "dark" { .Dark } else { .Light }, o.accent)
+        page, panel, layer: poraui.OverlayState { open: panel != .None }
+        projects: poraui.Collection.new(source.clone(), .Single), source: move source
+        columns: [poraui.TableColumn { title: "Project" }, poraui.TableColumn { title: "Branch" }, poraui.TableColumn { title: "Status" }]
+        commands: move commands
+    }
+}
+
+priv fn sidebar(s: Model, mut v: ui.View<Msg>) {
+    let t = s.theme
+    let narrow = v.width() < 780.0
+    let spec = poraui.Button { variant: .Ghost, full_width: true, radius: .Lg, icon_only: narrow }
+    let width: f32 = if narrow { 66.0 } else { 190.0 }
+    poraui.surface(mut v, "navigation", t, .Default, ui.Box { w: .Fixed(width), h: .Fill, gap: 8.0, pad: ui.Insets { top: 14.0 + s.control_height, left: 14.0, right: 14.0, bottom: 14.0 } }) { mut v =>
+        v.row("identity", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            poraui.avatar(mut v, "logo", "North Star", t, poraui.Avatar { color: .Accent, size: 34.0 })
+            if !narrow { poraui.card_title(mut v, "North Star", t) }
+        }
+        v.spacer("top", .Hug, .Fixed(12.0))
+        let names = ["Projects", "Deployments", "Settings"]
+        let icons = [poraui.theme.IconName.LayoutDashboard, .Rocket, .Settings]
+        let pages = [Page.Projects, .Deployments, .Settings]
+        for i in 0..3 {
+            let item = poraui.Button { variant: if s.page == pages[i] { .Secondary } else { .Ghost }, icon: .Some(icons[i]), ..spec }
+            poraui.button(mut v, names[i], names[i], t, item, .Navigate(pages[i]))
+        }
+        v.spacer("space", .Fill, .Fill)
+        poraui.button(mut v, "appearance", if t.is_dark() { "Light mode" } else { "Dark mode" }, t, poraui.Button { icon: .Some(.SunMoon), ..spec }, .ToggleMode)
+    }
+}
+
+priv fn content(s: Model, mut v: ui.View<Msg>) {
+    let t = s.theme
+    let narrow = v.width() < 680.0
+    v.scroll("content", ui.Box { h: .Fill, gap: 20.0, pad: ui.Insets.all(if narrow { 12.0 } else { 28.0 }) }) { mut v =>
+        v.row("header", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            let title = match s.page { .Projects => "Projects", .Deployments => "Deployments", .Settings => "Settings" }
+            poraui.heading(mut v, "title", title, t, if narrow { .H4 } else { .H1 })
+            v.spacer("space", .Fill, .Hug)
+            let parent = v.scope_id()
+            poraui.button(mut v, "commands", "Commands", t, poraui.Button { variant: .Outline, icon: .Some(.Command), icon_only: narrow },
+                .Open { panel: .Commands, owner: parent.child("commands").child("action") })
+            poraui.button(mut v, "create", "New project", t, poraui.Button { icon: .Some(.Plus), icon_only: narrow },
+                .Open { panel: .Create, owner: parent.child("create").child("action") })
+        }
+        if s.page == .Settings {
+            poraui.card(mut v, "settings", t, poraui.Card {}) { mut v =>
+                poraui.card_title(mut v, "Preferences", t)
+                poraui.switch(mut v, "notifications", "Deployment notifications", s.notify, t, poraui.Choice { color: .Success }, .Notifications)
+                poraui.switch(mut v, "mode", "Dark appearance", t.is_dark(), t, poraui.Choice {}, .ToggleMode)
+                poraui.card_description(mut v, "These preferences live in this example window.", t)
+            }
+        } else {
+            if s.page == .Deployments {
+                poraui.alert(mut v, "status", t, poraui.Alert { title: "Gateway is building", description: "The last production deployment is still serving traffic.", color: .Warning }, .None)
+                poraui.progress_bar(mut v, "build", "Build progress", .Some(0.72), t, poraui.Progress { width: 280.0 })
+            } else {
+                v.row("summary", ui.Box { gap: 12.0 }) { mut v =>
+                    poraui.card(mut v, "active", t, poraui.Card {}) { mut v =>
+                        poraui.card_description(mut v, "All projects", t)
+                        poraui.heading(mut v, "count", "${s.source.len()}", t, .H2)
+                    }
+                    poraui.card(mut v, "ready", t, poraui.Card {}) { mut v =>
+                        poraui.card_description(mut v, "In production", t)
+                        poraui.heading(mut v, "ready", "3", t, .H2)
+                    }
+                    if !narrow {
+                        poraui.card(mut v, "review", t, poraui.Card {}) { mut v =>
+                            poraui.card_description(mut v, "Awaiting review", t)
+                            poraui.heading(mut v, "review", "1", t, .H2)
+                        }
+                    }
+                }
+            }
+            poraui.search_field(mut v, "filter", "Search projects", s.projects.query(), t, poraui.Input { width: .Fixed(if narrow { 200.0 } else { 340.0 }) }) { move query => .Search(move query) }
+            poraui.table(mut v, "projects", s.projects, s.columns.view_of(), t, poraui.ListBox { row_height: 46.0, rows: 7, revision: .Some(1) }) { e => .List(e) }
+            poraui.description(mut v, "help", "Select a project to inspect it. Use ⌘K or Ctrl K for commands.", t)
+        }
+    }
+}
+
+priv fn layers(s: Model, mut v: ui.View<Msg>) {
+    let t = s.theme
+    match s.panel {
+        .Project => {
+            if s.projects.item(s.current) is .Some(item) {
+                poraui.drawer(mut v, "drawer", item.label, .Right, t, poraui.Panel { width: 360.0 }, .Close) { mut v =>
+                    poraui.card_description(mut v, "Current deployment", t)
+                    poraui.chip(mut v, "status", item.cells[1], t, poraui.Chip { color: item.status ?? .Default })
+                    poraui.code(mut v, "branch", item.cells[0], t)
+                    poraui.separator(mut v, "line", .Horizontal, t)
+                    poraui.switch(mut v, "notifications", "Deployment notifications", s.notify, t, poraui.Choice {}, .Notifications)
+                }
+            }
+        }
+        .Create => {
+            poraui.modal(mut v, "create", "New project", t, poraui.Panel {}, .Close) { mut v =>
+                poraui.field(mut v, "name", "Project name", true, t) { mut v =>
+                    poraui.input(mut v, "project", "Project name", s.name, t, poraui.Input { secondary: true, invalid: !s.error.is_empty() }) { move value => .Rename(move value) }
+                    poraui.field_error(mut v, "error", s.error, t)
+                }
+                poraui.card_footer(mut v) { mut v =>
+                    v.spacer("space", .Fill, .Hug)
+                    poraui.button(mut v, "cancel", "Cancel", t, poraui.Button { variant: .Tertiary }, .Close)
+                    poraui.button(mut v, "save", "Create", t, poraui.Button {}, .Add)
+                }
+            }
+        }
+        .Commands => poraui.command_palette(mut v, "commands", s.commands, t, poraui.Picker { width: 440.0 }) { move event => .Command(move event) }
+        .None => ()
+    }
+    poraui.toast_region(mut v, "notifications", s.notices.view_of(), t) { name => .Dismiss(name.clone()) }
+}
+
+priv fn open(mut s: Model, panel: Panel, owner: ui.Id, mut cmds: ui.Cmds<Msg>) {
+    let root = ui.key("root")
+    let create = root.child("create").child("place").child("panel").child("name").child("project").child("edit")
+    let drawer = root.child("drawer").child("place").child("panel").child("title").child("close").child("action")
+    s.panel = panel
+    if panel == .Commands {
+        let query = poraui.command_query_id(root.child("commands"))
+        s.commands.overlay.show(owner, query, mut cmds)
+    } else { s.layer.show(owner, if panel == .Create { create } else { drawer }, mut cmds) }
+}
+
+priv fn close(mut s: Model, mut cmds: ui.Cmds<Msg>) {
+    s.panel = .None
+    s.layer.dismiss(mut cmds)
+    if s.commands.overlay.open { let _ = s.commands.apply(.Close, mut cmds) }
+    s.name.clear()
+    s.error.clear()
+}
+
+priv fn add_project(mut s: Model, mut cmds: ui.Cmds<Msg>) {
+    let name = s.name.trim()
+    if name.is_empty() || name.len() > 48 {
+        s.error = "Use a name between 1 and 48 bytes."
+        return
+    }
+    for entry in s.source {
+        if entry.key.eq_fold(name) {
+            s.error = "Choose a unique project name."
+            return
+        }
+    }
+    s.source.push(project(name, "main", "Draft", .Default))
+    s.projects.search("")
+    s.projects.replace(s.source.clone())
+    s.page = .Projects
+    close(mut s, mut cmds)
+    s.notices.clear()
+    s.notices.push(poraui.Toast { key: "created", title: "Project created", detail: "$name is ready to edit." })
+}
+
+priv fn toggle_theme(mut s: Model) {
+    s.theme = poraui.theme.Theme.skin(if s.theme.is_dark() { .Light } else { .Dark }, s.theme.preset)
+}
+
+impl ui.App<Msg> for Model {
+    fn draw(s: Model, mut v: ui.View<Msg>) {
+        let bg = ui.Style { bg: .Some(poraui.ink(s.theme.background)) }
+        v.stack("root", ui.Box { h: .Fill, style: v.style(bg) }) { mut v =>
+            v.row("layout", ui.Box { h: .Fill }) { mut v =>
+                sidebar(s, mut v)
+                content(s, mut v)
+            }
+            layers(s, mut v)
+            if s.panel == .None {
+                let owner = ui.key("root").child("layout").child("content").child("header")
+                for i in 0..2 {
+                    let mods = ui.Mods { cmd: i == 0, ctrl: i == 1 }
+                    v.key(.Char(107), mods, .Open { panel: .Commands, owner: owner.child("commands").child("action") })
+                    v.key(.Char(110), mods, .Open { panel: .Create, owner: owner.child("create").child("action") })
+                }
+            }
+        }
+    }
+
+    fn on(mut s: Model, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+        match msg {
+            .Navigate(page) => s.page = page
+            .ToggleMode => toggle_theme(mut s)
+            .Notifications => s.notify = !s.notify
+            .Search(query) => s.projects.search(query)
+            .List(event) => {
+                let _ = s.projects.apply(event, mut cmds)
+                if event is .Pick(index) {
+                    s.current = index
+                    let owner = ui.key("root").child("layout").child("content").child("projects").child("body").child("rows").index(index)
+                    open(mut s, .Project, owner, mut cmds)
+                }
+            }
+            .Open { panel, owner } => open(mut s, panel, owner, mut cmds)
+            .Close => close(mut s, mut cmds)
+            .Command(event) => {
+                let owner = s.commands.overlay.trigger
+                let choice = s.commands.apply(event, mut cmds)
+                if !s.commands.overlay.open { s.panel = .None }
+                if choice is .Some(i) {
+                    match i {
+                        0 => open(mut s, .Create, owner, mut cmds)
+                        1 => s.page = .Deployments
+                        2 => s.page = .Settings
+                        _ => toggle_theme(mut s)
+                    }
+                }
+            }
+            .Rename(value) => { s.name = value.clone()
+                s.error.clear() }
+            .Add => add_project(mut s, mut cmds)
+            .Dismiss(key) => s.notices.retain { notice => notice.key != key }
+        }
+    }
+}
+
+/// Run the workspace, its secondary pages or a specific open-panel scene.
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let scenes = ["projects", "deployments", "settings", "drawer-open", "modal-open", "palette-open", "dark"]
+        poraui.capture.command_themed<Model, Msg>("PoraUI · Workspace", scenes,
+            { _ => poraui.capture.Size { width: 1040, height: 720 } }, { s => .Some(s.theme.is_dark()) }, create)
+    }
+}

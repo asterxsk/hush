@@ -1,0 +1,122 @@
+/// Zooming into part of a chart: drag a range, scroll sideways, move the range bar or use the keys.
+namespace poraui
+
+priv const RANGE_ROW: f32 = 18.0
+priv const KEY_ZOOM: f32 = 0.6
+
+// Spring one end of the window. A gesture lands at once, so the plot stays under the finger.
+priv fn window_end<Msg>(mut v: ui.View<Msg>, name: str, aim: f32, glide: bool) -> f32 {
+    if !glide && !v.springs.probing && continuous(v) {
+        let id = v.scope_id().child(name)
+        for s in mut v.springs.items { if s.id == id { s.track = ui.motion.Track.rest(aim) } }
+    }
+    let now = v.spring(name, aim, motion.REFLOW)
+    if glide { land_in_proportion(mut v, name, aim) }
+    now
+}
+
+// Grow or shrink a window around the point that must stay still, given as a share of its width.
+priv fn zoom_by(from: f32, span: f32, count: u64, factor: f32, pivot: f32, glide: bool) -> ChartEvent {
+    let n = count.to_f32()
+    let next = std.f32.clamp(span * factor, std.f32.min(2.0, n), n)
+    if next >= n - WINDOW_SLACK { return .Zoom { from: 0.0, to: 0.0, glide } }
+    let start = std.f32.clamp(from + (span - next) * pivot, 0.0, n - next)
+    .Zoom { from: start, to: start + next, glide }
+}
+
+/// What a wheel or trackpad does to the window, or None to let the page scroll. Sideways pans once
+/// zoomed in, whichever way the categories run. Up and down zoom only with a modifier held, so a chart
+/// never traps the page.
+priv fn wheel_zoom(g: Plot, state: ChartState, count: u64, pivot: f32, dx: f32, dy: f32, mods: ui.Mods) -> Option<ChartEvent> {
+    if !dx.is_finite() || !dy.is_finite() { return .None }
+    // Start from where the window is heading, so quick steps add up while it still glides.
+    let (from, to) = chart_window(state, count)
+    let span = to - from
+    if (mods.cmd || mods.ctrl || mods.opt) && dy != 0.0 {
+        return .Some(zoom_by(from, span, count, std.f32.exp(std.f32.clamp(dy, -60.0, 60.0) * 0.01), pivot, false))
+    }
+    if !state.is_zoomed(count) || dx.abs() <= dy.abs() { return .None }
+    let by = dx / std.f32.max(1.0, plot_length(g)) * span * (if g.rtl && !g.flip { -1.0 } else { 1.0 })
+    let start = std.f32.clamp(from + by, 0.0, std.f32.max(0.0, count.to_f32() - span))
+    .Some(.Zoom { from: start, to: start + span, glide: false })
+}
+
+priv fn zoom_keys<Msg>(mut v: ui.View<Msg>, state: ChartState, at: Option<u64>, count: u64, send: (ChartEvent) -> Msg) {
+    let (from, to) = chart_window(state, count)
+    let span = to - from
+    let place = if at is .Some(i) { (i.to_f32() + 0.5 - from) / std.f32.max(1.0, span) } else { 0.5 }
+    let pivot = if place >= 0.0 && place <= 1.0 { place } else { 0.5 }
+    let closer = zoom_by(from, span, count, KEY_ZOOM, pivot, true)
+    let wider = zoom_by(from, span, count, 1.0 / KEY_ZOOM, pivot, true)
+    // Plus shares its key with equals on many layouts, so take both, with and without Shift.
+    for shift in [false, true] {
+        v.on_key(.Char { ch: 43 }, ui.Mods { shift }, send(closer))
+        v.on_key(.Char { ch: 61 }, ui.Mods { shift }, send(closer))
+        v.on_key(.Char { ch: 45 }, ui.Mods { shift }, send(wider))
+    }
+    v.on_key(.Char { ch: 48 }, ui.Mods {}, send(.Zoom { from: 0.0, to: 0.0, glide: true }))
+}
+
+priv fn paint_selection<Msg>(mut v: ui.View<Msg>, g: Plot, state: ChartState, count: u64, t: poraui.theme.Theme) {
+    let .Some(anchor) = state.anchor else { return }
+    let .Some(end) = inspected(state, count) else { return }
+    let start = std.num.min(anchor.to_u64(), count - 1)
+    if start == end { return }
+    let half: f32 = if g.bands { plot_slot(g) * 0.5 } else { 0.0 }
+    let a = plot_middle(g, start)
+    let b = plot_middle(g, end)
+    let edge = if g.flip { g.top } else { g.left }
+    let from = std.f32.max(edge, std.f32.min(a, b) - half)
+    let to = std.f32.min(edge + plot_length(g), std.f32.max(a, b) + half)
+    if to <= from { return }
+    let box = if g.flip { ui.Rect.new(g.left, from, g.iw, to - from) } else { ui.Rect.new(from, g.top, to - from, g.ih) }
+    place(mut v, "selection", 0, box.x, box.y) { mut v =>
+        let style = ui.Style { bg: .Some(ink(poraui.core.with_alpha(t.accent, if t.is_dark() { 0.05 } else { 0.1 }))), radius: 4.0 }
+        v.rect("band", ui.Box { w: .Fixed(box.w), h: .Fixed(box.h), style: v.style(style) })
+    }
+}
+
+// Pointer position on the range bar as a category. The bar is as long as the plot.
+priv fn range_position(g: Plot, count: u64, at: f32, length: f32) -> f32 {
+    let r = if length > 0.0 && at.is_finite() { at / length } else { 0.0 }
+    (if g.rtl && !g.flip { 1.0 - r } else { r }) * count.to_f32()
+}
+
+/// Where the window sits in the whole range: below the plot, or at the far side of sideways bars. It works with a finger as well as a mouse. The keys and
+/// the spoken description cover the rest, so it stays out of the tab order.
+priv fn range_bar<Msg>(mut v: ui.View<Msg>, g: Plot, state: ChartState, count: u64, disabled: bool, t: poraui.theme.Theme, send: (ChartEvent) -> Msg) {
+    let n = count.to_f32()
+    if count < 3 { return }
+    let share = poraui.core.unit(g.span / n)
+    let length = plot_length(g)
+    let long = std.f32.max(std.f32.min(24.0, length), length * share)
+    let start = if n - g.span > WINDOW_SLACK { (length - long) * poraui.core.unit(g.from / (n - g.span)) } else { 0.0 }
+    let at = if g.rtl && !g.flip { length - long - start } else { start }
+    let flip = g.flip
+    let (x, y) = if !flip { (g.left, g.h - RANGE_ROW) } else if g.rtl { (0.0f32, g.top) } else { (g.w - RANGE_ROW, g.top) }
+    place(mut v, "range", 0, x, y) { mut v =>
+        v.stack("bar", ui.Box { w: .Fixed(if flip { RANGE_ROW } else { length }), h: .Fixed(if flip { length } else { RANGE_ROW }) }) { mut v =>
+            v.decorative()
+            let held = state.held.is_some()
+            let lit = poraui.core.unit(v.spring("lit", if !disabled && (held || v.is_hovered(v.scope_id())) { 1.0 } else { 0.0 }, motion.SNAP))
+            let thumb = poraui.core.mix_oklab(t.edge(true), t.muted, (if g.zoomed { 0.45 } else { 0.0 }) + 0.4 * lit)
+            place(mut v, "track", 0, if flip { 7.0 } else { 0.0 }, if flip { 0.0 } else { 7.0 }) { mut v =>
+                v.rect("fill", ui.Box { w: .Fixed(if flip { 4.0 } else { length }), h: .Fixed(if flip { length } else { 4.0 }), style: v.style(solid(t.chart_grid(), 2.0)) })
+            }
+            place(mut v, "thumb", 0, if flip { 7.0 } else { at }, if flip { at } else { 7.0 }) { mut v =>
+                v.rect("fill", ui.Box { w: .Fixed(if flip { 4.0 } else { long }), h: .Fixed(if flip { long } else { 4.0 }), style: v.style(solid(thumb, 2.0)) })
+            }
+        }
+        if disabled || !g.zoomed { return }
+        v.on_input { move e =>
+            let at = if flip { range_position(g, count, e.y, e.rect.h) } else { range_position(g, count, e.x, e.rect.w) }
+            match e.kind {
+                .Down { button, .. } => if button == .Left { .Send(send(.Pan { at })) } else { .Pass }
+                .Move => if state.held.is_some() { .Send(send(.Pan { at })) } else { .Pass }
+                .Up { .. } => .Send(send(.Drop))
+                .Cancel => .Send(send(.Leave))
+                _ => .Pass
+            }
+        }
+    }
+}

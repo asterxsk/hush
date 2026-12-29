@@ -1,0 +1,359 @@
+/// Several measures around one center, to compare the shape of a few subjects.
+namespace poraui
+
+/// Radar chart options.
+@derive(Copy)
+pub struct Radar {
+    /// Height in points without the legend, default 280. Narrower containers shrink it.
+    pub size: f32 = 280.0
+    /// Overall width in points, default 360, with room for the names on both sides.
+    pub width: f32 = 360.0
+    /// About how many rings the grid has, from 1 to 10, default 4.
+    pub levels: u8 = 4
+    /// Draw the grid as circles instead of straight edges, off by default.
+    pub round: bool = false
+    /// Rings and spokes, on by default.
+    pub grid: bool = true
+    /// Category names around the edge, on by default.
+    pub axes: bool = true
+    /// Numbers on the rings, off by default.
+    pub scale: bool = false
+    /// Wash the area inside each shape, on by default.
+    pub fill: bool = true
+    /// Mark every value, on by default.
+    pub points: bool = true
+    /// Legend switches, on by default. A single series never needs one.
+    pub legend: bool = true
+    /// Readout beside the inspected category, on by default.
+    pub tooltip: bool = true
+    /// Grow in once and glide between data updates, on by default. Reduced motion skips both.
+    pub animate: bool = true
+    /// Color behind the chart, used for rings around points. Defaults to the theme's surface.
+    pub ground: Option<poraui.core.RgbaColor> = .None
+    /// Dim the chart and ignore input, off by default.
+    pub disabled: bool = false
+}
+
+// Space between the web and the names around it.
+priv const NAME_GAP: f32 = 10.0
+
+priv struct Web {
+    w: f32
+    h: f32
+    r: f32
+    count: u64
+    lo: f64
+    hi: f64
+    phase: f32
+    rtl: bool
+    ground: poraui.core.RgbaColor
+    vis: [f32; 64] = [1.0; 64]
+}
+
+// Direction of a spoke. The first points up, and the rest follow the reading direction.
+priv fn Web.spoke(w: Web, index: u64) -> (f32, f32) { spoke_at(index, w.count, w.rtl) }
+
+priv fn spoke_at(index: u64, count: u64, rtl: bool) -> (f32, f32) {
+    let (sin, cos) = std.f32.sin_cos(index.to_f32() / std.num.max(1, count).to_f32() * std.f32.TAU - std.f32.TAU * 0.25)
+    (if rtl { -cos } else { cos }, sin)
+}
+
+priv fn Web.point(w: Web, index: u64, ratio: f32) -> ui.canvas.Pt {
+    let (x, y) = w.spoke(index)
+    ui.canvas.Pt.new(w.w * 0.5 + x * w.r * ratio, w.h * 0.5 + y * w.r * ratio)
+}
+
+priv fn Web.ratio(w: Web, value: f64) -> f32 {
+    if !(w.hi > w.lo) || !value.is_finite() { return 0.0 }
+    poraui.core.unit(((value - w.lo) / (w.hi - w.lo)).to_f32())
+}
+
+// Distance of a value from the center, or None at a gap.
+priv fn Web.level(w: Web, data: ChartData, series: u64, index: u64) -> Option<f32> {
+    let x = chart_sample(data, series, index, w.phase)
+    if x.is_finite() { .Some(w.ratio(x)) } else { .None }
+}
+
+// The spoke nearest to a point. The center belongs to none.
+priv fn Web.hit(w: Web, x: f32, y: f32) -> Option<u64> {
+    let dx = (x - w.w * 0.5) * (if w.rtl { -1.0 } else { 1.0 })
+    let dy = y - w.h * 0.5
+    let far = std.f32.hypot(dx, dy)
+    if w.count == 0 || far < 4.0 || far > w.r + 40.0 { return .None }
+    let turn = (std.f32.atan2(dy, dx) / std.f32.TAU + 1.25) % 1.0
+    .Some(std.f32.round(turn * w.count.to_f32()).to_u64() % w.count)
+}
+
+priv fn web_grid<Msg>(mut v: ui.View<Msg>, w: Web, scale: poraui.core.ChartScale, round: bool, t: poraui.theme.Theme) {
+    let hair = ui.canvas.StrokeStyle { width: 1.0, ink: ink(t.chart_grid()) }
+    let rim = ui.canvas.StrokeStyle { width: 1.0, ink: ink(t.edge(false)) }
+    let center = ui.canvas.Pt.new(w.w * 0.5, w.h * 0.5)
+    v.canvas_static("spokes", ui.Size { w: w.w, h: w.h }) { mut ctx =>
+        for i in 0..w.count { ctx.line(center, w.point(i, 1.0), hair) }
+    }
+    let ticks = scale.ticks()
+    for k in 0..ticks + 1 {
+        // The last pass draws the rim, which a fixed end can leave between two ticks.
+        let ratio = if k == ticks { 1.0 } else { ((scale.tick(k) - w.lo) / std.f64.max(1.0e-300, w.hi - w.lo)).to_f32() }
+        if !(ratio > 0.01) || (k < ticks && ratio > 0.99) { continue }
+        let line = if k == ticks { rim } else { hair }
+        v.canvas_static("level$k", ui.Size { w: w.w, h: w.h }) { mut ctx =>
+            if round {
+                ctx.arc(center, w.r * ratio, 0.0, std.f32.TAU, line)
+                return
+            }
+            for i in 0..w.count { ctx.line(w.point(i, ratio), w.point((i + 1) % w.count, ratio), line) }
+        }
+    }
+}
+
+priv fn paint_shape<Msg>(mut v: ui.View<Msg>, data: ChartData, w: Web, series: u64, spec: Radar, enter: f32, at: Option<u64>, t: poraui.theme.Theme) {
+    let shown = w.vis[series]
+    if shown <= 0.001 { return }
+    let color = series_color(data, t, series)
+    let grow = enter * shown
+    let count = w.count
+    if spec.fill {
+        let wash = t.chart_wash(color)
+        let deep: f32 = if t.is_dark() { 0.2 } else { 0.26 }
+        v.canvas_static("fill$series", ui.Size { w: w.w, h: w.h }) { mut ctx =>
+            let center = ui.canvas.Pt.new(w.w * 0.5, w.h * 0.5)
+            for i in 0..count {
+                let j = (i + 1) % count
+                let .Some(a) = w.level(data, series, i) else { continue }
+                let .Some(b) = w.level(data, series, j) else { continue }
+                // Only the outer edge is soft. Two triangles cover the inner ones exactly once.
+                let sharp = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA
+                ctx.tri(center, w.point(i, a * grow), w.point(j, b * grow), fade(wash, 0.05 * shown), fade(wash, deep * shown), fade(wash, deep * shown), sharp)
+            }
+        }
+    }
+    let line = ui.canvas.StrokeStyle { width: 2.0, ink: ink(poraui.core.mix_oklab(w.ground, color, shown)), caps: ui.CAP_ROUND }
+    v.canvas_static("line$series", ui.Size { w: w.w, h: w.h }) { mut ctx =>
+        let run: Option<f32> = if data.columns[series].dashed { .Some(0.0) } else { .None }
+        for i in 0..count {
+            let j = (i + 1) % count
+            let .Some(a) = w.level(data, series, i) else { continue }
+            let .Some(b) = w.level(data, series, j) else { continue }
+            if run is .Some(before) {
+                let now = before
+                dash_piece(mut ctx, w.point(i, a * grow), w.point(j, b * grow), mut now, ui.canvas.StrokeStyle { caps: ui.CAP_DASH, dash_period: DASH, dash_duty: 0.6, ..line })
+                run = .Some(now)
+            } else { ctx.line(w.point(i, a * grow), w.point(j, b * grow), line) }
+        }
+    }
+    if shown < 0.5 { return }
+    v.canvas_static("points$series", ui.Size { w: w.w, h: w.h }) { mut ctx =>
+        for i in 0..count {
+            let lit = at == .Some(i)
+            if !lit && !(spec.points && count <= 24) { continue }
+            let .Some(a) = w.level(data, series, i) else { continue }
+            let p = w.point(i, a * grow)
+            ctx.line(p, p, ui.canvas.StrokeStyle { width: if lit { 12.0 } else { 9.0 }, ink: ink(w.ground), caps: ui.CAP_ROUND })
+            ctx.line(p, p, ui.canvas.StrokeStyle { width: if lit { 8.0 } else { 5.0 }, ink: line.ink, caps: ui.CAP_ROUND })
+        }
+    }
+}
+
+// Width a name may take. Longer ones end in an ellipsis.
+priv fn spoke_name<Msg>(mut v: ui.View<Msg>, data: ChartData, index: u64, width: f32, t: poraui.theme.Theme) -> f32 {
+    std.f32.min(width * 0.32, std.f32.ceil(measure_ui_text(mut v, data.labels[index], font(t.font_xs, ui.FACE_REGULAR))) + 2.0)
+}
+
+// The largest web that leaves every name inside the box.
+priv fn web_radius<Msg>(mut v: ui.View<Msg>, data: ChartData, count: u64, width: f32, height: f32, axes: bool, t: poraui.theme.Theme) -> f32 {
+    let r = std.f32.min(width, height) * 0.5 - 6.0
+    if !axes { return std.f32.max(16.0, r) }
+    for i in 0..count {
+        let (x, y) = spoke_at(i, count, false)
+        let across = x.abs()
+        let name = spoke_name(mut v, data, i, width, t)
+        let beside = if across > 0.2 { name } else { name * 0.5 }
+        if across > 0.02 { r = std.f32.min(r, (width * 0.5 - beside) / across - NAME_GAP) }
+        r = std.f32.min(r, (height * 0.5 - TICK_HEIGHT) / std.f32.max(0.2, y.abs()) - NAME_GAP * 0.4)
+    }
+    std.f32.max(16.0, r)
+}
+
+// Where a name goes: beside the rim, on the side its spoke points to.
+priv fn name_box<Msg>(mut v: ui.View<Msg>, data: ChartData, w: Web, index: u64, t: poraui.theme.Theme) -> ui.Rect {
+    let (x, y) = w.spoke(index)
+    let wide = spoke_name(mut v, data, index, w.w, t)
+    let ax = w.w * 0.5 + x * (w.r + NAME_GAP)
+    let ay = w.h * 0.5 + y * (w.r + NAME_GAP * 0.4) + y * TICK_HEIGHT * 0.5
+    let left = if x > 0.2 { ax } else if x < -0.2 { ax - wide } else { ax - wide * 0.5 }
+    ui.Rect.new(std.f32.clamp(left, 0.0, std.f32.max(0.0, w.w - wide)), std.f32.clamp(ay - TICK_HEIGHT * 0.5, 0.0, w.h - TICK_HEIGHT), wide, TICK_HEIGHT)
+}
+
+priv fn names_clash(a: ui.Rect, b: ui.Rect) -> bool { a.x < b.x + b.w && b.x < a.x + a.w && a.y + 2.0 < b.y + b.h && b.y + 2.0 < a.y + a.h }
+
+// Names on a crowded rim would run into each other, so skip some of them evenly.
+priv fn name_stride(boxes: [ui.Rect; 64], count: u64) -> u64 {
+    let stride: u64 = 1
+    while stride < count {
+        let clash = false
+        let i: u64 = stride
+        while i < count && !clash {
+            let k: u64 = 0
+            while k < i && !clash {
+                clash = names_clash(boxes[i], boxes[k])
+                k += stride
+            }
+            i += stride
+        }
+        if !clash { return stride }
+        stride += 1
+    }
+    stride
+}
+
+priv fn web_names<Msg>(mut v: ui.View<Msg>, data: ChartData, w: Web, at: Option<u64>, t: poraui.theme.Theme) {
+    let boxes: [ui.Rect; 64] = [ui.Rect.zero(); 64]
+    for i in 0..w.count { boxes[i] = name_box(mut v, data, w, i, t) }
+    let stride = name_stride(boxes, w.count)
+    let i: u64 = 0
+    while i < w.count {
+        let box = boxes[i]
+        let (x, _y) = w.spoke(i)
+        let lit = at == .Some(i)
+        place(mut v, "name", i, box.x, box.y) { mut v =>
+            let style = ui.Style { text_align: .Some(if x > 0.2 { .Left } else if x < -0.2 { .Right } else { .Center }), ..label_style(if lit { t.foreground } else { t.muted }, t.font_xs, ui.FACE_REGULAR) }
+            v.text_box("text", data.labels[i], .Fixed(box.w), .Fixed(TICK_HEIGHT), v.style(style))
+        }
+        i += std.num.max(1, stride)
+    }
+}
+
+// Share of `b` that a readout at `a` covers.
+priv fn covered(a: ui.Rect, b: ui.Rect) -> f32 {
+    let across = std.f32.min(a.x + a.w, b.x + b.w) - std.f32.max(a.x, b.x)
+    let down = std.f32.min(a.y + a.h, b.y + b.h) - std.f32.max(a.y, b.y)
+    if across <= 0.0 || down <= 0.0 { 0.0 } else { across * down / std.f32.max(1.0, b.w * b.h) }
+}
+
+/// Corner for the readout of one spoke: the place around its name that hides the least. Its own name
+/// and points matter most, then the other names and points.
+priv fn web_tip<Msg>(mut v: ui.View<Msg>, data: ChartData, state: ChartState, w: Web, index: u64, wide: f32, tall: f32, named: bool, t: poraui.theme.Theme) -> (f32, f32) {
+    let rim = w.point(index, 1.0)
+    let own = if named { name_box(mut v, data, w, index, t) } else { ui.Rect.new(rim.x - 6.0, rim.y - 6.0, 12.0, 12.0) }
+    let right = rim.x >= w.w * 0.5
+    let outward = if right { rim.x + 12.0 } else { rim.x - 12.0 - wide }
+    let inward = if right { rim.x - 12.0 - wide } else { rim.x + 12.0 }
+    let (above, below) = (own.y - tall - 6.0, own.y + own.h + 6.0)
+    let (first, second) = if rim.y <= w.h * 0.5 { (above, below) } else { (below, above) }
+    let level = own.y + own.h * 0.5 - tall * 0.5
+    // Toward the middle, there is often room beside the web once past the spoke's own points.
+    let (high, low) = (own.y, own.y + own.h)
+    for s in 0..std.num.min(CHART_LIMIT, data.series()) {
+        if state.is_visible(s) && w.level(data, s, index) is .Some(level) {
+            let y = w.point(index, level).y
+            high = std.f32.min(high, y - 6.0)
+            low = std.f32.max(low, y + 6.0)
+        }
+    }
+    let past = if rim.y <= w.h * 0.5 { low + 6.0 } else { high - tall - 6.0 }
+    let (near, far) = if right != w.rtl { (own.x + own.w + 8.0, own.x - wide - 8.0) } else { (own.x - wide - 8.0, own.x + own.w + 8.0) }
+    let best = (0.0f32, 0.0f32)
+    let least = std.f32.INFINITY
+    for (x, y) in [(outward, first), (near, level), (far, level), (outward, second), (outward, past), (inward, first), (inward, second)] {
+        let box = ui.Rect.new(std.f32.clamp(x, 0.0, std.f32.max(0.0, w.w - wide)), std.f32.clamp(y, 0.0, std.f32.max(0.0, w.h - tall)), wide, tall)
+        let cost: f32 = 16.0 * covered(box, own)
+        for i in 0..w.count {
+            // On a crowded web some points always hide, so only the spoke's own count.
+            if i != index && w.count > 12 { continue }
+            for s in 0..std.num.min(CHART_LIMIT, data.series()) {
+                if !state.is_visible(s) { continue }
+                if w.level(data, s, i) is .Some(level) {
+                    let p = w.point(i, level)
+                    cost += (if i == index { 4.0 } else { 0.3 }) * covered(box, ui.Rect.new(p.x - 5.0, p.y - 5.0, 10.0, 10.0))
+                }
+            }
+        }
+        if named { for i in 0..w.count { if i != index { cost += covered(box, name_box(mut v, data, w, i, t)) } } }
+        if cost < least - 0.01 {
+            least = cost
+            best = (box.x, box.y)
+        }
+    }
+    best
+}
+
+// Numbers beside the first spoke, just inside their ring and on the side the reader starts from.
+priv fn web_scale<Msg>(mut v: ui.View<Msg>, data: ChartData, w: Web, scale: poraui.core.ChartScale, t: poraui.theme.Theme) {
+    for k in 0..scale.ticks() {
+        let ratio = ((scale.tick(k) - w.lo) / std.f64.max(1.0e-300, w.hi - w.lo)).to_f32()
+        if !(ratio > 0.01) || ratio > 1.01 { continue }
+        let label = data.text(scale.tick(k))
+        let wide = std.f32.ceil(measure_ui_text(mut v, label, font(t.font_xs, ui.FACE_REGULAR))) + 6.0
+        let y = w.h * 0.5 - w.r * ratio
+        place(mut v, "tick", k, if w.rtl { w.w * 0.5 + 6.0 } else { w.w * 0.5 - 6.0 - wide }, y + 1.0) { mut v =>
+            let style = ui.Style { text_align: .Some(.Center), bg: .Some(ink(poraui.core.with_alpha(w.ground, 0.7))), radius: 4.0, ..label_style(t.muted, t.font_xs, ui.FACE_REGULAR) }
+            v.text_box("text", label, .Fixed(wide), .Fixed(TICK_HEIGHT), v.style(style))
+        }
+    }
+}
+
+priv fn web_range(data: ChartData, state: ChartState, count: u64, levels: u8) -> Option<poraui.core.ChartScale> {
+    let (lo, hi) = chart_extent(data, state, false, 0, 0, count)?
+    let nice = poraui.core.ChartScale.nice(data.min ?? std.f64.min(0.0, lo), data.max ?? std.f64.max(0.0, hi), std.num.clamp(levels.to_u64(), 1u64, 10u64))
+    .Some(nice.within(data.min, data.max))
+}
+
+priv fn web_action<Msg>(mut v: ui.View<Msg>, title: str, turn: Turn, w: Web, send: (ChartEvent) -> Msg) {
+    turn_action(mut v, title, turn, { x, y => w.hit(x, y) }, send)
+}
+
+/// Compare a few subjects across three or more measures that share one scale, such as scores out of
+/// ten. Categories are the spokes and series are the shapes. Two or three shapes stay easy to tell apart.
+///
+/// The chart is one tab stop. Arrow keys walk around the spokes and read out every shape.
+pub fn radar_chart<Msg>(mut v: ui.View<Msg>, key: str, title: str, data: ChartData, state: ChartState, t: poraui.theme.Theme, spec: Radar, send: (ChartEvent) -> Msg) {
+    let width = chart_width(mut v, spec.width, false, 360.0, 96.0)
+    let h = std.f32.min(sane(spec.size, 280.0, 96.0), std.f32.max(96.0, width))
+    let rtl = v.rtl()
+    let count = if data.series() == 0 { 0 } else { std.num.min(CHART_LIMIT, data.len()) }
+    let mark: Mark = if spec.fill { .Block } else { .Line }
+    v.col(key, ui.Box { w: .Fixed(width), gap: 8.0, align: .Center, style: v.style(ui.Style { opacity: opacity(t, spec.disabled) }) }) { mut v =>
+        v.stack("plot", ui.Box { w: .Fixed(width), h: .Fixed(h), style: v.style(ui.Style { direction: .LeftToRight }) }) { mut v =>
+            let at: Option<u64> = if spec.disabled { .None } else { inspected(state, count) }
+            let found: Option<poraui.core.ChartScale> = if count == 0 { .None } else { web_range(data, state, count, spec.levels) }
+            let scale = found ?? poraui.core.ChartScale {}
+            let w = Web {
+                w: width, h, r: web_radius(mut v, data, count, width, h, spec.axes, t), count, phase: morph_phase(mut v, data, spec.animate)
+                lo: axis_end(mut v, "lo", scale.lo), hi: axis_end(mut v, "hi", scale.hi), rtl, ground: spec.ground ?? t.surface
+            }
+            series_presence(mut v, data.series(), state, mut w.vis)
+            let enter = entrance(mut v, "enter", spec.animate, motion.DRIFT)
+            if found.is_some() {
+                v.stack("marks", ui.Box { h: .Fill }) { mut v =>
+                    v.decorative()
+                    if spec.grid { web_grid(mut v, w, scale, spec.round, t) }
+                    if at is .Some(i) {
+                        v.canvas_static("cursor", ui.Size { w: width, h }) { mut ctx =>
+                            ctx.line(ui.canvas.Pt.new(width * 0.5, h * 0.5), w.point(i, 1.0), ui.canvas.StrokeStyle { width: 1.0, ink: ink(t.edge(true)) })
+                        }
+                    }
+                    for s in 0..std.num.min(CHART_LIMIT, data.series()) { paint_shape(mut v, data, w, s, spec, enter, at, t) }
+                    if spec.scale { web_scale(mut v, data, w, scale, t) }
+                    if spec.axes { web_names(mut v, data, w, at, t) }
+                }
+            } else { chart_notice(mut v, if count > 0 && state.hidden != 0 { "Every series is hidden" } else { "No data" }, t) }
+            v.rect("ring", ui.Box { h: .Fill, style: v.style(ui.Style { focus_for: v.scope_id().child("action"), radius: 12.0 }) })
+            let off = spec.disabled || found.is_none()
+            let last = if count > 0 { count - 1 } else { 0 }
+            let turn = Turn {
+                at, first: 0, last, next: if at is .Some(i) { if i >= last { 0 } else { i + 1 } } else { 0 }
+                back: if at is .Some(i) && i > 0 { i - 1 } else { last }, rtl, wide: width, disabled: off
+            }
+            web_action(mut v, title, turn, w, send)
+            if at is .Some(i) { describe_point(mut v, data, state, i, Plot { w: width, h, iw: width, ih: h, count, ground: w.ground }, 0) }
+            else { v.describe(disabled_flag(off), data.summary) }
+            if at is .Some(i) && spec.tooltip && found.is_some() {
+                let f = tip_frame(mut v, data, false, state, i, width, mark, .Off, t)
+                let (x, y) = web_tip(mut v, data, state, w, i, f.width, f.height, spec.axes, t)
+                chart_tip(mut v, data, false, state, i, x, y, -1.0, width, h, mark, rtl, .Off, t)
+            }
+        }
+        if spec.legend && data.series() > 1 { let _ = chart_legend(mut v, data, false, state, width, mark, true, t, spec.disabled, send) }
+    }
+}

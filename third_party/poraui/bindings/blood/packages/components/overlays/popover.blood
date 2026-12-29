@@ -1,0 +1,406 @@
+/// Collision-aware overlays resolve anchor placement in 1/64-point coordinates.
+namespace poraui
+
+/// Position, dimensions and modality of a popover.
+@derive(Copy)
+pub struct Popover {
+    /// Trigger rectangle in root coordinates, default the origin.
+    pub anchor: ui.Rect = ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    /// Preferred side, default BottomStart.
+    pub placement: poraui.core.Placement = .BottomStart
+    /// Desired width, default 256 points.
+    pub width: f32 = 256.0
+    /// Height estimate and upper bound, default 160 points.
+    pub height: f32 = 160.0
+    /// Trigger gap, default 6 points.
+    pub offset: f32 = 6.0
+    /// Content inset, default 16 points.
+    pub padding: f32 = 16.0
+    /// Capture outside presses to dismiss, enabled by default.
+    pub dismiss_outside: bool = true
+}
+
+@derive(Copy, Eq)
+priv enum AnchorAlign { Start, Center, End }
+
+// Returns (vertical, before, cross_align) in physical coordinates after RTL resolution.
+priv fn placement_axes(p: poraui.core.Placement, rtl: bool) -> (bool, bool, AnchorAlign) {
+    match p {
+        .Top => (true, true, .Center)
+        .Bottom => (true, false, .Center)
+        .Left => (false, true, .Center)
+        .Right => (false, false, .Center)
+        .TopLeft => (true, true, .Start)
+        .TopRight => (true, true, .End)
+        .BottomLeft => (true, false, .Start)
+        .BottomRight => (true, false, .End)
+        .LeftTop => (false, true, .Start)
+        .LeftBottom => (false, true, .End)
+        .RightTop => (false, false, .Start)
+        .RightBottom => (false, false, .End)
+        .TopStart => (true, true, if rtl { .End } else { .Start })
+        .TopEnd => (true, true, if rtl { .Start } else { .End })
+        .BottomStart => (true, false, if rtl { .End } else { .Start })
+        .BottomEnd => (true, false, if rtl { .Start } else { .End })
+        .Start => (false, !rtl, .Center)
+        .StartTop => (false, !rtl, .Start)
+        .StartBottom => (false, !rtl, .End)
+        .End => (false, rtl, .Center)
+        .EndTop => (false, rtl, .Start)
+        .EndBottom => (false, rtl, .End)
+    }
+}
+
+priv fn pt64(n: f32) -> i64 {
+    if !n.is_finite() { return 0 }
+    std.f32.round(std.f32.clamp(n, -1000000.0, 1000000.0) * 64.0).to_i64()
+}
+
+/// Flip on the main axis and shift on the cross axis. Clamp oversized panels before placement.
+pub fn Popover.resolve(p: Popover, viewport: ui.Size, rtl: bool) -> ui.Rect {
+    let a = p.anchor
+    let vw = std.num.max(0i64, pt64(viewport.w))
+    let vh = std.num.max(0i64, pt64(viewport.h))
+    let ax0 = pt64(a.x)
+    let ay0 = pt64(a.y)
+    let aw = std.num.max(0i64, pt64(a.w))
+    let ah = std.num.max(0i64, pt64(a.h))
+    let gap = pt64(p.offset)
+    let margin = 512i64
+    let pw = std.num.max(64i64, std.num.min(pt64(p.width), vw - 1024))
+    let ph = std.num.max(64i64, std.num.min(pt64(p.height), vh - 1024))
+
+    let (vertical, before, align) = placement_axes(p.placement, rtl)
+    let a_main0 = if vertical { ay0 } else { ax0 }
+    let a_main1 = a_main0 + (if vertical { ah } else { aw })
+    let a_cross0 = if vertical { ax0 } else { ay0 }
+    let a_cross_len = if vertical { aw } else { ah }
+    let main_size = if vertical { ph } else { pw }
+    let main_lo = margin
+    let main_hi = (if vertical { vh } else { vw }) - margin
+    let cross_size = if vertical { pw } else { ph }
+    let cross_lo = margin
+    let cross_hi = (if vertical { vw } else { vh }) - margin
+
+    let before_pos = a_main0 - main_size - gap
+    let after_pos = a_main1 + gap
+    let main_pos = if before { before_pos } else { after_pos }
+    if !(main_pos >= main_lo && main_pos + main_size <= main_hi) {
+        let opp_pos = if before { after_pos } else { before_pos }
+        let before_sp = std.num.max(0i64, std.num.min(a_main0 - gap, main_hi) - main_lo)
+        let after_sp = std.num.max(0i64, main_hi - std.num.max(a_main1 + gap, main_lo))
+        let cur_sp = if before { before_sp } else { after_sp }
+        let opp_sp = if before { after_sp } else { before_sp }
+        if (opp_pos >= main_lo && opp_pos + main_size <= main_hi) || opp_sp > cur_sp {
+            main_pos = opp_pos
+        }
+    }
+
+    let raw_cross = match align {
+        .Start => a_cross0
+        .Center => a_cross0 + (a_cross_len - cross_size) / 2
+        .End => a_cross0 + a_cross_len - cross_size
+    }
+    let cross_pos = std.num.clamp(raw_cross, cross_lo, std.num.max(cross_lo, cross_hi - cross_size))
+    let final_main = if main_hi - main_lo < main_size { main_lo } else { main_pos }
+    let rx = if vertical { cross_pos } else { final_main }
+    let ry = if vertical { final_main } else { cross_pos }
+    let x = std.num.clamp(rx, 0i64, std.num.max(0i64, vw - pw))
+    let y = std.num.clamp(ry, 0i64, std.num.max(0i64, vh - ph))
+    ui.Rect.new(x.to_f32() / 64.0, y.to_f32() / 64.0, pw.to_f32() / 64.0, ph.to_f32() / 64.0)
+}
+
+priv fn popover_layer<Msg: std.Clone + std.Storable>(
+    mut v: ui.View<Msg>, key: str, t: poraui.theme.Theme, spec: Popover, radius: f32,
+    is_dialog: bool, move dismiss: Msg, body: (mut ui.View<Msg>) -> ()
+) {
+    let pos = spec.resolve(ui.Size { w: v.width(), h: v.height() }, v.rtl())
+    let layer = ui.Style { blocks_input: spec.dismiss_outside, ..layer_motion(motion.SWIFT, anchor_enter_dy(pos, spec.anchor)) }
+    if !spec.dismiss_outside {
+        v.stack_at(key, 0, ui.Box { h: .Fill }) { mut v =>
+            v.key(.Escape, ui.Mods {}, dismiss.clone())
+        }
+    }
+    v.stack(key, ui.Box { h: .Fill, style: v.style(layer) }) { mut v =>
+        if spec.dismiss_outside { v.key(.Escape, ui.Mods {}, dismiss.clone()) }
+        let outside = if spec.dismiss_outside { dismiss_target(mut v, "outside", "Dismiss popover", dismiss.clone()) }
+            else { ui.Id.none() }
+        v.col("place", ui.Box { h: .Fill, pad: ui.Insets { left: pos.x, top: pos.y } }) { mut v =>
+            let base = floating(t, radius, motion.SWIFT, spec.dismiss_outside)
+            let panel = ui.Style { clip_children: true, focus_for: outside, ..base }
+            v.col("panel", ui.Box { w: .Fixed(pos.w), max_h: pos.h, gap: 8.0, pad: ui.Insets.all(spec.padding), style: v.style(panel) }) { mut v =>
+                if is_dialog { v.describe_dialog() }
+                body(mut v)
+            }
+        }
+    }
+}
+
+/// Place a floating panel as the last child of the viewport stack. Omit it when closed.
+pub fn popover<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, t: poraui.theme.Theme, spec: Popover, move dismiss: Msg, body: (mut ui.View<Msg>) -> ()) {
+    popover_layer(mut v, key, t, spec, t.capped(t.radius * 3.0), true, move dismiss, body)
+}
+
+/// Nonblocking rich preview. Keep mounted while either the trigger or card holds hover or focus.
+pub fn hover_card<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, t: poraui.theme.Theme, spec: Popover, move dismiss: Msg, body: (mut ui.View<Msg>) -> ()) {
+    popover_layer(mut v, key, t, Popover { dismiss_outside: false, ..spec }, t.capped(t.radius * 3.0), false, move dismiss, body)
+}
+
+/// Tooltip panel. Use hover_target or a focused trigger to control presence.
+pub fn tooltip<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, message: str, t: poraui.theme.Theme, spec: Popover, move dismiss: Msg) {
+    let pad: f32 = 8.0
+    let face = font(t.font_xs, ui.FACE_REGULAR)
+    let text_w = measure_ui_text(mut v, message, face)
+    let max_w = std.f32.min(320.0, std.f32.max(1.0, v.width() - 16.0))
+    let width = std.f32.min(text_w + pad * 2.0 + 2.0, max_w)
+    let inner_w = std.f32.max(1.0, width - pad * 2.0)
+    let lines = std.f32.max(1.0, wrapped_lines(mut v, message, face, inner_w))
+    let line_h = 20.0 * (t.line_height / 1.5)
+    let est_h = std.f32.ceil(lines * line_h + pad * 2.0)
+    let tip = Popover { width, height: est_h, offset: 4.0, padding: pad, dismiss_outside: false, ..spec }
+    popover_layer(mut v, key, t, tip, t.radius * 1.5, false, move dismiss) { mut v =>
+        text(mut v, "text", message, t, Text { size: t.font_xs, line_height: line_h, face: ui.FACE_REGULAR, width: .Fill })
+    }
+}
+
+/// Mouse and keyboard intents for hover-triggered content.
+@derive(Copy)
+pub enum HoverEvent {
+    /// Entered the trigger. The supplied bounds are in viewport points.
+    Enter { rect: ui.Rect }
+    /// Pointer or focus left the interactive area.
+    Leave
+}
+
+/// Attach after a named trigger. Handles keyboard focus, pointer entry and cancellation.
+pub fn hover_target<Msg>(mut v: ui.View<Msg>, visible: bool, send: (HoverEvent) -> Msg) {
+    v.on_input { move e =>
+        match e.kind {
+            .Focus | .Move => if visible { .Pass } else { .Send(send(.Enter(e.rect))) }
+            .Leave | .Blur | .Cancel => if visible { .Send(send(.Leave)) } else { .Pass }
+            _ => .Pass
+        }
+    }
+}
+
+/// Interactive zone participating in hover-card persistence.
+@derive(Copy, Eq)
+pub enum HoverZone {
+    /// The trigger control that opens the hover card.
+    Trigger
+    /// The stationary hover zone covering the trigger-to-panel gap and panel body.
+    Panel
+}
+
+/// Coordinated hover, focus, click and dismissal events for a hover card.
+@derive(Copy)
+pub enum HoverCardEvent {
+    /// Pointer or keyboard focus entered a zone. Trigger entries carry the trigger id and bounds.
+    Enter { zone: HoverZone, trigger: ui.Id = ui.Id.none(), rect: ui.Rect = ui.Rect.new(0.0, 0.0, 0.0, 0.0), focus: bool = false }
+    /// Pointer or focus left a zone.
+    Leave { zone: HoverZone, blur: bool = false }
+    /// Trigger activation toggles a pinned hover card that ignores pointer leave.
+    Toggle { trigger: ui.Id, rect: Option<ui.Rect> = .None }
+    /// Dismiss the hover card and restore focus to its trigger when pinned.
+    Close
+    /// Internal deferred close check fired after all zones become cold.
+    Settle { gen: u64 }
+}
+
+/// Coordinated state for a non-modal hover card that persists across the trigger-to-panel gap.
+@derive(Copy)
+pub struct HoverCardState {
+    /// Whether the hover-card panel is currently visible.
+    pub open: bool = false
+    /// Whether the card was pinned open by activation and ignores pointer leave.
+    pub pinned: bool = false
+    /// Last known trigger bounds in viewport points.
+    pub anchor: Option<ui.Rect> = .None
+    /// Focus-restoration state for click-pinned cards.
+    pub overlay: OverlayState = OverlayState {}
+    priv trigger_hot: bool = false
+    priv panel_hot: bool = false
+    priv close_gen: u64 = 0
+    priv returning: bool = false
+}
+
+/// Create a closed, unpinned hover-card state.
+pub fn HoverCardState.new() -> HoverCardState { HoverCardState {} }
+
+/// Create an initially open and click-pinned hover-card state.
+pub fn HoverCardState.pinned() -> HoverCardState {
+    HoverCardState { open: true, pinned: true, overlay: OverlayState { open: true } }
+}
+
+priv fn clear_hover_zones(mut s: HoverCardState) {
+    s.trigger_hot = false
+    s.panel_hot = false
+}
+
+/// Advance hover-card state. Returns a deferred Settle event to schedule via cmds.after when all zones turn cold.
+pub fn HoverCardState.apply<Msg>(mut s: HoverCardState, event: HoverCardEvent, mut cmds: ui.Cmds<Msg>) -> Option<HoverCardEvent> {
+    match event {
+        .Enter { zone, trigger, rect, focus } => {
+            if zone == .Trigger && focus && s.returning {
+                s.returning = false
+                return .None
+            }
+            if zone == .Trigger && !focus { s.returning = false }
+            s.close_gen += 1
+            match zone {
+                .Trigger => {
+                    s.trigger_hot = true
+                    if rect.w > 0.0 && rect.h > 0.0 { s.anchor = .Some(rect) }
+                    if !s.open {
+                        s.open = true
+                        s.pinned = false
+                    }
+                    if !s.pinned && !trigger.is_none() { s.overlay.trigger = trigger }
+                }
+                .Panel => s.panel_hot = true
+            }
+        }
+        .Leave { zone, blur } => {
+            if zone == .Trigger && blur { s.returning = false }
+            match zone {
+                .Trigger => s.trigger_hot = false
+                .Panel => s.panel_hot = false
+            }
+            if s.open && !s.pinned && !s.trigger_hot && !s.panel_hot {
+                s.close_gen += 1
+                return .Some(.Settle { gen: s.close_gen })
+            }
+        }
+        .Toggle { trigger, rect } => {
+            s.close_gen += 1
+            s.returning = false
+            if s.open && s.pinned {
+                s.open = false
+                s.pinned = false
+                s.anchor = .None
+                clear_hover_zones(mut s)
+                s.overlay.dismiss(mut cmds)
+            } else {
+                if rect is .Some(r) {
+                    if r.w > 0.0 && r.h > 0.0 { s.anchor = .Some(r) }
+                }
+                s.open = true
+                s.pinned = true
+                s.overlay.show(trigger, ui.Id.none(), mut cmds)
+            }
+        }
+        .Close => {
+            s.close_gen += 1
+            let was_pinned = s.pinned
+            s.open = false
+            s.pinned = false
+            s.anchor = .None
+            clear_hover_zones(mut s)
+            if was_pinned {
+                s.returning = !s.overlay.trigger.is_none()
+                s.overlay.dismiss(mut cmds)
+            } else {
+                s.returning = false
+                s.overlay.open = false
+                s.overlay.trigger = ui.Id.none()
+            }
+        }
+        .Settle { gen } => {
+            if gen == s.close_gen && s.open && !s.pinned && !s.trigger_hot && !s.panel_hot {
+                s.open = false
+                s.anchor = .None
+                s.overlay.open = false
+                s.overlay.trigger = ui.Id.none()
+            }
+        }
+    }
+    .None
+}
+
+priv fn hover_zone_rect(anchor: ui.Rect, panel: ui.Rect) -> ui.Rect {
+    if anchor.w <= 0.0 || anchor.h <= 0.0 || panel.w <= 0.0 || panel.h <= 0.0 { return panel }
+    let ax1 = anchor.x + anchor.w
+    let ay1 = anchor.y + anchor.h
+    let px1 = panel.x + panel.w
+    let py1 = panel.y + panel.h
+    let (x0, y0, x1, y1): (f32, f32, f32, f32) = if panel.y > ay1 {
+        (std.f32.min(anchor.x, panel.x), ay1 - 1.0, std.f32.max(ax1, px1), py1)
+    } else if anchor.y > py1 {
+        (std.f32.min(anchor.x, panel.x), panel.y, std.f32.max(ax1, px1), anchor.y + 1.0)
+    } else if panel.x > ax1 {
+        (ax1 - 1.0, std.f32.min(anchor.y, panel.y), px1, std.f32.max(ay1, py1))
+    } else if anchor.x > px1 {
+        (panel.x, std.f32.min(anchor.y, panel.y), anchor.x + 1.0, std.f32.max(ay1, py1))
+    } else { return panel }
+    let bx = std.f32.max(0.0, x0)
+    let by = std.f32.max(0.0, y0)
+    let bw = x1 - bx
+    let bh = y1 - by
+    if !bx.is_finite() || !by.is_finite() || !bw.is_finite() || !bh.is_finite() || bw <= 0.0 || bh <= 0.0 {
+        return panel
+    }
+    ui.Rect.new(bx, by, bw, bh)
+}
+
+/// Attach after a named trigger to coordinate hover, focus and Escape with a controlled hover card.
+pub fn hover_card_trigger<Msg>(mut v: ui.View<Msg>, trigger: ui.Id, state: HoverCardState, send: (HoverCardEvent) -> Msg) {
+    let open = state.open
+    let hot = state.trigger_hot
+    let returning = state.returning
+    v.on_input { move e =>
+        match e.kind {
+            .Focus => .Send(send(.Enter { zone: .Trigger, trigger, rect: e.rect, focus: true }))
+            .Move => if hot { .Pass } else { .Send(send(.Enter { zone: .Trigger, trigger, rect: e.rect, focus: false })) }
+            .Leave | .Cancel => if hot { .Send(send(.Leave { zone: .Trigger, blur: false })) } else { .Pass }
+            .Blur => if open || hot || returning { .Send(send(.Leave { zone: .Trigger, blur: true })) } else { .Pass }
+            .Key { key: .Escape, .. } => if open { .Send(send(.Close)) } else { .Pass }
+            _ => .Pass
+        }
+    }
+}
+
+/// Nonblocking hover card with a stationary trigger-to-panel hover zone and coordinated hover/focus persistence.
+pub fn hover_card_controlled<Msg: std.Clone + std.Storable>(
+    mut v: ui.View<Msg>, key: str, state: HoverCardState, t: poraui.theme.Theme, spec: Popover,
+    send: (HoverCardEvent) -> Msg, body: (mut ui.View<Msg>) -> ()
+) {
+    if !state.open { return }
+    let resolved = Popover { dismiss_outside: false, ..spec }
+    let pos = resolved.resolve(ui.Size { w: v.width(), h: v.height() }, v.rtl())
+    let zone = hover_zone_rect(resolved.anchor, pos)
+    let zone_id = v.id_at(key, 0).child("place").child("zone")
+    let layer = ui.Style { blocks_input: false, ..layer_motion(motion.SWIFT, anchor_enter_dy(pos, resolved.anchor)) }
+    let pass = ui.Style { overlay: true, blocks_input: false }
+    let open = state.open
+    let panel_hot = state.panel_hot
+    v.stack_at(key, 0, ui.Box { h: .Fill, style: v.style(pass) }) { mut v =>
+        v.col("place", ui.Box { h: .Fill, pad: ui.Insets { left: zone.x, top: zone.y }, style: v.style(pass) }) { mut v =>
+            v.rect("zone", ui.Box { w: .Fixed(zone.w), h: .Fixed(zone.h), style: v.style(pass) })
+            v.describe(ui.READ_ONLY, "Hover card")
+            v.on_input { move e =>
+                match e.kind {
+                    .Focus => .Send(send(.Enter { zone: .Panel, rect: e.rect, focus: true }))
+                    .Move => if panel_hot { .Pass } else { .Send(send(.Enter { zone: .Panel, rect: e.rect, focus: false })) }
+                    .Leave | .Cancel => if panel_hot { .Send(send(.Leave { zone: .Panel, blur: false })) } else { .Pass }
+                    .Blur => if open || panel_hot { .Send(send(.Leave { zone: .Panel, blur: true })) } else { .Pass }
+                    .Key { key: .Escape, .. } => if open { .Send(send(.Close)) } else { .Pass }
+                    _ => .Pass
+                }
+            }
+        }
+    }
+    if open {
+        v.stack_at(key, 1, ui.Box { h: .Fill }) { mut v =>
+            v.key(.Escape, ui.Mods {}, send(.Close))
+        }
+    }
+    v.stack(key, ui.Box { h: .Fill, style: v.style(layer) }) { mut v =>
+        v.col("place", ui.Box { h: .Fill, pad: ui.Insets { left: pos.x, top: pos.y }, style: v.style(pass) }) { mut v =>
+            let base = floating(t, t.capped(t.radius * 3.0), motion.SWIFT, false)
+            let panel = ui.Style { clip_children: true, focus_for: zone_id, ..base }
+            v.col("panel", ui.Box { w: .Fixed(pos.w), max_h: pos.h, gap: 8.0, pad: ui.Insets.all(resolved.padding), style: v.style(panel) }) { mut v =>
+                body(mut v)
+            }
+        }
+    }
+}

@@ -1,0 +1,236 @@
+/// Segmented date and time entry. Navigation and typed digits are scoped to a focused part.
+namespace poraui
+
+/// Segment events. The application owns the committed value, prefix and selection.
+pub enum SegmentEvent {
+    /// Move to another segment and focus it.
+    Focus { index: u64, target: ui.Id }
+    /// Step by a signed increment.
+    Step { index: u64, amount: i64 }
+    /// Type a digit or paste an ISO value.
+    Type { index: u64, value: str, root: ui.Id, twelve_hour: bool = false, seconds: bool = false }
+}
+
+priv fn date_part(i: u64) -> poraui.core.DateSegment { match i { 0 => .Month, 1 => .Day, _ => .Year } }
+priv fn time_part(i: u64) -> poraui.core.TimeSegment { match i { 0 => .Hour, 1 => .Minute, 2 => .Second, _ => .Meridiem } }
+
+priv fn choose_date_part(mut state: poraui.core.DateFieldState, i: u64) {
+    if state.segment != date_part(i) {
+        state.segment = date_part(i)
+        state.prefix = 0
+        state.digits = 0
+    }
+}
+
+priv fn choose_time_part(mut state: poraui.core.TimeFieldState, i: u64) {
+    if state.segment != time_part(i) {
+        state.segment = time_part(i)
+        state.prefix = 0
+        state.digits = 0
+    }
+}
+
+priv fn edit_date_inner(mut state: poraui.core.DateFieldState, event: SegmentEvent) -> Option<ui.Id> {
+    match event {
+        .Focus { index, target } => {
+            choose_date_part(mut state, index)
+            .Some(target)
+        }
+        .Step { index, amount } => {
+            choose_date_part(mut state, index)
+            state.step(amount)
+            .None
+        }
+        .Type { index, value, root, .. } => {
+            if poraui.core.DateValue.parse(value) is .Some(d) {
+                state = poraui.core.DateFieldState { value: d, segment: state.segment }
+                return .None
+            }
+            if value.len() > 4 { return .None }
+            for i in 0..value.len() { if value.byte(i) < '0' || value.byte(i) > '9' { return .None } }
+            let at = index
+            let focus: Option<ui.Id> = .None
+            choose_date_part(mut state, at)
+            for i in 0..value.len() {
+                if state.enter(value.byte(i) - '0') && at < 2 {
+                    at += 1
+                    choose_date_part(mut state, at)
+                    focus = .Some(root.index(at).child("value"))
+                }
+            }
+            focus
+        }
+    }
+}
+
+/// Apply a keyboard edit to a calendar field. ISO paste is atomic.
+pub fn edit_date<Msg>(mut state: poraui.core.DateFieldState, event: SegmentEvent, mut cmds: ui.Cmds<Msg>) {
+    if edit_date_inner(mut state, event) is .Some(target) {
+        if !target.is_none() { cmds.focus(target) }
+    }
+}
+
+/// Apply a clock-field edit. The optional fourth segment switches AM and PM.
+pub fn edit_time<Msg>(mut state: poraui.core.TimeFieldState, event: SegmentEvent, mut cmds: ui.Cmds<Msg>) {
+    match event {
+        .Focus { index, target } => {
+            choose_time_part(mut state, index)
+            if !target.is_none() { cmds.focus(target) }
+        }
+        .Step { index, amount } => {
+            choose_time_part(mut state, index)
+            state.step(amount)
+        }
+        .Type { index, value, root, twelve_hour, seconds } => {
+            if poraui.core.TimeValue.parse(value) is .Some(time) {
+                state = poraui.core.TimeFieldState { value: time, segment: state.segment }
+                return
+            }
+            if index == 3 {
+                choose_time_part(mut state, 3)
+                let pm = state.value.hour >= 12
+                if (pm && value.eq_fold("a")) || (!pm && value.eq_fold("p")) { state.value = state.value.advance(43200) }
+                return
+            }
+            if value.len() > 2 { return }
+            for i in 0..value.len() { if value.byte(i) < '0' || value.byte(i) > '9' { return } }
+            let at = index
+            let focus: Option<ui.Id> = .None
+            choose_time_part(mut state, at)
+            for i in 0..value.len() {
+                let digit = value.byte(i) - '0'
+                let pm = state.value.hour >= 12
+                let done = if at == 0 && twelve_hour { state.enter_12(digit, pm) } else { state.enter(digit) }
+                if done {
+                    let next: Option<u64> = match at {
+                        0 => .Some(1)
+                        1 => if seconds { .Some(2) } else if twelve_hour { .Some(3) } else { .None }
+                        2 => if twelve_hour { .Some(3) } else { .None }
+                        _ => .None
+                    }
+                    if next is .Some(n) {
+                        at = n
+                        choose_time_part(mut state, at)
+                        focus = .Some(root.index(at).child("value"))
+                    }
+                }
+            }
+            if focus is .Some(target) { cmds.focus(target) }
+        }
+    }
+}
+
+priv struct SegmentStyle {
+    normal: ui.Style
+    current: ui.Style
+    disabled_box: ui.StyleId
+    disabled_text: ui.StyleId
+    slash: ui.StyleId
+    disabled: bool
+    invalid: bool
+}
+
+priv fn segment_styles<Msg>(mut v: ui.View<Msg>, t: poraui.theme.Theme, spec: Input) -> SegmentStyle {
+    let ground = if spec.secondary { for_blend(t.fill, t.surface) } else { t.field }
+    let base = ui.Style {
+        text_trim: .Cap, pad: ui.Insets.xy(5.0, 0.0), radius: t.radius * 0.75
+        font: font(t.font_sm, ui.FACE_REGULAR), color: .Some(ink(if spec.invalid { t.danger } else { t.foreground }))
+        bg: .Some(ui.Color.clear())
+        hover_bg: if spec.disabled { .None } else { .Some(ink(for_blend(t.default, ground))) }
+        pressed_bg: if spec.disabled { .None } else { .Some(ink(for_blend(t.soft(.Accent, true), ground))) }
+    }
+    let active_bg = if spec.invalid { for_blend(t.soft(.Danger, false), ground) } else { for_blend(t.soft(.Accent, false), ground) }
+    let active_fg = if spec.invalid { t.soft_foreground(.Danger) } else { t.soft_foreground(.Accent) }
+    let current = if spec.disabled { base } else { ui.Style { bg: .Some(ink(active_bg)), color: .Some(ink(active_fg)), ..base } }
+    let disabled_box = v.style(base)
+    let disabled_text = v.style(ui.Style { pad: ui.Insets.all(0.0), bg: .None, hover_bg: .None, pressed_bg: .None, ..base })
+    SegmentStyle {
+        normal: base, current, disabled_box, disabled_text
+        slash: v.style(cap_label_style(t.muted, t.font_sm, ui.FACE_REGULAR)), disabled: spec.disabled, invalid: spec.invalid
+    }
+}
+
+priv fn segment<Msg: std.Storable>(
+    mut v: ui.View<Msg>, index: u64, value: str, name: str, active: bool, styles: SegmentStyle, previous: u64, next: u64,
+    twelve_hour: bool, seconds: bool, send: (move SegmentEvent) -> Msg
+) {
+    let root = v.scope_id()
+    let rtl = v.rtl()
+    let left = if rtl { next } else { previous }
+    let right = if rtl { previous } else { next }
+    v.row_ix(index, ui.Box { w: .Hug, align: .Center }) { mut v =>
+        let target = root.index(index).child("value")
+        let press = if index == 3 { SegmentEvent.Step { index, amount: 1 } } else { SegmentEvent.Focus { index, target: ui.Id.none() } }
+        if styles.disabled {
+            v.row("value", ui.Box { w: .Hug, h: .Fixed(22.0), align: .Center, style: styles.disabled_box }) { mut v =>
+                v.text("text", value, styles.disabled_text)
+            }
+            v.describe(field_flags(true, styles.invalid), name)
+        } else {
+            let shape = if active { styles.current } else { styles.normal }
+            v.button_box("value", value, .Hug, .Fixed(22.0), v.style(shape.with_focus_for(target)), send(move press))
+            v.describe(field_flags(false, styles.invalid), name)
+            v.on_key(.Up, ui.Mods {}, send(.Step { index, amount: 1 }))
+            v.on_key(.Down, ui.Mods {}, send(.Step { index, amount: -1 }))
+            v.on_key(.Left, ui.Mods {}, send(.Focus { index: left, target: root.index(left).child("value") }))
+            v.on_key(.Right, ui.Mods {}, send(.Focus { index: right, target: root.index(right).child("value") }))
+            v.on_input { move e =>
+                if move e.kind is .Text(text) { return .Send(send(.Type { index, value: move text, root, twelve_hour, seconds })) }
+                .Pass
+            }
+        }
+    }
+}
+
+priv fn date_segments<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, s: poraui.core.DateFieldState, styles: SegmentStyle, send: (move SegmentEvent) -> Msg) {
+    let d = s.value.date()
+    v.row(key, ui.Box { w: .Hug, align: .Center, gap: 1.0 }) { mut v =>
+        segment(mut v, 0, "${d.month.to_u64()}", "Month", s.segment == .Month, styles, 2, 1, false, false, send)
+        v.text("slash1", "/", styles.slash)
+        segment(mut v, 1, "${d.day.to_u64()}", "Day", s.segment == .Day, styles, 0, 2, false, false, send)
+        v.text("slash2", "/", styles.slash)
+        segment(mut v, 2, "${d.year}", "Year", s.segment == .Year, styles, 1, 0, false, false, send)
+    }
+}
+
+/// Editable month, day and year with keyboard navigation and validated paste.
+pub fn date_field<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, state: poraui.core.DateFieldState, t: poraui.theme.Theme, spec: Input, send: (move SegmentEvent) -> Msg) {
+    let styles = segment_styles(mut v, t, spec)
+    v.row(key, ui.Box { w: spec.width, h: .Fixed(control_height(spec.size)), align: .Center, style: v.style(input_style(t, spec)) }) { mut v =>
+        date_segments(mut v, "segments", state, styles, send)
+    }
+}
+
+/// Clock display convention.
+@derive(Copy)
+pub struct TimeField {
+    /// Display a meridiem toggle. Defaults to a 24-hour clock.
+    pub twelve_hour: bool = false
+    /// Display seconds. Off by default.
+    pub seconds: bool = false
+}
+
+/// Hour, minute and optional seconds or meridiem control.
+pub fn time_field<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, state: poraui.core.TimeFieldState, display_mode: TimeField, t: poraui.theme.Theme, spec: Input, send: (move SegmentEvent) -> Msg) {
+    let styles = segment_styles(mut v, t, spec)
+    let twelve_hour = display_mode.twelve_hour
+    let seconds = display_mode.seconds
+    let time = state.value
+    let h = time.hour.to_u64()
+    let hour = if twelve_hour { (h + 11) % 12 + 1 } else { h }
+    let display = time.format(true)
+    let last: u64 = if twelve_hour { 3 } else if seconds { 2 } else { 1 }
+    v.row(key, ui.Box { w: spec.width, h: .Fixed(control_height(spec.size)), align: .Center, gap: 2.0, style: v.style(input_style(t, spec)) }) { mut v =>
+        segment(mut v, 0, if twelve_hour { "$hour" } else { display[0..2] }, "Hour", state.segment == .Hour, styles, last, 1, twelve_hour, seconds, send)
+        v.text("colon", ":", styles.slash)
+        segment(mut v, 1, display[3..5], "Minute", state.segment == .Minute, styles, 0, if seconds { 2 } else if twelve_hour { 3 } else { 0 }, twelve_hour, seconds, send)
+        if seconds {
+            v.text("separator", ":", styles.slash)
+            segment(mut v, 2, display[6..8], "Second", state.segment == .Second, styles, 1, if twelve_hour { 3 } else { 0 }, twelve_hour, seconds, send)
+        }
+        if twelve_hour {
+            v.spacer("gap", .Fixed(4.0), .Hug)
+            segment(mut v, 3, if h >= 12 { "PM" } else { "AM" }, "AM or PM", state.segment == .Meridiem, styles, if seconds { 2 } else { 1 }, 0, twelve_hour, seconds, send)
+        }
+    }
+}

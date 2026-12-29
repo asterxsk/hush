@@ -1,0 +1,247 @@
+/// Color surfaces use GPU gradient fills and vector markers on every backend.
+namespace poraui
+
+/// Saturation and brightness plane geometry.
+@derive(Copy)
+pub struct ColorArea {
+    /// Width in logical points, default 224.
+    pub width: f32 = 224.0
+    /// Height in logical points, default 224.
+    pub height: f32 = 224.0
+    /// Optional corner radius override in points. Defaults to `t.capped(t.radius * 2.0)`.
+    pub radius: Option<f32> = .None
+    /// Disable drag and keyboard actions, off by default.
+    pub disabled: bool = false
+}
+
+priv fn gradient(a: poraui.core.RgbaColor, b: poraui.core.RgbaColor, vertical: bool) -> ui.Style {
+    ui.Style { gradient: .Some(ui.Gradient { from: ink(a), to: ink(b), vertical }) }
+}
+
+priv fn checkerboard<Msg>(mut v: ui.View<Msg>, key: str, w: f32, h: f32) {
+    let dark_sq = poraui.core.rgba32(0xefefefff)
+    v.canvas_static(key, ui.Size { w, h }) { mut ctx =>
+        let tile = std.f32.max(8.0, std.f32.ceil(std.f32.sqrt(w * h / 240.0)))
+        let cols = std.f32.ceil(w / tile).to_u64()
+        let rows = std.f32.ceil(h / tile).to_u64()
+        let stroke = ui.canvas.StrokeStyle { width: tile, ink: ink(dark_sq), caps: 0u32 }
+        for r in 0..rows {
+            let y = r.to_f32() * tile + tile * 0.5
+            for c in 0..cols {
+                if ((r + c) & 1u64) == 1u64 {
+                    let x = c.to_f32() * tile
+                    ctx.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x + tile, y), stroke)
+                }
+            }
+        }
+    }
+}
+
+priv fn marker(mut ctx: ui.canvas.Ctx, x: f32, y: f32, tint: poraui.core.RgbaColor) {
+    let center = ui.canvas.Pt.new(x, y)
+    ctx.arc(ui.canvas.Pt.new(x, y + 1.0), 7.2, 0.0, std.f32.TAU, ui.canvas.StrokeStyle { width: 4.5, ink: ink(poraui.core.rgba32(0x00000024)) })
+    ctx.arc(center, 7.0, 0.0, std.f32.TAU, ui.canvas.StrokeStyle { width: 3.5, ink: ink(poraui.core.rgba32(0x00000038)) })
+    ctx.arc(center, 3.4, 0.0, std.f32.TAU, ui.canvas.StrokeStyle { width: 6.8, ink: ink(tint) })
+    ctx.arc(center, 7.0, 0.0, std.f32.TAU, ui.canvas.StrokeStyle { width: 2.5, ink: ink(poraui.core.rgba32(0xffffffff)) })
+}
+
+priv fn at_xy(p: poraui.core.PickerColor, x: f32, y: f32) -> poraui.core.PickerColor {
+    let c = p.coordinates()
+    poraui.core.PickerColor.hsb(c.hue, poraui.core.unit(x), poraui.core.unit(1.0 - y)).with_alpha(c.alpha)
+}
+
+// Two-layer GPU gradient plane: 5 contiguous horizontal saturation bands underneath
+// 5 contiguous vertical brightness alpha bands covering the full inset plane with zero seam.
+priv fn color_plane<Msg>(mut v: ui.View<Msg>, hue: f32, w: f32, h: f32, rtl: bool) {
+    let s_knots: [f32; 6] = [0.0, 0.25, 0.5, 0.75, 0.9, 1.0]
+    let v_knots: [f32; 6] = [0.0, 0.25, 0.5, 0.75, 0.9, 1.0]
+    v.stack("saturation", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        for i in 0..5u64 {
+            let x0 = if i == 0 { 0.0 } else { std.f32.round(w * s_knots[i]) }
+            let x1 = if i == 4 { w } else { std.f32.round(w * s_knots[i + 1]) }
+            let s0 = if rtl { 1.0 - x0 / w } else { x0 / w }
+            let s1 = if rtl { 1.0 - x1 / w } else { x1 / w }
+            let from = poraui.core.PickerColor.hsb(hue, s0, 1.0).linear()
+            let to = poraui.core.PickerColor.hsb(hue, s1, 1.0).linear()
+            band_rect(mut v, i, x0, x1, from, to)
+        }
+    }
+    v.col("brightness", ui.Box { h: .Fill, gap: 0.0 }) { mut v =>
+        for i in 0..5u64 {
+            let y0 = if i == 0 { 0.0 } else { std.f32.round(h * v_knots[i]) }
+            let y1 = if i == 4 { h } else { std.f32.round(h * v_knots[i + 1]) }
+            let v_top = 1.0 - y0 / h
+            let v_bot = 1.0 - y1 / h
+            let a_top = if i == 0 { 0.0 } else { 1.0 - poraui.core.PickerColor.hsb(0.0, 0.0, v_top).linear().r }
+            let a_bot = if i == 4 { 1.0 } else { 1.0 - poraui.core.PickerColor.hsb(0.0, 0.0, v_bot).linear().r }
+            let from = poraui.core.RgbaColor { a: a_top }
+            let to = poraui.core.RgbaColor { a: a_bot }
+            v.col_ix(i, ui.Box { w: .Fill, h: .Fixed(y1 - y0) }) { mut v =>
+                v.rect("g", ui.Box { w: .Fill, h: .Fill, style: v.style(gradient(from, to, true)) })
+            }
+        }
+    }
+}
+
+/// A two-dimensional saturation/brightness control with pointer capture and one-percent arrow steps.
+pub fn color_area<Msg>(mut v: ui.View<Msg>, key: str, p: poraui.core.PickerColor, t: poraui.theme.Theme, spec: ColorArea, send: (poraui.core.PickerColor) -> Msg) {
+    let w = std.f32.max(24.0, spec.width)
+    let h = std.f32.max(24.0, spec.height)
+    let c = p.coordinates()
+    let x = c.saturation
+    let y = 1.0 - c.brightness
+    let rtl = v.rtl()
+    let dx: f32 = if rtl { -0.01 } else { 0.01 }
+    let shift = ui.Mods { shift: true }
+    let st = ui.Style { opacity: opacity(t, spec.disabled) }
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(st) }) { mut v =>
+        let target = v.scope_id().child("action")
+        let hidden = ui.Style { color: .Some(ui.Color.clear()), bg: .Some(ui.Color.clear()), pad: ui.Insets.all(0.0), text_trim: .Cap }
+        v.button_box("action", "Saturation and brightness", .Fill, .Fill, v.style(hidden), send(p))
+        v.describe(disabled_flag(spec.disabled), p.to_hex())
+        if !spec.disabled {
+            v.on_drag { event =>
+                if event.kind == .Cancel { return .None }
+                let raw_x = (event.x - event.rect.x) / w
+                let next_x = if rtl { 1.0 - raw_x } else { raw_x }
+                .Some(send(at_xy(p, next_x, (event.y - event.rect.y) / h)))
+            }
+            v.on_key(.Left, ui.Mods {}, send(at_xy(p, x - dx, y)))
+            v.on_key(.Right, ui.Mods {}, send(at_xy(p, x + dx, y)))
+            v.on_key(.Up, ui.Mods {}, send(at_xy(p, x, y - 0.01)))
+            v.on_key(.Down, ui.Mods {}, send(at_xy(p, x, y + 0.01)))
+            v.on_key(.Left, shift, send(at_xy(p, x - dx * 10.0, y)))
+            v.on_key(.Right, shift, send(at_xy(p, x + dx * 10.0, y)))
+            v.on_key(.Up, shift, send(at_xy(p, x, y - 0.10)))
+            v.on_key(.Down, shift, send(at_xy(p, x, y + 0.10)))
+            v.on_key(.Home, ui.Mods {}, send(at_xy(p, 0.0, y)))
+            v.on_key(.End, ui.Mods {}, send(at_xy(p, 1.0, y)))
+        }
+        let corner_r = t.capped(spec.radius ?? (t.radius * 2.0))
+        let rim_w = std.f32.max(0.0, t.border_width)
+        let inset = if rim_w > 0.0 { std.f32.min(0.5, rim_w * 0.5) } else { 0.0 }
+        let inner_w = std.f32.max(1.0, w - inset * 2.0)
+        let inner_h = std.f32.max(1.0, h - inset * 2.0)
+        let clip_style = ui.Style {
+            direction: .LeftToRight, radius: std.f32.max(0.0, corner_r - inset), clip_children: true
+        }
+        // Inset the clipped gradient plane by 0.5pt and paint an opaque top rim border so all 4
+        // edges and corners stay crisp with zero dual-pass white/hue AA bleed on any side.
+        v.col("frame", ui.Box { h: .Fill, pad: ui.Insets.all(inset) }) { mut v =>
+            v.decorative()
+            v.stack("plane", ui.Box { h: .Fill, style: v.style(clip_style) }) { mut v =>
+                v.decorative()
+                color_plane(mut v, c.hue, inner_w, inner_h, rtl)
+            }
+        }
+        let rim_style = ui.Style {
+            radius: corner_r, focus_for: target
+            border: if rim_w > 0.0 { .Some(opaque_over(t.surface_ring(), t.surface)) } else { .None }
+            border_w: rim_w
+        }
+        v.rect("rim", ui.Box { h: .Fill, style: v.style(rim_style) })
+        v.decorative()
+        let marker_x = (if rtl { 1.0 - x } else { x }) * w
+        v.canvas_static("cursor", ui.Size { w, h }) { mut ctx => marker(mut ctx, marker_x, y * h, p.with_alpha(1.0).linear()) }
+        v.decorative()
+    }
+}
+
+/// A channel track, supporting HSB, HSL, RGB, or opacity.
+@derive(Copy)
+pub struct ColorSlider {
+    /// Edited channel, default Hue.
+    pub channel: poraui.core.ColorChannel = .Hue
+    /// Color model, default Hsb.
+    pub space: poraui.core.ColorSpace = .Hsb
+    /// Width, default 256 points.
+    pub width: f32 = 256.0
+    /// Visible label and value, enabled by default.
+    pub show_label: bool = true
+    /// Disable all editing, off by default.
+    pub disabled: bool = false
+}
+
+priv fn band_rect<Msg>(mut v: ui.View<Msg>, ix: u64, x0: f32, x1: f32, from: poraui.core.RgbaColor, to: poraui.core.RgbaColor) {
+    v.col_ix(ix, ui.Box { w: .Fixed(x1), h: .Fill, pad: ui.Insets { left: x0 } }) { mut v =>
+        v.rect("g", ui.Box { w: .Fill, h: .Fill, style: v.style(gradient(from, to, false)) })
+    }
+}
+
+priv fn color_track<Msg>(mut v: ui.View<Msg>, p: poraui.core.PickerColor, spec: ColorSlider, w: f32, rtl: bool) {
+    if spec.channel == .Hue {
+        // Use exact snapped contiguous boundaries with matching endpoint hues so stops never shift or seam.
+        let count: u64 = 24
+        for i in 0..count {
+            let x0 = if i == 0 { 0.0 } else { std.f32.round(w * i.to_f32() / count.to_f32()) }
+            let x1 = if i + 1 == count { w } else { std.f32.round(w * (i + 1).to_f32() / count.to_f32()) }
+            let h0 = if rtl { 360.0 * (1.0 - x0 / w) } else { 360.0 * x0 / w }
+            let h1 = if rtl { 360.0 * (1.0 - x1 / w) } else { 360.0 * x1 / w }
+            let from = poraui.core.PickerColor.hsb(h0, 1.0, 1.0).linear()
+            let to = poraui.core.PickerColor.hsb(h1, 1.0, 1.0).linear()
+            band_rect(mut v, i, x0, x1, from, to)
+        }
+    } else {
+        let sample = if spec.channel == .Alpha { p } else { p.with_alpha(1.0) }
+        let lo = sample.with_channel(spec.channel, spec.space, 0.0).linear()
+        let hi = sample.with_channel(spec.channel, spec.space, spec.channel.maximum()).linear()
+        let start = if rtl { hi } else { lo }
+        let end = if rtl { lo } else { hi }
+        if spec.channel == .Lightness {
+            let mid_x = std.f32.round(w * 0.5)
+            let middle = sample.with_channel(.Lightness, .Hsl, mid_x / w).linear()
+            band_rect(mut v, 0, 0.0, mid_x, start, middle)
+            band_rect(mut v, 1, mid_x, w, middle, end)
+        } else { v.rect("color", ui.Box { h: .Fill, style: v.style(gradient(start, end, false)) }) }
+    }
+}
+
+/// Keyboard and drag editing of a single color channel.
+pub fn color_slider<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, label: str, p: poraui.core.PickerColor, t: poraui.theme.Theme, spec: ColorSlider, send: (poraui.core.PickerColor) -> Msg) {
+    let width = std.f32.max(spec.width, 40.0)
+    let rtl = v.rtl()
+    let amount = p.channel(spec.channel, spec.space)
+    let maximum = spec.channel.maximum()
+    let display = poraui.core.format_channel_value(p, spec.channel, spec.space)
+    let range = ui.kit.SliderSpec { min: 0.0, max: maximum, step: if maximum == 1.0 { 0.01 } else { 1.0 }, width, disabled: spec.disabled }
+    let is_alpha = spec.channel == .Alpha
+    let thumb_r: f32 = 10.0
+    let rim_w = std.f32.max(0.0, t.border_width)
+    let inset = if rim_w > 0.0 { std.f32.min(0.5, rim_w * 0.5) } else { 0.0 }
+    let inner_w = std.f32.max(1.0, width - inset * 2.0)
+    let inner_h = std.f32.max(1.0, 20.0 - inset * 2.0)
+    v.col(key, ui.Box { w: .Fixed(width), gap: 6.0, style: v.style(ui.Style { opacity: opacity(t, spec.disabled) }) }) { mut v =>
+        if spec.show_label { value_header(mut v, label, display, t) }
+        v.stack("slider", ui.Box { h: .Fixed(24.0) }) { mut v =>
+            let target = v.scope_id().child("action")
+            track_action(mut v, label, display, amount, range, thumb_r * 2.0) { next => send(p.with_channel(spec.channel, spec.space, next)) }
+            v.row("center", ui.Box { h: .Fill, align: .Center }) { mut v =>
+                v.decorative()
+                let clip_base = ui.Style {
+                    corners: .Capsule, clip_children: true
+                    bg: if is_alpha { .Some(ink(poraui.core.rgba32(0xf7f7f7ff))) } else { .None }
+                }
+                let rim_style = ui.Style {
+                    corners: .Capsule, focus_for: target
+                    border: if rim_w > 0.0 { .Some(opaque_over(t.surface_ring(), t.surface)) } else { .None }
+                    border_w: rim_w
+                }
+                v.stack("capsule", ui.Box { h: .Fixed(20.0) }) { mut v =>
+                    v.col("frame", ui.Box { h: .Fill, pad: ui.Insets.all(inset) }) { mut v =>
+                        v.stack("gradient", ui.Box { h: .Fill, style: v.style(clip_base) }) { mut v =>
+                            if is_alpha { checkerboard(mut v, "checker", inner_w, inner_h) }
+                            v.stack("track", ui.Box { h: .Fill, style: v.style(ui.Style { direction: .LeftToRight }) }) { mut v => color_track(mut v, p, spec, inner_w, rtl) }
+                        }
+                    }
+                    v.rect("rim", ui.Box { h: .Fill, style: v.style(rim_style) })
+                }
+            }
+            let frac = poraui.core.unit(v.spring("amount", amount / maximum, motion.SNAP))
+            let pos = if rtl { 1.0 - frac } else { frac }
+            let at = thumb_r + pos * (width - thumb_r * 2.0)
+            let thumb = if is_alpha { p.linear() } else { p.with_alpha(1.0).linear() }
+            v.canvas_static("cursor", ui.Size { w: width, h: 24.0 }) { mut ctx => marker(mut ctx, at, 12.0, thumb) }
+            v.decorative()
+        }
+    }
+}

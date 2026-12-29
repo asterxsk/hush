@@ -1,0 +1,119 @@
+namespace hush.main
+
+// Hush 0.2.6 — Rewritten in Blood
+// Entry point supporting both full Native Direct3D 12 GUI mode and fast CLI verification flags:
+//   --version
+//   --help
+//   --hidden
+//   --check-cleanup "<text>"
+//   --transcribe-wav <model.gguf> <audio.wav>
+
+fn print_line(s: str) needs { std.sys.Stdio } {
+    let line = s.clone()
+    line.push("\n")
+    let bytes: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < line.len() {
+        bytes.push(line.byte(i))
+        i += 1u64
+    }
+    try {
+        std.sys.Stdio.write_out(bytes.view_of())?
+    } catch {
+        _ => ()
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, hush.ffi.HushNative } {
+        let start_hidden = false
+        let preview_hud: i32 = 0
+        let preview_only = false
+        let preview_onboarding = false
+        let preview_scope = ""
+        let initial_tab = "dictation"
+
+        let i: u64 = 0u64
+        while true {
+            if std.sys.Env.arg(i) is .Some(cmd) {
+                if cmd == "--version" || cmd == "-v" {
+                    print_line("Hush 0.2.6 (Blood Native · Direct3D 12 pkg/ui · PoraUI · transcribe.cpp 0.6.0 · Default: Cohere Transcribe 2.0 Nano Q8_0 528 MB)")
+                    return 0u8
+                }
+                if cmd == "--help" || cmd == "-h" {
+                    print_line("Hush 0.2.6 (Blood Edition) — Private Local Voice Dictation")
+                    print_line("  hush.exe                               Launch GUI + System Tray + Blood Pulse HUD")
+                    print_line("  hush.exe --hidden                      Launch minimized to System Tray")
+                    print_line("  hush.exe --preview-hud                 Launch with floating Blood Pulse HUD listening preview")
+                    print_line("  hush.exe --preview-transcribing        Launch with floating Liquid Glass transcribing preview")
+                    print_line("  hush.exe --preview-onboarding          Launch showing the first-run onboarding wizard")
+                    print_line("  hush.exe --tab <name>                  Open directly on a specific settings section")
+                    print_line("  hush.exe --version                     Print version & engine info")
+                    print_line("  hush.exe --check-cleanup <text>        Run Autocorrect / Smart Cleanup on text")
+                    print_line("  hush.exe --transcribe-wav <gguf> <wav> Run local STT + Smart Cleanup on WAV file")
+                    return 0u8
+                }
+                if cmd == "--hidden" {
+                    start_hidden = true
+                }
+                if cmd == "--preview-hud" {
+                    preview_hud = 1
+                }
+                if cmd == "--preview-transcribing" {
+                    preview_hud = 2
+                }
+                if cmd == "--preview-only" {
+                    preview_only = true
+                }
+                if cmd == "--preview-onboarding" {
+                    preview_onboarding = true
+                }
+                if cmd == "--preview-scope" {
+                    if std.sys.Env.arg(i + 1u64) is .Some(sc_id) {
+                        preview_scope = sc_id
+                        i += 1u64
+                    }
+                }
+                if cmd == "--tab" {
+                    if std.sys.Env.arg(i + 1u64) is .Some(tab_name) {
+                        initial_tab = tab_name
+                        i += 1u64
+                    }
+                }
+                if cmd == "--check-cleanup" {
+                    if std.sys.Env.arg(i + 1u64) is .Some(raw) {
+                        let cfg = hush.settings.load_settings()
+                        let res = hush.cleanup.run_local_cleanup(raw, cfg)
+                        print_line("RAW:    ${raw}")
+                        print_line("FINAL:  ${res.text}")
+                        print_line("ENGINE: ${res.engine_label}")
+                        return 0u8
+                    }
+                }
+                if cmd == "--transcribe-wav" {
+                    if std.sys.Env.arg(i + 1u64) is .Some(model_path) {
+                        if std.sys.Env.arg(i + 2u64) is .Some(wav_path) {
+                            let cfg = hush.settings.load_settings()
+                            let r = hush.ffi.stt_transcribe_wav_sync(model_path, wav_path, 0, cfg.language, hush.settings.transcript_style_code(cfg.transcript_style))
+                            if r.err.len() > 0u64 {
+                                print_line("ERROR: ${r.err}")
+                                return 1u8
+                            }
+                            let cleaned = hush.cleanup.run_local_cleanup(r.text, cfg)
+                            print_line("RAW:     ${r.text}")
+                            print_line("FINAL:   ${cleaned.text}")
+                            print_line("LATENCY: ${r.latency_ms} ms")
+                            return 0u8
+                        }
+                    }
+                }
+                i += 1u64
+            } else {
+                break
+            }
+        }
+
+        let _ = hush.ui_app.run_gui(start_hidden, initial_tab, preview_hud, preview_only, preview_onboarding, preview_scope)
+        0u8
+    }
+}

@@ -1,0 +1,99 @@
+/// Continuous motion uses the canvas presentation clock and disappears on unmount.
+namespace poraui
+
+priv fn continuous<Msg>(v: ui.View<Msg>) -> bool { v.springs.pref == .Full }
+
+priv fn spinner_ink<Msg>(mut v: ui.View<Msg>, key: str, size: f32, c: poraui.core.RgbaColor) {
+    let drift: ui.canvas.Drift = if continuous(v) { .Spin(8.3776) } else { .Still }
+    v.canvas(key, ui.Size { w: size, h: size }) { mut ctx, _ =>
+        let center = ui.canvas.Pt.new(size * 0.5, size * 0.5)
+        let stroke = ui.canvas.StrokeStyle { width: size * 0.095, ink: ink(c), caps: ui.CAP_ROUND, drift }
+        ctx.arc(center, size * 0.425, 0.0, std.f32.TAU, ui.canvas.StrokeStyle { width: size * 0.095, ink: ink(poraui.core.soft_mix(c, 0.22)) })
+        ctx.arc(center, size * 0.425, -std.f32.TAU * 0.22, std.f32.TAU * 0.40, stroke)
+    }
+}
+
+/// Indeterminate activity indicator. Reduced and instant modes retain a still arc.
+pub fn spinner<Msg>(mut v: ui.View<Msg>, key: str, label: str, t: poraui.theme.Theme, color: poraui.core.Color, size: f32) {
+    let side = if size.is_finite() { std.f32.clamp(size, 1.0, 2048.0) } else { 24.0 }
+    // A canvas alone is a spacer in Blood's accessibility projection.
+    v.stack(key, ui.Box { w: .Fixed(side), h: .Fixed(side) }) { mut v =>
+        spinner_ink(mut v, "arc", side, if color == .Default { t.muted } else { t.role(color).color })
+    }
+    v.describe(ui.READ_ONLY, if label.is_empty() { "Loading" } else { label })
+}
+
+/// Determinate circular progress configuration.
+@derive(Copy)
+pub struct ProgressCircle {
+    /// Diameter, default 40 points.
+    pub size: f32 = 40.0
+    /// Foreground semantic role, default Accent.
+    pub color: poraui.core.Color = .Accent
+    /// Ring width, default 4 points.
+    pub thickness: f32 = 4.0
+    /// Center the percentage label, disabled by default.
+    pub show_value: bool = false
+    /// Render a spinning 25% arc instead of determinate progress, disabled by default.
+    pub indeterminate: bool = false
+    /// Dim the indicator and mark it disabled for assistive technology. Default false.
+    pub disabled: bool = false
+}
+
+priv fn paint_progress_arc(
+    mut ctx: ui.canvas.Ctx, size: f32, weight: f32,
+    track: poraui.core.RgbaColor, fill: poraui.core.RgbaColor, end_angle: f32, drift: ui.canvas.Drift
+) {
+    let center = ui.canvas.Pt.new(size * 0.5, size * 0.5)
+    let radius = (size - weight) * 0.5
+    ctx.arc(center, radius, 0.0, std.f32.TAU, ui.canvas.StrokeStyle { width: weight, ink: ink(track) })
+    if end_angle > -0.25 * std.f32.TAU {
+        ctx.arc(center, radius, -0.25 * std.f32.TAU, end_angle,
+            ui.canvas.StrokeStyle { width: weight, ink: ink(fill), caps: ui.CAP_ROUND, drift })
+    }
+}
+
+/// Progress arc using a normalized fraction and a retargetable spring.
+pub fn progress_circle<Msg>(mut v: ui.View<Msg>, key: str, label: str, value: f32, t: poraui.theme.Theme, spec: ProgressCircle) {
+    let size = std.f32.max(8.0, spec.size)
+    let weight = std.f32.clamp(spec.thickness, 1.0, size * 0.5)
+    let fill = range_fill(t, spec.color)
+    v.stack(key, ui.Box { w: .Fixed(size), h: .Fixed(size), style: v.style(ui.Style { opacity: opacity(t, spec.disabled) }) }) { mut v =>
+        if spec.indeterminate {
+            let drift: ui.canvas.Drift = if continuous(v) { .Spin(std.f32.TAU) } else { .Still }
+            v.canvas("progress", ui.Size { w: size, h: size }) { mut ctx, _ =>
+                paint_progress_arc(mut ctx, size, weight, t.default, fill, 0.0, drift)
+            }
+        } else {
+            let fraction = poraui.core.unit(v.spring("amount", poraui.core.unit(value), motion.SETTLE))
+            let end_angle = (fraction - 0.25) * std.f32.TAU
+            v.canvas_static("progress", ui.Size { w: size, h: size }) { mut ctx =>
+                paint_progress_arc(mut ctx, size, weight, t.default, fill, end_angle, .Still)
+            }
+            if spec.show_value {
+                v.row("center", ui.Box { h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                    let value_style = ui.Style { text_align: .Some(.Center), ..cap_label_style(t.foreground, size * 0.22, ui.FACE_SEMIBOLD) }
+                    v.text("percent", "${std.f32.round(poraui.core.unit(value) * 100.0).to_u64()}%", v.style(value_style))
+                }
+            }
+        }
+    }
+    v.describe(ui.READ_ONLY | disabled_flag(spec.disabled), label)
+}
+
+/// Pulsing placeholder. Retained canvas drift schedules paint only while mounted in full motion.
+pub fn skeleton<Msg>(mut v: ui.View<Msg>, key: str, t: poraui.theme.Theme, width: f32, height: f32) {
+    let drift: ui.canvas.Drift = if continuous(v) { .Breathe { period_ns: 2000000000, low: if t.is_dark() { 0.58 } else { 0.52 } } } else { .Still }
+    let h = std.f32.max(1.0, height)
+    let w = std.f32.max(1.0, width)
+    let fill = if t.is_dark() { poraui.core.mix_oklab(t.surface_tertiary, t.foreground, 0.14) } else { t.surface_tertiary }
+    let style = ui.Style { radius: std.f32.min(t.radius * 0.5, h * 0.5), clip_children: true }
+    v.col(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(style) }) { mut v =>
+        v.canvas("fill", ui.Size { w, h }) { mut ctx, _ =>
+            let mid = h * 0.5
+            ctx.line(ui.canvas.Pt.new(0.0, mid), ui.canvas.Pt.new(w, mid),
+                ui.canvas.StrokeStyle { width: h, ink: ink(fill), drift })
+        }
+    }
+    v.describe(ui.READ_ONLY, "Loading")
+}

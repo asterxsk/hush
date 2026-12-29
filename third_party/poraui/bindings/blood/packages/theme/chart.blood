@@ -1,0 +1,106 @@
+/// Categorical chart colors that follow the accent and stay distinguishable from their neighbors.
+namespace poraui.theme
+
+/// Distinct series colors a theme provides. Later series share one neutral, never a repeated hue.
+pub const CHART_COLORS: u64 = 8
+
+@derive(Copy)
+priv struct Lch { l: f32, c: f32, h: f32 }
+
+// Adjacent entries stay apart under protanopia and deuteranopia (OKLab distance 0.08 or more) and
+// normal vision (0.15 or more). The ring is ordered as a cycle, so any rotation keeps that property.
+// Every light entry reaches 3:1 against the page, so a thin line or a small bar stays easy to see.
+priv const LIGHT_RING: [Lch; 8] = [
+    Lch { l: 0.577, c: 0.165, h: 274.9 }, Lch { l: 0.636, c: 0.2, h: 41.7 }
+    Lch { l: 0.605, c: 0.14, h: 161.3 }, Lch { l: 0.641, c: 0.15, h: 63.0 }
+    Lch { l: 0.640, c: 0.194, h: 353.6 }, Lch { l: 0.54, c: 0.18, h: 143.7 }
+    Lch { l: 0.530, c: 0.216, h: 285.8 }, Lch { l: 0.610, c: 0.203, h: 24.8 }
+]
+
+priv const DARK_RING: [Lch; 8] = [
+    Lch { l: 0.636, c: 0.168, h: 253.6 }, Lch { l: 0.661, c: 0.177, h: 43.7 }
+    Lch { l: 0.652, c: 0.126, h: 172.7 }, Lch { l: 0.698, c: 0.146, h: 74.8 }
+    Lch { l: 0.641, c: 0.192, h: 358.4 }, Lch { l: 0.647, c: 0.209, h: 143.8 }
+    Lch { l: 0.683, c: 0.15, h: 289.3 }, Lch { l: 0.669, c: 0.17, h: 22.4 }
+]
+
+// Followers for red accents such as Crimson and Rose. Gold, pink and violet keep the first series
+// in the same warm family, where the ring would put a cool hue beside the red.
+priv const LIGHT_WARM: [Lch; 7] = [
+    Lch { l: 0.641, c: 0.15, h: 63.0 }, Lch { l: 0.640, c: 0.194, h: 353.6 }
+    Lch { l: 0.530, c: 0.216, h: 285.8 }, Lch { l: 0.54, c: 0.18, h: 143.7 }
+    Lch { l: 0.577, c: 0.165, h: 274.9 }, Lch { l: 0.636, c: 0.2, h: 41.7 }
+    Lch { l: 0.605, c: 0.14, h: 161.3 }
+]
+
+priv const DARK_WARM: [Lch; 7] = [
+    Lch { l: 0.699, c: 0.164, h: 68.7 }, Lch { l: 0.645, c: 0.193, h: 358.5 }
+    Lch { l: 0.681, c: 0.168, h: 291.2 }, Lch { l: 0.631, c: 0.217, h: 146.3 }
+    Lch { l: 0.663, c: 0.177, h: 257.4 }, Lch { l: 0.681, c: 0.208, h: 40.2 }
+    Lch { l: 0.642, c: 0.134, h: 184.5 }
+]
+
+// Where the ring keeps its red.
+priv const RED: u64 = 7
+
+priv fn hue_gap(a: f32, b: f32) -> f32 {
+    let d = (a - b).abs() % 360.0
+    std.f32.min(d, 360.0 - d)
+}
+
+priv fn in_gamut(c: poraui.core.RgbaColor) -> poraui.core.RgbaColor {
+    poraui.core.RgbaColor { r: poraui.core.unit(c.r), g: poraui.core.unit(c.g), b: poraui.core.unit(c.b), a: 1.0 }
+}
+
+// The accent leads every chart. Move it only when it would glare, sink into the surface or read gray.
+// `page` is the ground it stands out from least.
+priv fn chart_lead(accent: poraui.core.RgbaColor, chroma: f32, hue: f32, light: f32, dark: bool, page: poraui.core.RgbaColor) -> poraui.core.RgbaColor {
+    let l = if dark { std.f32.clamp(light, 0.50, 0.695) } else { std.f32.clamp(light, 0.45, 0.70) }
+    let weak = chroma > 0.04 && chroma < 0.105
+    let c = if !weak && l == light { accent } else { poraui.core.oklch(if weak && !dark { std.f32.max(l, 0.60) } else { l }, if weak { 0.115 } else { chroma }, hue) }
+    // Equal lightness is not equal contrast. Yellows and greens need a few more steps down on a light
+    // page, and blues a few up on a dark one.
+    let step: f32 = if dark { 0.01 } else { -0.01 }
+    while l > 0.45 && l < 0.75 && poraui.core.contrast(in_gamut(c), page) < 3.0 {
+        l += step
+        c = poraui.core.oklch(l, if weak { 0.115 } else { chroma }, hue)
+    }
+    c
+}
+
+/// Color for one chart series. The first follows the accent and replaces the ring's closest hue;
+/// the rest continue around the ring. A red accent gets its own warm order. Series past [[CHART_COLORS]] share the muted neutral.
+pub fn Theme.chart(t: Theme, index: u64) -> poraui.core.RgbaColor {
+    if index >= CHART_COLORS { return in_gamut(t.muted) }
+    let accent = in_gamut(t.accent)
+    let lab = accent.oklab()
+    let hue = std.f32.atan2(lab.b, lab.a) * (360.0 / std.f32.TAU)
+    if hue < 0.0 { hue += 360.0 }
+    let dark = t.is_dark()
+    if index == 0 { return in_gamut(chart_lead(accent, std.f32.hypot(lab.a, lab.b), hue, lab.l, dark, if dark { t.surface } else { t.background })) }
+    let near: u64 = 0
+    for i in 1..CHART_COLORS {
+        let ring = if dark { DARK_RING[i] } else { LIGHT_RING[i] }
+        let best = if dark { DARK_RING[near] } else { LIGHT_RING[near] }
+        if hue_gap(ring.h, hue) < hue_gap(best.h, hue) { near = i }
+    }
+    let at = (near + index) % CHART_COLORS
+    let pick = if near == RED { if dark { DARK_WARM[index - 1] } else { LIGHT_WARM[index - 1] } }
+        else if dark { DARK_RING[at] } else { LIGHT_RING[at] }
+    in_gamut(poraui.core.oklch(pick.l, pick.c, pick.h))
+}
+
+/// Ink for the translucent area under a series. A deep color blended into a light surface turns
+/// gray, so lift it first and keep its hue.
+pub fn Theme.chart_wash(t: Theme, color: poraui.core.RgbaColor) -> poraui.core.RgbaColor {
+    let lab = color.oklab()
+    if t.is_dark() || lab.l >= 0.64 { return color }
+    let hue = std.f32.atan2(lab.b, lab.a) * (360.0 / std.f32.TAU)
+    let c = in_gamut(poraui.core.oklch(0.64, std.f32.hypot(lab.a, lab.b), hue))
+    poraui.core.with_alpha(c, color.a)
+}
+
+/// Gridline ink: a hairline that recedes behind the data.
+pub fn Theme.chart_grid(t: Theme) -> poraui.core.RgbaColor {
+    poraui.core.mix_oklab(t.surface, t.surface_foreground, 0.09)
+}

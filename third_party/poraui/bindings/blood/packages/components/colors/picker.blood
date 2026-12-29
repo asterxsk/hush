@@ -1,0 +1,305 @@
+/// Color sample, editable hex field and complete picker panel.
+namespace poraui
+
+/// Emit a named, circular swatch with a subtle outline on pale surfaces.
+pub fn color_swatch<Msg>(mut v: ui.View<Msg>, key: str, p: poraui.core.PickerColor, size: f32, t: poraui.theme.Theme) {
+    let paint = p.linear()
+    let edge = poraui.core.soft_mix(t.foreground, 0.12)
+    let focus_id = v.scope_id().child(key)
+    if paint.a < 1.0 {
+        let inset: f32 = 0.5
+        let inner = std.f32.max(1.0, size - inset * 2.0)
+        let clip_style = ui.Style { bg: .Some(ink(poraui.core.rgba32(0xf7f7f7ff))), corners: .Capsule, clip_children: true }
+        let rim_style = ui.Style { corners: .Capsule, border: .Some(opaque_over(edge, t.surface)), border_w: 1.0, focus_for: focus_id }
+        v.stack(key, square(size, ui.StyleId.none())) { mut v =>
+            v.col("frame", ui.Box { h: .Fill, pad: ui.Insets.all(inset) }) { mut v =>
+                v.stack("clip", ui.Box { h: .Fill, style: v.style(clip_style) }) { mut v =>
+                    checkerboard(mut v, "checker", inner, inner)
+                    v.rect("fill", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ink(paint)) }) })
+                }
+            }
+            v.rect("rim", ui.Box { h: .Fill, style: v.style(rim_style) })
+            v.decorative()
+        }
+    } else {
+        let style = rounded(paint).with_border(1.0, ink(edge)).with_focus_for(focus_id)
+        v.row(key, square(size, v.style(style))) { mut _v => () }
+    }
+    v.describe(ui.READ_ONLY, p.to_hex())
+}
+
+priv fn swatch_index(i: u64, n: u64, columns: u64, key: ui.KeyIn, rtl: bool) -> Option<u64> {
+    if n == 0 { return .None }
+    let next = if rtl && key == .Left { ui.KeyIn.Right } else if rtl && key == .Right { ui.KeyIn.Left } else { key }
+    match next {
+        .Home => .Some(0)
+        .End => .Some(n - 1)
+        .Right => .Some((i + 1) % n)
+        .Left => .Some(if i == 0 { n - 1 } else { i - 1 })
+        .Down => .Some(if i + columns < n { i + columns } else { i % columns })
+        .Up => .Some(if i >= columns { i - columns } else { i + (n - 1 - i) / columns * columns })
+        _ => .None
+    }
+}
+
+/// A responsive swatch grid with roving focus, a moving ring and an accessible color value.
+pub fn color_swatch_picker<Msg: std.Storable>(
+    mut v: ui.View<Msg>, key: str, palette: [poraui.core.PickerColor], selected: poraui.core.PickerColor,
+    t: poraui.theme.Theme, send: (move ColorEvent) -> Msg
+) {
+    if palette.is_empty() { return }
+    let current = selected.linear().packed()
+    let fit = std.num.max(1u64, ((v.width() + 8.0) / 44.0).to_u64())
+    let columns = std.num.min(8u64, std.num.min(palette.len(), fit))
+    let tracks: [ui.GridTrack; 8] = [ui.GridTrack.fixed(36.0); 8]
+    let width = columns.to_f32() * 44.0 - 8.0
+    let drop = t.elevation(false)[0]
+    v.grid(key, ui.Box { w: .Fixed(width), h: .Hug, gap: 8.0 }, tracks[0..columns]) { mut v =>
+        let parent = v.scope_id()
+        let tag = "${parent.bits}"
+        let rtl = v.rtl()
+        let matched = false
+        for i in 0..palette.len() {
+            let p = palette[i]
+            let paint = p.linear()
+            let active = !matched && paint.packed() == current
+            if active { matched = true }
+            let target = v.style(ui.Style {
+                corners: .Circle, focus_for: parent.index(i)
+                hover_opacity: .Some(0.84), pressed_opacity: .Some(0.72)
+            })
+            v.stack_ix(i, ui.Box { w: .Fixed(36.0), h: .Fixed(36.0), style: target }) { mut v =>
+                v.row("center", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    v.decorative()
+                    color_swatch(mut v, "color", p, if active { 32.0 * 0.77 } else { 32.0 }, t)
+                }
+                if active {
+                    let opaque = poraui.core.with_alpha(paint, 1.0)
+                    let ring = ui.Style {
+                        corners: .Circle, border: .Some(ink(opaque)), border_w: 2.0
+                        shadow_blur: drop.blur, shadow_dy: drop.y, shadow_alpha: drop.opacity
+                        transition: .Curve(motion.SWIFT.enter)
+                    }
+                    v.rect("selected", square(36.0, v.style(ring)))
+                    v.shared(tag)
+                    v.decorative()
+                    v.row("check", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                        v.decorative()
+                        let shown = if paint.a < 1.0 { poraui.core.mix(poraui.core.rgba32(0xf3f3f3ff), opaque, paint.a) } else { paint }
+                        let fg = if srgb_light(shown) { poraui.core.RgbaColor {} } else { poraui.core.rgba32(0xffffffff) }
+                        pora_icon(mut v, "mark", .Check, 14.0, fg, "")
+                    }
+                }
+            }
+            v.on_click(send(.Choose { value: p, target: parent.index(i) }))
+            v.describe(ui.SELECTABLE | (if active { ui.SELECTED } else { 0u8 }), p.to_hex())
+            v.on_input { move e =>
+                if e.kind is .Key { key: arrow, .. } {
+                    if swatch_index(i, palette.len(), columns, arrow, rtl) is .Some(next) {
+                        return .Send(send(.Choose { value: palette[next], target: parent.index(next), from_key: true }))
+                    }
+                }
+                .Pass
+            }
+        }
+    }
+}
+
+/// Intent produced by a color input or its floating panel.
+pub enum ColorEvent {
+    /// Toggle the popup relative to the named trigger.
+    Toggle { trigger: ui.Id, first: ui.Id = ui.Id.none() }
+    /// Close and restore keyboard focus.
+    Close
+    /// Retain the intermediate spelling during editing.
+    Edit { raw: str }
+    /// Canonicalize the draft on commit.
+    Commit
+    /// Restore the previous valid spelling.
+    Cancel
+    /// Choose a particular swatch, moving keyboard focus only when initiated from the keyboard.
+    Choose { value: poraui.core.PickerColor, target: ui.Id, from_key: bool = false }
+    /// Change the color directly.
+    Set { value: poraui.core.PickerColor }
+}
+
+/// Color editor draft and overlay state. Partial strings never replace the last valid swatch.
+pub struct ColorPickerState {
+    /// Current valid color.
+    pub value: poraui.core.PickerColor
+    /// User-entered spelling before normalization, absent by default.
+    pub draft: Option<str> = .None
+    /// Incomplete or invalid draft. Default false.
+    pub invalid: bool = false
+    /// Trigger and panel state, initially closed.
+    pub overlay: OverlayState = OverlayState {}
+}
+
+priv fn finish_color(mut state: ColorPickerState) {
+    state.draft = .None
+    state.invalid = false
+}
+
+/// Accept a UI edit. Reject non-color text while retaining it for correction.
+pub fn ColorPickerState.apply<Msg>(mut state: ColorPickerState, event: ColorEvent, mut cmds: ui.Cmds<Msg>) {
+    match event {
+        .Toggle { trigger, first } => {
+            if state.overlay.open {
+                finish_color(mut state)
+                state.overlay.dismiss(mut cmds)
+            } else { state.overlay.show(trigger, first, mut cmds) }
+        }
+        .Close => {
+            finish_color(mut state)
+            state.overlay.dismiss(mut cmds)
+        }
+        .Edit(raw) => {
+            state.draft = .Some(raw.clone())
+            if poraui.core.parse_color_input(state.value, .None, .Rgb, raw) is .Some(next) {
+                state.value = next
+                state.invalid = false
+            } else { state.invalid = true }
+        }
+        .Commit => { if !state.invalid { finish_color(mut state) } }
+        .Cancel => finish_color(mut state)
+        .Choose { value, target, from_key } => {
+            state.value = value
+            finish_color(mut state)
+            if from_key { cmds.focus(target) }
+        }
+        .Set(value) => {
+            state.value = value
+            finish_color(mut state)
+        }
+    }
+}
+
+/// Color input with a live sample and Enter/Escape draft management.
+pub fn color_field<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, name: str, s: ColorPickerState, t: poraui.theme.Theme, spec: Input, send: (move ColorEvent) -> Msg) {
+    let config = Input { invalid: s.invalid || spec.invalid, ..spec }
+    let display = if s.draft is .Some(raw) { raw.clone() } else { s.value.to_hex() }
+    let style = ui.Style { pad: ui.Insets { left: 36.0, right: 12.0 }, ..input_style(t, config) }
+    v.stack(key, ui.Box { w: spec.width, h: .Fixed(control_height(spec.size)) }) { mut v =>
+        let target = v.scope_id().child("edit")
+        field_leaf_ex(mut v, "edit", name, display, style, Input { width: .Fill, ..config }, target, ink(t.field_placeholder)) { move next => send(.Edit(move next)) }
+        if !spec.disabled {
+            v.on_key(.Enter, ui.Mods {}, send(.Commit))
+            if s.draft.is_some() { v.on_key(.Escape, ui.Mods {}, send(.Cancel)) }
+        }
+        let rtl = v.rtl()
+        let lead_pad = if rtl { ui.Insets { right: 12.0 } } else { ui.Insets { left: 12.0 } }
+        v.row("leading", ui.Box { h: .Fill, pad: lead_pad, align: .Center, justify: .Start, style: v.style(ui.Style { opacity: opacity(t, spec.disabled) }) }) { mut v =>
+            v.decorative()
+            color_swatch(mut v, "swatch", s.value, 16.0, t)
+        }
+    }
+}
+
+/// Color picker placement and channel selection.
+@derive(Copy)
+pub struct ColorPicker {
+    /// Trigger rectangle in a viewport-sized stack. With no anchor the panel opens inline.
+    pub anchor: Option<ui.Rect> = .None
+    /// First choice for the panel position, default BottomStart.
+    pub placement: poraui.core.Placement = .BottomStart
+    /// Include the opacity editor, enabled by default.
+    pub show_alpha: bool = true
+    /// Requested plane size, default 224 points.
+    pub side: f32 = 224.0
+    /// Field, validation and availability options. Defaults to a standard editable field.
+    pub field: Input = Input {}
+}
+
+priv fn color_trigger<Msg>(
+    mut v: ui.View<Msg>, label: str, s: ColorPickerState, t: poraui.theme.Theme, spec: Input, first: ui.Id,
+    send: (move ColorEvent) -> Msg
+) {
+    let trigger = v.scope_id().child("trigger")
+    let expanded = s.overlay.open && !spec.disabled
+    let style = ui.Style {
+        focus_for: if spec.disabled { ui.Id.none() } else { trigger }
+        opacity: opacity(t, spec.disabled), radius: t.radius
+        hover_bg: if spec.disabled { .None } else { .Some(ink(t.default)) }
+        pad: ui.Insets.xy(8.0, 4.0)
+    }
+    let hex = s.value.to_hex()
+    v.col("trigger", ui.Box { w: .Hug, h: .Hug, gap: 3.0, style: v.style(style) }) { mut v =>
+        v.row("name_row", ui.Box { w: .Hug, h: .Fixed(t.font_sm), align: .Center }) { mut v =>
+            v.text("name", label, v.style(cap_label_style(t.foreground, t.font_sm, ui.FACE_SEMIBOLD)))
+        }
+        v.row("value", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+            color_swatch(mut v, "swatch", s.value, 22.0, t)
+            v.text("hex", hex, v.style(cap_label_style(t.foreground, t.font_sm, ui.FACE_MEDIUM)))
+        }
+    }
+    if !spec.disabled {
+        v.on_click(send(.Toggle { trigger, first }))
+        if !expanded { v.on_key(.Down, ui.Mods {}, send(.Toggle { trigger, first })) }
+    }
+    let flags = disabled_flag(spec.disabled) | (if expanded { ui.EXPANDED } else { 0u8 })
+    let bytes = label.len() + 1 + hex.len()
+    if bytes <= 256 {
+        let value: [u8; 256] = [0u8; 256]
+        for i in 0..label.len() { value[i] = label.byte(i) }
+        value[label.len()] = 32u8
+        for i in 0..hex.len() { value[label.len() + 1 + i] = hex.byte(i) }
+        v.describe_bytes(flags, value[0..bytes])
+    } else {
+        // Keep unusually long labels intact. The child swatch announces its own value.
+        v.describe(flags, label)
+    }
+}
+
+/// Choose a color using saturation, brightness, hue, optional opacity and a live hex field.
+pub fn color_picker<Msg: std.Clone + std.Storable>(
+    mut v: ui.View<Msg>, key: str, label: str, s: ColorPickerState, t: poraui.theme.Theme, spec: ColorPicker,
+    send: (move ColorEvent) -> Msg
+) {
+    let open = s.overlay.open && !spec.field.disabled
+    let root = spec.anchor.is_some()
+    let a = spec.anchor ?? ui.Rect.new(0.0, 0.0, 128.0, 48.0)
+    let side = if spec.side.is_finite() { std.f32.clamp(spec.side, 64.0, 512.0) } else { 224.0 }
+    let fh = control_height(spec.field.size)
+    let channels: f32 = if spec.show_alpha { 108.0 + fh } else { 72.0 + fh }
+    let w = std.f32.max(40.0, std.f32.min(side, v.width() - 40.0))
+    let h = std.f32.max(40.0, std.f32.min(side, v.height() - channels - 16.0))
+    // A lateral panel is centered on the sample itself, below the label.
+    let swatch = match spec.placement {
+        .Left | .Right | .Start | .End => ui.Rect.new(a.x, a.y + std.f32.max(a.h - 24.0, 0.0), a.w, 24.0)
+        _ => a
+    }
+    let geometry = Popover { anchor: swatch, width: w + 24.0, height: h + channels, placement: spec.placement, offset: 8.0 }
+    let pos = if root { geometry.resolve(ui.Size { w: v.width(), h: v.height() }, v.rtl()) }
+        else { ui.Rect.new(0.0, a.h + 8.0, w + 24.0, h + channels) }
+    let modal = root && open
+    let layout = if root { ui.Box { h: .Fill, style: v.style(ui.Style { overlay: modal, blocks_input: modal }) } }
+        else { ui.Box { w: spec.field.width, h: .Fixed(a.h) } }
+    v.stack(key, layout) { mut v =>
+        let first = v.scope_id().child("place").child("panel").child("area").child("action")
+        let outside = if modal { dismiss_target(mut v, "outside", "Dismiss color picker", send(.Close)) }
+            else { ui.Id.none() }
+        if root {
+            v.col("position", ui.Box { w: .Hug, pad: ui.Insets { left: a.x, top: a.y } }) { mut v =>
+                color_trigger(mut v, label, s, t, spec.field, first, send)
+            }
+        } else { color_trigger(mut v, label, s, t, spec.field, first, send) }
+        if open {
+            v.key(.Escape, ui.Mods {}, send(.Close))
+            let enter = layer_motion(motion.SWIFT, anchor_enter_dy(pos, swatch))
+            v.col("place", ui.Box { w: .Fixed(pos.x + pos.w), pad: ui.Insets { top: pos.y, left: pos.x }, style: v.style(enter) }) { mut v =>
+                let panel_r = t.capped(t.radius * 3.0)
+                let area_r = std.f32.max(0.0, panel_r - 12.0)
+                let style = ui.Style { overlay: true, blocks_input: true, ..elevated(t, t.overlay, panel_r, true) }.with_focus_for(outside)
+                v.col("panel", ui.Box { w: .Fixed(pos.w), pad: ui.Insets.all(12.0), gap: 12.0, style: v.style(style) }) { mut v =>
+                    v.describe_dialog()
+                    color_area(mut v, "area", s.value, t, ColorArea { width: w, height: h, radius: .Some(area_r) }) { value => send(.Set(value)) }
+                    color_slider(mut v, "hue", "Hue", s.value, t, ColorSlider { width: w, show_label: false }) { value => send(.Set(value)) }
+                    if spec.show_alpha {
+                        color_slider(mut v, "alpha", "Opacity", s.value, t, ColorSlider { channel: .Alpha, width: w, show_label: false }) { value => send(.Set(value)) }
+                    }
+                    color_field(mut v, "hex", "Hex color", s, t, Input { width: .Fill, ..spec.field }, send)
+                }
+            }
+        }
+    }
+}

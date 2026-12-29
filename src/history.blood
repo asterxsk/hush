@@ -1,0 +1,284 @@
+namespace hush.history
+
+// Pure-Blood SQLite (bsqlite) persistent dictation history store + Hex importer.
+
+pub struct HistoryEntry {
+    pub id: i64
+    pub created_ms: i64
+    pub raw_text: str
+    pub final_text: str
+    pub app_name: str
+    pub model_name: str
+    pub cleanup_engine: str
+    pub language: str
+    pub duration_ms: i64
+    pub latency_ms: i64
+    pub word_count: i64
+}
+
+fn val_to_str(v: bsqlite.OwnedVal) -> str {
+    match v {
+        .Text(bytes) => std.text.from_utf8_slice(bytes.view_of()) ?? ""
+        .Int(n) => "${n}"
+        .Real(f) => "${f}"
+        .Null => ""
+        .Blob(_) => ""
+    }
+}
+
+fn val_to_i64(v: bsqlite.OwnedVal) -> i64 {
+    match v {
+        .Int(n) => n
+        .Real(f) => f.to_i64()
+        .Text(bytes) => hush.models.parse_u64_simple(std.text.from_utf8_slice(bytes.view_of()) ?? "").to_i64()
+        .Null => 0i64
+        .Blob(_) => 0i64
+    }
+}
+
+fn text_param(s: str) -> bsqlite.OwnedVal {
+    let bytes: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < s.len() {
+        bytes.push(s.byte(i))
+        i += 1u64
+    }
+    bsqlite.OwnedVal.Text(bytes)
+}
+
+pub fn db_path() -> str needs { hush.ffi.HushNative } {
+    let dir = hush.ffi.sys_appdata_dir()
+    hush.models.join_path(dir, "hush.db")
+}
+
+fn ensure_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS history (id INTEGER PRIMARY KEY AUTOINCREMENT, created_ms INTEGER NOT NULL, raw_text TEXT NOT NULL, final_text TEXT NOT NULL, app_name TEXT NOT NULL, model_name TEXT NOT NULL, cleanup_engine TEXT NOT NULL, language TEXT NOT NULL, duration_ms INTEGER NOT NULL, latency_ms INTEGER NOT NULL, word_count INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_history_created ON history(created_ms DESC)")?
+}
+
+pub fn insert_entry_at(path: str, entry: HistoryEntry) -> i64 needs { std.sys.Fs } {
+    try {
+        let db = bsqlite.Database.open_rw(path)?
+        defer db.close()
+        ensure_schema(mut db)?
+        let params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.Int(entry.created_ms),
+            text_param(entry.raw_text),
+            text_param(entry.final_text),
+            text_param(entry.app_name),
+            text_param(entry.model_name),
+            text_param(entry.cleanup_engine),
+            text_param(entry.language),
+            bsqlite.OwnedVal.Int(entry.duration_ms),
+            bsqlite.OwnedVal.Int(entry.latency_ms),
+            bsqlite.OwnedVal.Int(entry.word_count),
+        ]
+        let _ = db.exec_params(
+            "INSERT INTO history (created_ms, raw_text, final_text, app_name, model_name, cleanup_engine, language, duration_ms, latency_ms, word_count) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params,
+        )?
+        db.last_insert_rowid()
+    } catch {
+        _ => 0i64
+    }
+}
+
+pub fn insert_entry(entry: HistoryEntry) -> i64 needs { std.sys.Fs, hush.ffi.HushNative } {
+    insert_entry_at(db_path(), entry)
+}
+
+pub fn list_entries_at(path: str, search: str, limit: i64) -> Vec<HistoryEntry> needs { std.sys.Fs } {
+    let out: Vec<HistoryEntry> = []
+    try {
+        let db = bsqlite.Database.open_rw(path)?
+        defer db.close()
+        ensure_schema(mut db)?
+        let q = search.trim()
+        let rs = if q.len() > 0u64 {
+            let pat = "%"
+            pat.push(q)
+            pat.push("%")
+            let params: Vec<bsqlite.OwnedVal> = [
+                text_param(pat),
+                text_param(pat),
+                text_param(pat),
+                bsqlite.OwnedVal.Int(limit),
+            ]
+            db.query_params(
+                "SELECT id, created_ms, raw_text, final_text, app_name, model_name, cleanup_engine, language, duration_ms, latency_ms, word_count FROM history WHERE final_text LIKE ?1 OR raw_text LIKE ?2 OR app_name LIKE ?3 ORDER BY id DESC LIMIT ?4",
+                params,
+            )?
+        } else {
+            let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(limit)]
+            db.query_params(
+                "SELECT id, created_ms, raw_text, final_text, app_name, model_name, cleanup_engine, language, duration_ms, latency_ms, word_count FROM history ORDER BY id DESC LIMIT ?1",
+                params,
+            )?
+        }
+        for row in rs.rows {
+            if row.vals.len() >= 11u64 {
+                out.push(HistoryEntry {
+                    id: val_to_i64(row.vals[0u64]),
+                    created_ms: val_to_i64(row.vals[1u64]),
+                    raw_text: val_to_str(row.vals[2u64]),
+                    final_text: val_to_str(row.vals[3u64]),
+                    app_name: val_to_str(row.vals[4u64]),
+                    model_name: val_to_str(row.vals[5u64]),
+                    cleanup_engine: val_to_str(row.vals[6u64]),
+                    language: val_to_str(row.vals[7u64]),
+                    duration_ms: val_to_i64(row.vals[8u64]),
+                    latency_ms: val_to_i64(row.vals[9u64]),
+                    word_count: val_to_i64(row.vals[10u64]),
+                })
+            }
+        }
+    } catch {
+        _ => ()
+    }
+    out
+}
+
+pub fn list_entries(search: str, limit: i64) -> Vec<HistoryEntry> needs { std.sys.Fs, hush.ffi.HushNative } {
+    list_entries_at(db_path(), search, limit)
+}
+
+pub fn delete_entry_at(path: str, id: i64) -> bool needs { std.sys.Fs } {
+    try {
+        let db = bsqlite.Database.open_rw(path)?
+        defer db.close()
+        ensure_schema(mut db)?
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(id)]
+        let _ = db.exec_params("DELETE FROM history WHERE id = ?1", params)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+pub fn delete_entry(id: i64) -> bool needs { std.sys.Fs, hush.ffi.HushNative } {
+    delete_entry_at(db_path(), id)
+}
+
+pub fn clear_all() -> bool needs { std.sys.Fs, hush.ffi.HushNative } {
+    try {
+        let db = bsqlite.Database.open_rw(db_path())?
+        defer db.close()
+        ensure_schema(mut db)?
+        let _ = db.exec("DELETE FROM history")?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+pub fn prune_retention(retention: str, now_ms: i64) needs { std.sys.Fs, hush.ffi.HushNative } {
+    if retention == "forever" { return }
+    if retention == "off" {
+        let _ = clear_all()
+        return
+    }
+    let window_ms: i64 = if retention == "24h" {
+        86400000i64
+    } else if retention == "7d" {
+        604800000i64
+    } else {
+        2592000000i64 // 30d
+    }
+    let cutoff = now_ms - window_ms
+    if cutoff <= 0i64 { return }
+    try {
+        let db = bsqlite.Database.open_rw(db_path())?
+        defer db.close()
+        ensure_schema(mut db)?
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(cutoff)]
+        let _ = db.exec_params("DELETE FROM history WHERE created_ms < ?1", params)?
+    } catch {
+        _ => ()
+    }
+}
+
+// Import custom vocabulary terms & replacements from Blood Hex if installed on this machine
+pub fn import_from_hex(mut cfg: hush.settings.Settings) -> i32 needs { std.sys.Fs, hush.ffi.HushNative } {
+    let app = hush.ffi.sys_appdata_dir()
+    // Derive Roaming parent by stripping trailing "\hush"
+    let parent = app.clone()
+    if app.len() > 5u64 {
+        let tail = app[(app.len() - 5u64)..app.len()].lower()
+        if tail == "\\hush" || tail == "/hush" {
+            parent = app[0u64..(app.len() - 5u64)].clone()
+        }
+    }
+    let candidates: Vec<str> = [
+        hush.models.join_path(hush.models.join_path(parent, "hex"), "vocabulary.json"),
+        hush.models.join_path(hush.models.join_path(parent, "hex"), "settings.json"),
+        hush.models.join_path(hush.models.join_path(parent, "blood-hex"), "vocabulary.json"),
+        hush.models.join_path(hush.models.join_path(parent, "blood-hex"), "settings.json"),
+        hush.models.join_path(hush.models.join_path(parent, "Hex"), "settings.json"),
+    ]
+    let imported: i32 = 0
+    for p in candidates {
+        let doc = try { std.sys.Fs.read_text(p)? } catch { _ => continue }
+        let pos: u64 = 0u64
+        while pos < doc.len() {
+            let off_opt: Option<u64> = try { .Some(doc[pos..doc.len()].find("\"spoken\"")?) } catch { _ => .None }
+            if off_opt is .Some(off) {
+                let slice = doc[(pos + off)..doc.len()]
+                if hush.settings.json_find_string(slice, "spoken") is .Some(sp) {
+                    if hush.settings.json_find_string(slice, "typed") is .Some(ty) {
+                        if sp.len() > 0u64 {
+                            cfg.vocab_replacements.push(hush.settings.VocabReplacement { spoken: sp, typed: ty })
+                            imported += 1
+                        }
+                    }
+                }
+                pos = pos + off + 8u64
+            } else {
+                break
+            }
+        }
+        if hush.settings.json_find_string(doc, "vocab_terms_lines") is .Some(lines) {
+            for l in lines.split("\n") {
+                let t = l.trim()
+                if t.len() > 0u64 {
+                    cfg.vocab_terms.push(t.clone())
+                    imported += 1
+                }
+            }
+        }
+    }
+    imported
+}
+
+test "bsqlite history memory" {
+    provide { std.sys.MemFs } {
+        let ok = try {
+            let db = bsqlite.Database.open_memory_rw()?
+            defer db.close()
+            ensure_schema(mut db)?
+            let params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(1700000000000i64),
+                text_param("um hello blood"),
+                text_param("Hello Blood."),
+                text_param("code.exe"),
+                text_param("Cohere Transcribe 2.0 Nano"),
+                text_param("Local Smart"),
+                text_param("en"),
+                bsqlite.OwnedVal.Int(1250i64),
+                bsqlite.OwnedVal.Int(180i64),
+                bsqlite.OwnedVal.Int(2i64),
+            ]
+            let _ = db.exec_params(
+                "INSERT INTO history (created_ms, raw_text, final_text, app_name, model_name, cleanup_engine, language, duration_ms, latency_ms, word_count) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params,
+            )?
+            let rs = db.query("SELECT final_text, word_count FROM history")?
+            assert rs.rows.len() == 1u64
+            assert val_to_str(rs.rows[0u64].vals[0u64]) == "Hello Blood."
+            assert val_to_i64(rs.rows[0u64].vals[1u64]) == 2i64
+            true
+        } catch {
+            _ => false
+        }
+        assert ok
+    }
+}

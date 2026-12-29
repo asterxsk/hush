@@ -1,0 +1,134 @@
+/// Revision-checked multiline editing with Blood's grapheme-aware ui.doc history.
+namespace poraui
+
+/// Multiline editor state. The document retains up to 64 edits or 1 MiB of undo history.
+pub struct TextAreaState {
+    priv doc: ui.doc.Document
+    priv selection: ui.doc.Selection
+}
+
+/// Create a multiline editor with the caret at the end of the initial text.
+pub fn TextAreaState.new(move value: str) -> TextAreaState {
+    let n = value.len()
+    TextAreaState { doc: ui.doc.Document.new(move value, ui.doc.HistoryLimit {}), selection: ui.doc.Selection { anchor: n, caret: n } }
+}
+
+/// Borrow the committed text. This does not clone the document.
+pub fn TextAreaState.value(s: TextAreaState) -> view str { s.doc.text() }
+
+/// Revision used to reject delayed edits from an older browser or native presentation.
+pub fn TextAreaState.revision(s: TextAreaState) -> u64 { s.doc.rev() }
+
+/// Current UTF-8 byte selection, snapped to grapheme boundaries.
+pub fn TextAreaState.range(s: TextAreaState) -> ui.doc.Selection { s.selection }
+
+/// Route selection, typing, paste, delete, undo or redo, preserving Unicode cluster boundaries.
+pub fn TextAreaState.apply(mut s: TextAreaState, change: ui.FieldChange) -> bool {
+    if change.basis is .Some(rev) && rev != s.doc.rev() { return false }
+    if change.selection.anchor > s.doc.len() || change.selection.caret > s.doc.len() { return false }
+    let raw = s.doc.text()
+    let a = ui.doc.boundary(raw, change.selection.anchor, .Before)
+    let b = ui.doc.boundary(raw, change.selection.caret, .Before)
+    if change.operation is .Select {
+        s.selection = ui.doc.Selection { anchor: a, caret: b }
+        return true
+    }
+    let start = std.num.min(a, b)
+    let end = std.num.max(a, b)
+    let edit: ui.doc.Edit = match change.operation {
+        .Undo => .Undo
+        .Redo => .Redo
+        _ => {
+            if start == end {
+                if change.operation is .Backspace && start > 0 { start = std.text.prev_grapheme(raw, start) }
+                if change.operation is .ForwardDelete && end < raw.len() { end = std.text.next_grapheme(raw, end) }
+            }
+            let insert = match change.operation { .Type | .Commit | .Paste => change.text.clone(), _ => "" }
+            .Replace { selection: ui.doc.Selection { anchor: start, caret: end }, text: move insert }
+        }
+    }
+    let base = s.doc.rev()
+    let .Some(delta) = s.doc.apply(base, edit) else { return false }
+    let caret = ui.doc.boundary(s.doc.text(), delta.at + delta.inserted_len, .After)
+    s.selection = ui.doc.Selection { anchor: caret, caret }
+    true
+}
+
+priv fn line_start(value: str, index: u64) -> u64 {
+    let n = index
+    while n > 0 && value.byte(n - 1) != 10 { n -= 1 }
+    n
+}
+
+priv fn line_end(value: str, index: u64) -> u64 { value.find_from("\n", index) ?? value.len() }
+
+priv fn cursor_position(value: str, caret: u64, key: ui.KeyIn, rtl: bool) -> u64 {
+    let eff = if rtl && key == .Left { ui.KeyIn.Right } else if rtl && key == .Right { ui.KeyIn.Left } else { key }
+    if eff == .Left { return if caret > 0 { std.text.prev_grapheme(value, caret) } else { 0 } }
+    if eff == .Right { return if caret < value.len() { std.text.next_grapheme(value, caret) } else { caret } }
+    let start = line_start(value, caret)
+    let end = line_end(value, caret)
+    if eff == .Home { return start }
+    if eff == .End { return end }
+    let target = if eff == .Up { if start > 0 { line_start(value, start - 1) } else { return 0 } }
+        else { if end < value.len() { end + 1 } else { return value.len() } }
+    let limit = line_end(value, target)
+    let offset = start
+    while offset < caret && target < limit {
+        offset = std.text.next_grapheme(value, offset)
+        target = std.text.next_grapheme(value, target)
+    }
+    target
+}
+
+priv fn area_edit(s: TextAreaState, move event: ui.InputEvent, rtl: bool) -> Option<ui.FieldChange> {
+    let selection = s.selection
+    let basis = Option.Some(s.doc.rev())
+    let change = ui.FieldChange { operation: .Select, selection, basis, time_ns: event.time_ns }
+    match move event.kind {
+        .Text(text) => return .Some(ui.FieldChange { operation: .Commit, text: move text, ..change })
+        .Key { key, .. } => {
+            if event.mods.cmd || event.mods.ctrl {
+                if key == ui.KeyIn.Char(97) {
+                    change.selection = ui.doc.Selection { anchor: 0, caret: s.doc.len() }
+                } else if key == ui.KeyIn.Char(122) || key == ui.KeyIn.Char(90) {
+                    change.operation = if event.mods.shift { .Redo } else { .Undo }
+                } else if key == ui.KeyIn.Char(121) { change.operation = .Redo }
+                else { return .None }
+            } else {
+                match key {
+                    .Enter => { change.operation = .Type
+                        change.text = "\n" }
+                    .Space => { change.operation = .Type
+                        change.text = " " }
+                    .Backspace => change.operation = .Backspace
+                    .Delete => change.operation = .ForwardDelete
+                    .Home | .End | .Left | .Right | .Up | .Down => {
+                        let to = cursor_position(s.doc.text(), selection.caret, key, rtl)
+                        change.selection = ui.doc.Selection { anchor: if event.mods.shift { selection.anchor } else { to }, caret: to }
+                    }
+                    _ => return .None
+                }
+            }
+        }
+        _ => return .None
+    }
+    .Some(move change)
+}
+
+/// Multiline text with native field semantics. Pass each change to TextAreaState.apply.
+pub fn text_area<Msg>(mut v: ui.View<Msg>, key: str, name: str, s: TextAreaState, height: f32, t: poraui.theme.Theme, spec: Input, send: (move ui.FieldChange) -> Msg) {
+    let base = input_style(t, spec)
+    let color = if s.doc.text().is_empty() { ink(t.field_placeholder) } else { ink(t.field_foreground) }
+    let style = ui.Style { pad: ui.Insets.xy(12.0, 8.0), clip_children: true, color: .Some(color), ..base }
+    v.platform_field_with_hint(key, name, name, s.doc.text(), s.selection, s.doc.rev(), true,
+        ui.FieldSpec { w: spec.width, h: .Fixed(std.f32.max(48.0, height)), style: v.style(style) })
+    if spec.disabled || spec.invalid { v.describe(field_flags(spec.disabled, spec.invalid), s.doc.text()) }
+    if !spec.disabled {
+        let rtl = v.rtl()
+        v.on_input { move e =>
+            let .Some(change) = area_edit(s, move e, rtl) else { return .Pass }
+            .Send(send(move change))
+        }
+    }
+}

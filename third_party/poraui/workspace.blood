@@ -1,0 +1,11 @@
+Workspace {
+    toolchain: "0.0.25"
+    members: ["bindings/blood/packages/*", "bindings/blood/adapters/terminal"]
+    grants: [
+        Grant { via: ["ui.terminal", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["ui.terminal", "pty"], allow_ffi: true }
+        Grant { via: ["ui.terminal", "http", "schedule"], caps: [.Clock] }
+        Grant { via: ["ui.terminal", "http", "tls"], caps: [.Fs] }
+        Grant { via: ["ui.terminal", "http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

@@ -1,0 +1,755 @@
+namespace hush.cleanup
+
+// Blood Hex-inspired Autocorrect & Smart Cleanup Engine + Vocabulary (Terms / Replacements / Snippets)
+// + Cloud AI Cleanup (Groq / OpenAI / Anthropic via WinHTTP) with automatic offline fallback
+// + Word-level Diff for the History Final / Raw / Diff inspector.
+
+pub struct CleanupResult {
+    pub text: str
+    pub engine_label: str    // "Local Smart" | "Cloud (Groq)" | "Cloud (Fallback->Local)" | "Raw"
+    pub changed: bool
+}
+
+@derive(Eq)
+pub enum DiffKind {
+    Same
+    Removed
+    Added
+}
+
+pub struct DiffToken {
+    pub kind: DiffKind
+    pub text: str
+}
+
+// ---- ASCII helpers ----
+
+fn is_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+fn is_alnum(b: u8) -> bool {
+    is_alpha(b) || (b >= 48u8 && b <= 57u8)
+}
+
+fn is_punct_byte(b: u8) -> bool {
+    b == 44u8 || b == 46u8 || b == 33u8 || b == 63u8 || b == 59u8 || b == 58u8
+}
+
+fn to_upper_first(s: str) -> str {
+    if s.len() == 0u64 { return s.clone() }
+    let i: u64 = 0u64
+    while i < s.len() && (s.byte(i) == 32u8 || s.byte(i) == 34u8 || s.byte(i) == 39u8 || s.byte(i) == 40u8) {
+        i += 1u64
+    }
+    if i >= s.len() { return s.clone() }
+    let b = s.byte(i)
+    if b >= 97u8 && b <= 122u8 {
+        let up = s[i..(i + 1u64)].upper()
+        let out = s[0u64..i].clone()
+        out.push(up)
+        out.push(s[(i + 1u64)..s.len()])
+        return out
+    }
+    s.clone()
+}
+
+fn strip_word_punct(w: str) -> str {
+    let lo: u64 = 0u64
+    let hi: u64 = w.len()
+    while lo < hi && !is_alnum(w.byte(lo)) { lo += 1u64 }
+    while hi > lo && !is_alnum(w.byte(hi - 1u64)) { hi -= 1u64 }
+    w[lo..hi]
+}
+
+fn split_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        while i < n && (s.byte(i) == 32u8 || s.byte(i) == 9u8 || s.byte(i) == 10u8 || s.byte(i) == 13u8) {
+            i += 1u64
+        }
+        if i >= n { break }
+        let start = i
+        while i < n && s.byte(i) != 32u8 && s.byte(i) != 9u8 && s.byte(i) != 10u8 && s.byte(i) != 13u8 {
+            i += 1u64
+        }
+        out.push(s[start..i].clone())
+    }
+    out
+}
+
+fn join_words(words: [str]) -> str {
+    let out = ""
+    for i in 0u64..words.len() {
+        if i > 0u64 { out.push(" ") }
+        out.push(words[i])
+    }
+    out
+}
+
+// ---- Levenshtein distance for fuzzy Vocabulary Terms snapping ----
+
+fn zero_u64s(n: u64) -> Vec<u64> {
+    let v: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < n { v.push(0u64); i += 1u64 }
+    v
+}
+
+pub fn levenshtein(a: str, b: str) -> u64 {
+    let la = a.len()
+    let lb = b.len()
+    if la == 0u64 { return lb }
+    if lb == 0u64 { return la }
+    if la > 48u64 || lb > 48u64 { return 99u64 }
+
+    let prev = zero_u64s(lb + 1u64)
+    let curr = zero_u64s(lb + 1u64)
+    for j in 0u64..(lb + 1u64) { prev[j] = j }
+
+    for i in 1u64..(la + 1u64) {
+        curr[0u64] = i
+        let ca = a.byte(i - 1u64)
+        for j in 1u64..(lb + 1u64) {
+            let cost: u64 = if ca == b.byte(j - 1u64) { 0u64 } else { 1u64 }
+            let del = prev[j] + 1u64
+            let ins = curr[j - 1u64] + 1u64
+            let sub = prev[j - 1u64] + cost
+            let best = if del < ins { del } else { ins }
+            if sub < best { best = sub }
+            curr[j] = best
+        }
+        for j in 0u64..(lb + 1u64) { prev[j] = curr[j] }
+    }
+    prev[lb]
+}
+
+// ---- Case-insensitive substring replacement ----
+
+fn replace_all_ci(src: str, needle: str, rep: str) -> str {
+    if needle.len() == 0u64 || src.len() < needle.len() { return src.clone() }
+    let low_src = src.lower()
+    let low_needle = needle.lower()
+    let out = ""
+    let i: u64 = 0u64
+    let n = src.len()
+    let m = needle.len()
+    while i < n {
+        if i + m <= n && low_src[i..(i + m)] == low_needle {
+            out.push(rep)
+            i += m
+        } else {
+            out.push(src[i..(i + 1u64)])
+            i += 1u64
+        }
+    }
+    out
+}
+
+fn replace_phrase_ci(src: str, phrase: str, rep: str) -> str {
+    if phrase.len() == 0u64 || src.len() < phrase.len() { return src.clone() }
+    let low_src = src.lower()
+    let low_ph = phrase.lower()
+    let out = ""
+    let i: u64 = 0u64
+    let n = src.len()
+    let m = phrase.len()
+    while i < n {
+        if i + m <= n && low_src[i..(i + m)] == low_ph {
+            let left_ok = (i == 0u64) || !is_alnum(src.byte(i - 1u64))
+            let right_ok = (i + m == n) || !is_alnum(src.byte(i + m))
+            if left_ok && right_ok {
+                out.push(rep)
+                i += m
+                continue
+            }
+        }
+        out.push(src[i..(i + 1u64)])
+        i += 1u64
+    }
+    out
+}
+
+// ---- Step 1: Strip stray markdown asterisks ----
+
+fn apply_strip_asterisks(s: str) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) != 42u8 {
+            out.push(s[i..(i + 1u64)])
+        }
+        i += 1u64
+    }
+    out
+}
+
+// ---- Step 2: Spoken self-corrections ("scratch that", "no sorry", "actually", "wait no", "i mean") ----
+
+fn is_correction_marker_2(a: str, b: str) -> bool {
+    (a == "scratch" && b == "that")
+    || (a == "no" && b == "sorry")
+    || (a == "wait" && b == "no")
+    || (a == "i" && b == "mean")
+    || (a == "never" && b == "mind")
+    || (a == "sorry" && b == "no")
+}
+
+fn is_correction_marker_1(a: str) -> bool {
+    a == "actually" || a == "correction" || a == "nevermind"
+}
+
+fn pop_str(mut v: Vec<str>) {
+    let _ = try { v.pop()? } catch { _ => "" }
+}
+
+fn apply_self_corrections(s: str) -> str {
+    let words = split_words(s)
+    if words.len() < 2u64 { return s.clone() }
+
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < words.len() {
+        let w0 = strip_word_punct(words[i]).lower()
+        let w1 = if i + 1u64 < words.len() { strip_word_punct(words[i + 1u64]).lower() } else { "" }
+
+        if i + 1u64 < words.len() && is_correction_marker_2(w0, w1) {
+            // Backtrack out to last sentence boundary or drop last 1-3 words of the mistyped clause
+            let popped: u64 = 0u64
+            while out.len() > 0u64 {
+                let last = out[out.len() - 1u64]
+                if last.len() > 0u64 {
+                    let lb = last.byte(last.len() - 1u64)
+                    if lb == 46u8 || lb == 33u8 || lb == 63u8 {
+                        break
+                    }
+                }
+                pop_str(mut out)
+                popped += 1u64
+                if popped >= 1u64 {
+                    // Stop at preposition/verb anchor if still inside same sentence
+                    if out.len() > 0u64 {
+                        let prev_clean = strip_word_punct(out[out.len() - 1u64]).lower()
+                        if prev_clean == "on" || prev_clean == "at" || prev_clean == "to" || prev_clean == "in" || prev_clean == "for" || prev_clean == "meet" || prev_clean == "send" || prev_clean == "is" || prev_clean == "was" || prev_clean == "the" {
+                            break
+                        }
+                    }
+                }
+                if popped >= 4u64 { break }
+            }
+            i += 2u64
+            continue
+        }
+
+        // Single-word self-correction ("Tuesday, actually Thursday" -> drop immediately preceding target word when followed by replacement)
+        if is_correction_marker_1(w0) && out.len() > 0u64 && i + 1u64 < words.len() {
+            let prev = out[out.len() - 1u64]
+            let prev_ends_comma = prev.len() > 0u64 && prev.byte(prev.len() - 1u64) == 44u8
+            let cur_ends_comma = words[i].len() > 0u64 && words[i].byte(words[i].len() - 1u64) == 44u8
+            if prev_ends_comma || cur_ends_comma || w0 == "correction" {
+                pop_str(mut out)
+                i += 1u64
+                continue
+            }
+        }
+
+        out.push(words[i].clone())
+        i += 1u64
+    }
+    join_words(out)
+}
+
+// ---- Step 3: Filler removal & repeated word / stutter collapsing ----
+
+fn is_pure_filler(w: str) -> bool {
+    w == "um" || w == "umm" || w == "uh" || w == "uhh" || w == "uhm" || w == "er" || w == "erm" || w == "hmm" || w == "hm"
+}
+
+fn apply_filler_and_repeat_cleanup(s: str, remove_fillers: bool, remove_repeats: bool) -> str {
+    let words = split_words(s)
+    if words.len() == 0u64 { return s.clone() }
+
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < words.len() {
+        let raw = words[i].clone()
+        let clean = strip_word_punct(raw).lower()
+
+        if remove_fillers {
+            if is_pure_filler(clean) {
+                i += 1u64
+                continue
+            }
+            // Spoken filler phrases "you know," / "i mean," at pause boundaries
+            if i + 1u64 < words.len() {
+                let next_raw = words[i + 1u64]
+                let next_clean = strip_word_punct(next_raw).lower()
+                let next_comma = next_raw.len() > 0u64 && next_raw.byte(next_raw.len() - 1u64) == 44u8
+                if clean == "you" && next_clean == "know" && next_comma {
+                    i += 2u64
+                    continue
+                }
+            }
+            // Standalone "like," surrounded by commas or at start
+            let has_comma = raw.len() > 0u64 && raw.byte(raw.len() - 1u64) == 44u8
+            if clean == "like" && has_comma && out.len() > 0u64 {
+                i += 1u64
+                continue
+            }
+        }
+
+        if remove_repeats && out.len() > 0u64 && clean.len() > 0u64 {
+            let prev_clean = strip_word_punct(out[out.len() - 1u64]).lower()
+            if prev_clean == clean && clean != "had" && clean != "that" {
+                // Keep the version with trailing punctuation if present
+                out[out.len() - 1u64] = raw
+                i += 1u64
+                continue
+            }
+        }
+
+        out.push(raw)
+        i += 1u64
+    }
+    join_words(out)
+}
+
+// ---- Step 4: Paired spoken quotes ("quote ... unquote" / "open quote ... close quote") ----
+
+fn apply_paired_quotes(s: str) -> str {
+    let t = replace_phrase_ci(s, "open quote", "\"")
+    t = replace_phrase_ci(t, "close quote", "\"")
+    t = replace_phrase_ci(t, "end quote", "\"")
+    // Only convert "quote ... unquote" when both appear
+    let low = t.lower()
+    if low.contains("unquote") {
+        t = replace_phrase_ci(t, "quote", "\"")
+        t = replace_phrase_ci(t, "unquote", "\"")
+    }
+    // Tighten spaces inside quotes: `" hello "` -> `"hello"`
+    let out = ""
+    let in_q = false
+    let i: u64 = 0u64
+    while i < t.len() {
+        let b = t.byte(i)
+        if b == 34u8 {
+            if !in_q {
+                in_q = true
+                out.push("\"")
+                if i + 1u64 < t.len() && t.byte(i + 1u64) == 32u8 {
+                    i += 2u64
+                    continue
+                }
+            } else {
+                in_q = false
+                if out.len() > 0u64 && out.byte(out.len() - 1u64) == 32u8 {
+                    out = out[0u64..(out.len() - 1u64)].clone()
+                }
+                out.push("\"")
+            }
+        } else {
+            out.push(t[i..(i + 1u64)])
+        }
+        i += 1u64
+    }
+    out
+}
+
+// ---- Step 5: Spoken list formatting ("number one ... number two ...") ----
+
+fn apply_spoken_lists(s: str) -> str {
+    let low = s.lower()
+    if !(low.contains("number one") && low.contains("number two")) {
+        return s.clone()
+    }
+    let t = replace_phrase_ci(s, "number one", "\n1.")
+    t = replace_phrase_ci(t, "number two", "\n2.")
+    t = replace_phrase_ci(t, "number three", "\n3.")
+    t = replace_phrase_ci(t, "number four", "\n4.")
+    t = replace_phrase_ci(t, "number five", "\n5.")
+    t.trim()
+}
+
+// ---- Step 6: Vocabulary Engine (Snippets, Replacements, Fuzzy Terms) ----
+
+fn apply_vocabulary(s: str, cfg: hush.settings.Settings) -> str {
+    let t = s.trim()
+    if t.len() == 0u64 { return t }
+
+    // 1. Snippets: exact or phrase trigger -> template expansion
+    let low_t = strip_word_punct(t).lower()
+    for sn in cfg.vocab_snippets {
+        let tr = sn.trigger.trim().lower()
+        if tr.len() == 0u64 { continue }
+        if low_t == tr {
+            return sn.expansion.clone()
+        }
+        t = replace_phrase_ci(t, sn.trigger.trim(), sn.expansion)
+    }
+
+    // 2. Replacements: "~sub" = substring match, otherwise whole-phrase case-insensitive
+    for rep in cfg.vocab_replacements {
+        let sp = rep.spoken.trim()
+        if sp.len() == 0u64 { continue }
+        if sp.byte(0u64) == 126u8 && sp.len() > 1u64 {
+            t = replace_all_ci(t, sp[1u64..sp.len()], rep.typed)
+        } else {
+            t = replace_phrase_ci(t, sp, rep.typed)
+        }
+    }
+
+    // 3. Terms: fuzzy Levenshtein snapping for single-word technical terms
+    if cfg.vocab_terms.len() > 0u64 {
+        let words = split_words(t)
+        for i in 0u64..words.len() {
+            let raw = words[i].clone()
+            let core = strip_word_punct(raw).clone()
+            if core.len() < 4u64 { continue }
+            let low_core = core.lower()
+            let max_dist: u64 = if core.len() >= 7u64 { 2u64 } else { 1u64 }
+
+            let best_term = ""
+            let best_dist: u64 = 99u64
+            for term in cfg.vocab_terms {
+                if term.contains(" ") || term.len() < 3u64 { continue }
+                let low_term = term.lower()
+                if low_term == low_core {
+                    best_term = term.clone()
+                    best_dist = 0u64
+                    break
+                }
+                let d = levenshtein(low_core, low_term)
+                if d <= max_dist && d < best_dist {
+                    best_dist = d
+                    best_term = term.clone()
+                }
+            }
+            if best_term.len() > 0u64 && best_term != core {
+                // Re-attach original leading/trailing punctuation
+                let idx_opt: Option<u64> = try { .Some(raw.find(core)?) } catch { _ => .None }
+                if idx_opt is .Some(idx) {
+                    let rebuilt = raw[0u64..idx].clone()
+                    rebuilt.push(best_term)
+                    rebuilt.push(raw[(idx + core.len())..raw.len()])
+                    words[i] = rebuilt
+                }
+            }
+        }
+        t = join_words(words)
+    }
+
+    t
+}
+
+// ---- Step 7: Spacing, punctuation & sentence capitalization ----
+
+fn apply_polish(s: str, auto_cap: bool) -> str {
+    let t = s.trim()
+    if t.len() == 0u64 { return t }
+
+    // Fix space before punctuation ("hello , world ." -> "hello, world.")
+    let out = ""
+    let i: u64 = 0u64
+    let n = t.len()
+    while i < n {
+        let b = t.byte(i)
+        if b == 32u8 && i + 1u64 < n && is_punct_byte(t.byte(i + 1u64)) {
+            i += 1u64
+            continue
+        }
+        // Collapse double spaces
+        if b == 32u8 && out.len() > 0u64 && out.byte(out.len() - 1u64) == 32u8 {
+            i += 1u64
+            continue
+        }
+        out.push(t[i..(i + 1u64)])
+        i += 1u64
+    }
+
+    if !auto_cap { return out }
+
+    // Capitalize start of text and letters following . ! ? \n
+    let res = ""
+    let cap_next = true
+    let k: u64 = 0u64
+    while k < out.len() {
+        let b = out.byte(k)
+        if cap_next && b >= 97u8 && b <= 122u8 {
+            res.push(out[k..(k + 1u64)].upper())
+            cap_next = false
+        } else {
+            res.push(out[k..(k + 1u64)])
+            if b == 10u8 {
+                cap_next = true
+            } else if b == 46u8 || b == 33u8 || b == 63u8 {
+                // Only capitalize after sentence-ending punctuation followed by whitespace (not transcribe.cpp or hush.exe)
+                if k + 1u64 < out.len() {
+                    let nb = out.byte(k + 1u64)
+                    if nb == 32u8 || nb == 10u8 || nb == 9u8 || nb == 13u8 {
+                        cap_next = true
+                    }
+                }
+            } else if is_alnum(b) {
+                cap_next = false
+            }
+        }
+        k += 1u64
+    }
+    res
+}
+
+// ---- Local Smart Cleanup Entrypoint ----
+
+pub fn run_local_cleanup(raw: str, cfg: hush.settings.Settings) -> CleanupResult {
+    let t = raw.trim()
+    if t.len() == 0u64 {
+        return CleanupResult { text: "", engine_label: "Raw", changed: false }
+    }
+
+    if cfg.strip_asterisks {
+        t = apply_strip_asterisks(t)
+    }
+    if cfg.self_corrections {
+        t = apply_self_corrections(t)
+    }
+    if cfg.remove_fillers || cfg.remove_repeats {
+        t = apply_filler_and_repeat_cleanup(t, cfg.remove_fillers, cfg.remove_repeats)
+    }
+    if cfg.paired_quotes {
+        t = apply_paired_quotes(t)
+    }
+    if cfg.format_lists {
+        t = apply_spoken_lists(t)
+    }
+    t = apply_vocabulary(t, cfg)
+    t = apply_polish(t, cfg.auto_capitalize)
+
+    let was_changed = t != raw.trim()
+    CleanupResult {
+        text: t,
+        engine_label: "Local Smart",
+        changed: was_changed,
+    }
+}
+
+// ---- Cloud AI Cleanup via WinHTTP with automatic fallback to Local Smart ----
+
+fn extract_openai_content(body: str) -> Option<str> {
+    if hush.settings.json_find_string(body, "content") is .Some(c) {
+        let trimmed = c.trim()
+        if trimmed.len() > 0u64 { return .Some(trimmed) }
+    }
+    // Anthropic format: "text": "..."
+    if hush.settings.json_find_string(body, "text") is .Some(c) {
+        let trimmed = c.trim()
+        if trimmed.len() > 0u64 { return .Some(trimmed) }
+    }
+    .None
+}
+
+pub fn run_cleanup_pipeline(raw: str, cfg: hush.settings.Settings, mode_override: str, custom_prompt: str) -> CleanupResult needs { hush.ffi.HushNative } {
+    let eff_mode = if mode_override.len() > 0u64 && mode_override != "inherit" {
+        mode_override
+    } else {
+        cfg.cleanup_mode
+    }
+
+    if eff_mode == "off" {
+        let vocab_only = apply_vocabulary(raw.trim(), cfg)
+        let was_changed = vocab_only != raw.trim()
+        return CleanupResult {
+            text: vocab_only,
+            engine_label: "Raw",
+            changed: was_changed,
+        }
+    }
+
+    // Always compute fast local smart cleanup first (also serves as fallback)
+    let local = run_local_cleanup(raw, cfg)
+
+    if eff_mode == "cloud_groq" || eff_mode == "cloud_custom" || eff_mode == "cloud" {
+        let api_key = hush.ffi.sys_secret_get("hush_cloud_api_key")
+        if api_key.len() > 0u64 && cfg.cloud_endpoint.len() > 0u64 {
+            let sys_prompt = cfg.cloud_system_prompt.clone()
+            if custom_prompt.len() > 0u64 {
+                sys_prompt.push(" ")
+                sys_prompt.push(custom_prompt)
+            }
+
+            let is_anthropic = cfg.cloud_provider == "anthropic"
+            let body = ""
+            let auth_hdr = ""
+            let extra_k = ""
+            let extra_v = ""
+
+            if is_anthropic {
+                auth_hdr = ""
+                extra_k = "x-api-key"
+                extra_v = api_key
+                body = "{\"model\":\""
+                body.push(hush.settings.json_escape(cfg.cloud_model))
+                body.push("\",\"max_tokens\":1024,\"system\":\"")
+                body.push(hush.settings.json_escape(sys_prompt))
+                body.push("\",\"messages\":[{\"role\":\"user\",\"content\":\"")
+                body.push(hush.settings.json_escape(local.text))
+                body.push("\"}]}")
+            } else {
+                auth_hdr = "Bearer "
+                auth_hdr.push(api_key)
+                body = "{\"model\":\""
+                body.push(hush.settings.json_escape(cfg.cloud_model))
+                body.push("\",\"temperature\":0.1,\"messages\":[{\"role\":\"system\",\"content\":\"")
+                body.push(hush.settings.json_escape(sys_prompt))
+                body.push("\"},{\"role\":\"user\",\"content\":\"")
+                body.push(hush.settings.json_escape(local.text))
+                body.push("\"}]}")
+            }
+
+            let resp = hush.ffi.sys_http_post_json(
+                cfg.cloud_endpoint,
+                auth_hdr,
+                extra_k,
+                extra_v,
+                body,
+                8000,
+            )
+            if resp.ok && resp.status >= 200 && resp.status < 300 {
+                if extract_openai_content(resp.body) is .Some(cleaned) {
+                    let final_text = apply_vocabulary(cleaned, cfg)
+                    let was_changed = final_text != raw.trim()
+                    return CleanupResult {
+                        text: final_text,
+                        engine_label: if cfg.cloud_provider == "groq" { "Cloud (Groq)" } else { "Cloud AI" },
+                        changed: was_changed,
+                    }
+                }
+            }
+            return CleanupResult {
+                text: local.text,
+                engine_label: "Local (Cloud Fallback)",
+                changed: local.changed,
+            }
+        }
+    }
+
+    local
+}
+
+// ---- Word-level Diff for History Final / Raw / Diff ----
+
+pub fn compute_word_diff(raw: str, final_text: str) -> Vec<DiffToken> {
+    let a = split_words(raw)
+    let b = split_words(final_text)
+    let tokens: Vec<DiffToken> = []
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+
+    while i < a.len() && j < b.len() {
+        if a[i] == b[j] {
+            tokens.push(DiffToken { kind: .Same, text: a[i].clone() })
+            i += 1u64
+            j += 1u64
+            continue
+        }
+        // Look ahead up to 6 words for resync
+        let found_a: Option<u64> = .None
+        let la: u64 = i + 1u64
+        while la < a.len() && la <= i + 6u64 {
+            if a[la] == b[j] { found_a = .Some(la); break }
+            la += 1u64
+        }
+        let found_b: Option<u64> = .None
+        let lb: u64 = j + 1u64
+        while lb < b.len() && lb <= j + 6u64 {
+            if b[lb] == a[i] { found_b = .Some(lb); break }
+            lb += 1u64
+        }
+
+        match found_a {
+            .Some(next_i) => {
+                while i < next_i {
+                    tokens.push(DiffToken { kind: .Removed, text: a[i].clone() })
+                    i += 1u64
+                }
+            }
+            .None => {
+                match found_b {
+                    .Some(next_j) => {
+                        while j < next_j {
+                            tokens.push(DiffToken { kind: .Added, text: b[j].clone() })
+                            j += 1u64
+                        }
+                    }
+                    .None => {
+                        tokens.push(DiffToken { kind: .Removed, text: a[i].clone() })
+                        tokens.push(DiffToken { kind: .Added, text: b[j].clone() })
+                        i += 1u64
+                        j += 1u64
+                    }
+                }
+            }
+        }
+    }
+    while i < a.len() {
+        tokens.push(DiffToken { kind: .Removed, text: a[i].clone() })
+        i += 1u64
+    }
+    while j < b.len() {
+        tokens.push(DiffToken { kind: .Added, text: b[j].clone() })
+        j += 1u64
+    }
+    tokens
+}
+
+pub fn count_words(s: str) -> i32 {
+    split_words(s).len().to_i32()
+}
+
+// ---- Unit Tests ----
+
+test "fillers and stutters" {
+    let cfg = hush.settings.default_settings("")
+    assert !cfg.auto_capitalize
+    assert cfg.auto_unload_model
+    let r = run_local_cleanup("um, I I think we should uh ship the the Blood build.", cfg)
+    assert r.text == "I think we should ship the Blood build."
+    assert r.changed
+}
+
+test "spoken self correction" {
+    let cfg = hush.settings.default_settings("")
+    cfg.auto_capitalize = true
+    let r = run_local_cleanup("let's meet on Tuesday scratch that Thursday at 3.", cfg)
+    assert r.text == "Let's meet on Thursday at 3."
+}
+
+test "vocabulary fuzzy and replacements" {
+    let cfg = hush.settings.default_settings("")
+    assert cfg.vocab_terms.len() == 0u64
+    assert cfg.vocab_replacements.len() == 0u64
+    assert cfg.vocab_snippets.len() == 0u64
+    assert cfg.trailing_space
+    cfg.auto_capitalize = true
+    cfg.vocab_terms.push("Kubernetes")
+    cfg.vocab_replacements.push(hush.settings.VocabReplacement { spoken: "blood lang", typed: "Blood" })
+    cfg.vocab_replacements.push(hush.settings.VocabReplacement { spoken: "transcribe cpp", typed: "transcribe.cpp" })
+    let r = run_local_cleanup("we use kubernetis and blood lang with transcribe cpp.", cfg)
+    assert r.text == "We use Kubernetes and Blood with transcribe.cpp."
+}
+
+test "snippets and quotes" {
+    let cfg = hush.settings.default_settings("")
+    cfg.auto_capitalize = true
+    cfg.vocab_snippets.push(hush.settings.VocabSnippet { trigger: "my sign off", expansion: "Best regards," })
+    let r1 = run_local_cleanup("my sign off", cfg)
+    assert r1.text == "Best regards,"
+    let r2 = run_local_cleanup("she said open quote ship it close quote today.", cfg)
+    assert r2.text == "She said \"ship it\" today."
+}
+
+test "word diff" {
+    let d = compute_word_diff("um hello Tuesday world", "Hello Thursday world")
+    assert d.len() >= 3u64
+}

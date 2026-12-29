@@ -1,0 +1,187 @@
+/// Indexed focus movement and tab-strip layout.
+namespace poraui
+
+/// Activation with a stable focus target. Use focus() when changing the selected index.
+@derive(Copy, Eq, Show)
+pub struct Navigation {
+    /// Index in the supplied item array.
+    pub index: u64
+    /// Control ID in the current view hierarchy.
+    pub target: ui.Id
+    /// Request keyboard focus on the target when true. Pointer clicks leave this false.
+    pub from_key: bool = true
+}
+
+/// Move focus to the chosen control on keyboard navigation and return the index to store in the model.
+pub fn Navigation.focus<Msg>(n: Navigation, mut cmds: ui.Cmds<Msg>) -> u64 {
+    if n.from_key { cmds.focus(n.target) }
+    n.index
+}
+
+/// Wrap in a group and skip disabled entries. Home and End find the first and last enabled item.
+pub fn next_enabled(items: [Item], current: u64, key: ui.KeyIn) -> Option<u64> {
+    let count = items.len()
+    if count == 0 { return .None }
+    let from = std.num.min(current, count - 1)
+    let backward = key == .Left || key == .Up || key == .End
+    let at = match key {
+        .Home => 0u64, .End => count - 1
+        .Up | .Left => if from == 0 { count - 1 } else { from - 1 }
+        .Down | .Right => (from + 1) % count
+        _ => return .None
+    }
+    for _ in 0..count {
+        if !items[at].disabled { return .Some(at) }
+        at = if backward { if at == 0 { count - 1 } else { at - 1 } } else { (at + 1) % count }
+    }
+    .None
+}
+
+priv fn navigation_target(parent: ui.Id, index: u64, choice: bool, from_key: bool) -> Navigation {
+    let row = parent.index(index)
+    Navigation { index, target: if choice { row.child("control").child("action") } else { row }, from_key }
+}
+
+priv fn rove<Msg>(mut v: ui.View<Msg>, parent: ui.Id, items: [Item], index: u64, choice: bool, send: (Navigation) -> Msg) {
+    let rtl = v.rtl()
+    v.on_input { move event =>
+        if event.kind is .Key { key, .. } {
+            let arrow = if rtl && key == .Left { ui.KeyIn.Right } else if rtl && key == .Right { ui.KeyIn.Left } else { key }
+            if next_enabled(items, index, arrow) is .Some(i) {
+                return .Send(send(navigation_target(parent, i, choice, true)))
+            }
+        }
+        .Pass
+    }
+}
+
+priv fn rove_axis<Msg>(
+    mut v: ui.View<Msg>,
+    parent: ui.Id,
+    items: [Item],
+    index: u64,
+    vertical: bool,
+    target_of: (ui.Id, u64) -> ui.Id,
+    send: (Navigation) -> Msg,
+) {
+    let rtl = v.rtl()
+    v.on_input { move event =>
+        if event.kind is .Key { key, .. } {
+            let allowed = if key == .Home || key == .End { true }
+                else if vertical { key == .Up || key == .Down }
+                else { key == .Left || key == .Right }
+            if allowed {
+                let arrow = if !vertical && rtl && key == .Left { ui.KeyIn.Right }
+                    else if !vertical && rtl && key == .Right { ui.KeyIn.Left }
+                    else { key }
+                if next_enabled(items, index, arrow) is .Some(i) {
+                    return .Send(send(Navigation { index: i, target: target_of(parent, i) }))
+                }
+            }
+        }
+        .Pass
+    }
+}
+
+/// Segmented or underlined tab bar.
+@derive(Copy)
+pub struct Tabs {
+    /// Horizontal by default. Vertical rails share the widest tab's width.
+    pub orientation: poraui.core.Orientation = .Horizontal
+    /// Set true for an accent underline, false for a raised segment.
+    pub secondary: bool = false
+    /// Control density, default Md.
+    pub size: poraui.core.Size = .Md
+    /// Disable the whole group, off by default.
+    pub disabled: bool = false
+    /// Optional uniform tab width. Zero uses each label's native advance.
+    pub item_width: f32 = 0.0
+}
+
+priv fn tab_width<Msg>(mut v: ui.View<Msg>, label: str, face: ui.Font, spec: Tabs) -> f32 {
+    if spec.item_width > 0.0 { return spec.item_width }
+    32.0 + std.f32.ceil(measure_ui_text(mut v, label, face))
+}
+
+/// Roving tab strip. The indicator keeps its own scope and spring velocity across retargets.
+pub fn tabs<Msg>(mut v: ui.View<Msg>, key: str, items: [Item], active: u64, t: poraui.theme.Theme, spec: Tabs, send: (Navigation) -> Msg) {
+    if items.len() == 0 { return }
+    let selected = std.num.min(active, items.len() - 1)
+    let face = font(control_font(t, spec.size), ui.FACE_MEDIUM)
+    let vertical = spec.orientation == .Vertical
+    let base_h = control_height(spec.size) - 4.0
+    let inset: f32 = if spec.secondary { 0.0 } else { 4.0 }
+    // Keep horizontal tab strip height identical between pill (base_h + 2*4) and underline (base_h + 8) variants.
+    let h = if spec.secondary && !vertical { base_h + 8.0 } else { base_h }
+    let gap: f32 = if spec.secondary { 4.0 } else { 0.0 }
+    let lead: f32 = 0.0
+    let total: f32 = inset * 2.0
+    let target: f32 = 0.0
+    let cross: f32 = if vertical { 0.0 } else { h }
+    let widths: [f32; 16] = [0.0; 16]
+    for i in 0..items.len() {
+        let w = tab_width(mut v, items[i].label, face, spec)
+        if i < 16 { widths[i] = w }
+        let extent = if vertical { h } else { w }
+        if vertical { cross = std.f32.max(cross, w) }
+        if i < selected { lead += extent + gap }
+        if i == selected { target = extent }
+        total += extent
+        if i > 0 { total += gap }
+    }
+    let track_radius = t.capped(t.radius * 2.5)
+    let seg_radius = std.f32.max(0.0, track_radius - inset)
+    let track = solid(if spec.secondary { clear() } else { for_blend(t.fill, t.background) }, track_radius)
+    let bar = ui.Style { opacity: opacity(t, spec.disabled), ..track }
+    let line_align: ui.Align = if vertical && spec.secondary { .Start } else { .End }
+    let extent = cross + inset * 2.0
+    let w = if vertical { extent } else { total }
+    let height = if vertical { total } else { extent }
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(height), pad: ui.Insets.all(inset), style: v.style(bar) }) { mut v =>
+        let offset = v.spring("offset", lead, motion.SWIFT)
+        let length = v.spring("length", target, motion.SWIFT)
+        let segment = if spec.secondary { rounded(t.accent) } else if t.is_dark() { solid(t.segment, seg_radius) } else { elevated(t, t.segment, seg_radius, false) }
+        if spec.secondary {
+            axis(mut v, "baseline", vertical, ui.Box { h: .Fill, align: line_align }) { mut v =>
+                v.decorative()
+                let edge: ui.Sizing = .Fixed(t.border_width)
+                v.rect("line", ui.Box { w: if vertical { edge } else { .Fill }, h: if vertical { .Fill } else { edge }, style: v.style(solid(t.border, 0.0)) })
+            }
+        }
+        axis(mut v, "indicator", vertical, ui.Box { h: .Fill, align: line_align }) { mut v =>
+            v.decorative()
+            let thick: ui.Sizing = if spec.secondary { .Fixed(2.0) } else { .Fill }
+            v.spacer("lead", if vertical { .Hug } else { .Fixed(offset) }, if vertical { .Fixed(offset) } else { .Hug })
+            v.rect("marker", ui.Box { w: if vertical { thick } else { .Fixed(length) }, h: if vertical { .Fixed(length) } else { thick }, style: v.style(segment) })
+        }
+        axis(mut v, "items", vertical, ui.Box { h: .Fill, gap }) { mut v =>
+            let parent = v.scope_id()
+            let normal = v.style(label_style(t.muted, face.size_pt, face.face))
+            // PoraUI keeps selected tabs at font-medium (500) rather than jumping to semibold.
+            let chosen = v.style(label_style(if spec.secondary { t.foreground } else { t.segment_foreground }, face.size_pt, face.face))
+            let tab_radius: f32 = if spec.secondary { 0.0 } else { seg_radius }
+            let rest = ui.Style { hover_opacity: .Some(t.tabs_hover_opacity), radius: tab_radius, transition: .Curve(motion.SWIFT.enter) }
+            let active_style = ui.Style { radius: tab_radius, transition: .Curve(motion.SWIFT.enter) }
+            let dim = v.style(ui.Style { opacity: t.disabled_opacity })
+            let tab_justify: ui.Justify = if vertical && spec.secondary { .Start } else { .Center }
+            let tab_pad = if vertical && spec.secondary { ui.Insets { left: 12.0, right: 12.0 } } else { ui.Insets.all(0.0) }
+            for i in 0..items.len() {
+                let item = items[i]
+                let disabled = spec.disabled || item.disabled
+                let item_width = if vertical { cross } else if i < 16 { widths[i] } else { tab_width(mut v, item.label, face, spec) }
+                let item_style = if !spec.disabled && item.disabled { dim }
+                    else if spec.disabled { v.style(active_style) }
+                    else if i == selected { v.style(active_style.with_focus_for(parent.index(i))) }
+                    else { v.style(rest.with_focus_for(parent.index(i))) }
+                v.row_ix(i, ui.Box { w: .Fixed(item_width), h: .Fixed(h), align: .Center, justify: tab_justify, pad: tab_pad, style: item_style }) { mut v =>
+                    v.text("label", item.label, if i == selected { chosen } else { normal })
+                }
+                if !disabled {
+                    v.on_click(send(navigation_target(parent, i, false, false)))
+                    rove(mut v, parent, items, i, false, send)
+                }
+                v.describe(ui.SELECTABLE | disabled_flag(disabled) | (if i == selected { ui.SELECTED } else { 0u8 }), item.label)
+            }
+        }
+    }
+}

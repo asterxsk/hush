@@ -1,0 +1,91 @@
+/// Semantic text, headings and inline code.
+namespace poraui
+
+/// Text token selection. An explicit color takes precedence over muted text.
+@derive(Copy)
+pub struct Text {
+    /// Point size, zero uses the small body token.
+    pub size: f32 = 0.0
+    /// Native typeface slot, default regular.
+    pub face: u8 = ui.FACE_REGULAR
+    /// Baseline pitch in points. Zero uses the native single-line metrics and theme paragraph leading.
+    pub line_height: f32 = 0.0
+    /// Secondary text, disabled by default.
+    pub muted: bool = false
+    /// Override the theme ink, absent by default.
+    pub color: Option<poraui.core.RgbaColor> = .None
+    /// Width constraint, default natural width.
+    pub width: ui.Sizing = .Hug
+    /// Alignment for wrapped paragraphs, default left.
+    pub align: ui.TextAlign = .Left
+}
+
+/// Emit a native text label, wrapping to the requested width.
+pub fn text<Msg>(mut v: ui.View<Msg>, key: str, value: str, t: poraui.theme.Theme, spec: Text) {
+    let size = if spec.size > 0.0 { spec.size } else { t.font_sm }
+    let c = spec.color ?? (if spec.muted { t.muted } else { t.foreground })
+    let explicit = spec.line_height > 0.0 && spec.line_height.is_finite()
+    let base_pitch = if size <= 12.0 { size * (20.0 / 12.0) }
+        else if size <= 14.0 { 20.0 + (size - 12.0) * 2.0 }
+        else if size <= 16.0 { 24.0 + (size - 14.0) * 2.0 }
+        else { std.f32.max(28.0, size * 1.5) }
+    let pitch = if explicit { spec.line_height } else { base_pitch * (t.line_height / 1.5) }
+    let resolved_align = if spec.align == .Left && v.rtl() { ui.TextAlign.Right } else { spec.align }
+    let face = ui.Font { align: resolved_align, line_height: pitch, trim_line_height: !explicit, ..font(size, spec.face) }
+    let st = v.style(ui.Style { color: .Some(ink(c)), font: face })
+    v.text_box(key, value, spec.width, .Hug, st)
+}
+
+/// Semantic heading levels from the page title to a small section.
+@derive(Copy, Eq)
+pub enum Heading { H1, H2, H3, H4, H5, H6 }
+
+/// Resolve the six heading sizes and baseline pitches against the current type scale.
+pub fn heading_font(t: poraui.theme.Theme, level: Heading) -> ui.Font {
+    let (size, pitch) = match level {
+        .H1 => (t.font_xl * 1.2, t.font_xl * (40.0 / 30.0))
+        .H2 => (t.font_xl, t.font_xl * 1.2)
+        .H3 => (t.font_lg * 1.2, t.font_lg * 1.6)
+        .H4 => (t.font_lg, t.font_lg * 1.4)
+        .H5 => ((t.font_lg + t.font_md) * 0.5, t.font_md * 1.75)
+        .H6 => (t.font_md, t.font_md * 1.5)
+    }
+    ui.Font { line_height: std.f32.max(pitch, size), trim_line_height: false, ..font(size, ui.FACE_SEMIBOLD) }
+}
+
+/// A heading tagged for native accessibility.
+pub fn heading<Msg>(mut v: ui.View<Msg>, key: str, value: str, t: poraui.theme.Theme, level: Heading) {
+    v.text(key, value, v.style(ui.Style { color: .Some(ink(t.foreground)), font: heading_font(t, level) }))
+    v.describe_heading()
+}
+
+/// Inline code using the platform monospace face and neutral background.
+pub fn code<Msg>(mut v: ui.View<Msg>, key: str, value: str, t: poraui.theme.Theme) {
+    v.row(key, ui.Box { w: .Hug, pad: ui.Insets.xy(6.0, 2.0), style: v.style(solid(t.default, t.radius * 0.75)) }) { mut v =>
+        v.text("code", value, v.style(cap_label_style(t.default_foreground, t.font_sm, ui.FACE_MONO)))
+    }
+}
+
+/// A typography group. Empty slots collapse, so every combination shares the same scale.
+pub struct Typography {
+    /// Heading text, empty by default.
+    pub title: str = ""
+    /// Heading level, default H2.
+    pub level: Heading = .H2
+    /// Body text, omitted by default.
+    pub body: str = ""
+    /// Supporting copy, omitted by default.
+    pub detail: str = ""
+    /// Monospaced expression, omitted by default.
+    pub expression: str = ""
+}
+
+/// Compose a semantic heading, body copy, secondary text and an inline code expression.
+pub fn typography<Msg>(mut v: ui.View<Msg>, key: str, t: poraui.theme.Theme, spec: Typography) {
+    v.col(key, ui.Box { w: .Hug, gap: t.spacing * 2.0 }) { mut v =>
+        if !spec.title.is_empty() { heading(mut v, "title", spec.title, t, spec.level) }
+        if !spec.body.is_empty() { text(mut v, "body", spec.body, t, Text { size: t.font_md }) }
+        if !spec.detail.is_empty() { text(mut v, "detail", spec.detail, t, Text { muted: true }) }
+        if !spec.expression.is_empty() { code(mut v, "expression", spec.expression, t) }
+    }
+}
