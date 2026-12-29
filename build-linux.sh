@@ -50,6 +50,7 @@ fi
 
 # 3. Run Blood tests & build release binary
 echo "==> Running Blood tests..."
+export LD_LIBRARY_PATH="${SCRIPT_DIR}/${TRANSCRIBE_LIB_DIR}:/usr/local/lib:${LD_LIBRARY_PATH:-}"
 blood test hush
 
 OUT_STAGE="dist/hush-${APP_VERSION}-linux-${LINUX_ARCH}"

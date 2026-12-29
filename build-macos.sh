@@ -61,12 +61,16 @@ fi
 
 # 3. Run Blood tests & build release binary
 echo "==> Running Blood tests..."
+export DYLD_LIBRARY_PATH="${SCRIPT_DIR}/${TRANSCRIBE_LIB_DIR}:${DYLD_LIBRARY_PATH:-}"
+export DYLD_FALLBACK_LIBRARY_PATH="${SCRIPT_DIR}/${TRANSCRIBE_LIB_DIR}:${DYLD_FALLBACK_LIBRARY_PATH:-}"
 blood test hush
 
 mkdir -p dist
 BIN_OUT="dist/hush-macos-${TARGET_ARCH}"
 echo "==> Building Hush binary with Blood..."
 blood build hush.main.main --release -o "$BIN_OUT"
+install_name_tool -add_rpath "@executable_path/lib" "$BIN_OUT" 2>/dev/null || true
+install_name_tool -add_rpath "@loader_path/lib" "$BIN_OUT" 2>/dev/null || true
 
 # 4. Assemble Hush.app bundle
 APP_BUNDLE="dist/Hush.app"

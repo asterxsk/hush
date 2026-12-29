@@ -97,9 +97,6 @@ Package {
                 "Security"
                 "Carbon"
             ]
-            ld_flags: [
-                "-Wl,-rpath,@loader_path/lib"
-            ]
         }
         linux: Link {
             c_sources: [

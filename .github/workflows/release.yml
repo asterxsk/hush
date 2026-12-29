@@ -78,11 +78,11 @@ jobs:
         with:
           arch: x64
 
-      - name: Setup Vulkan SDK
-        uses: humbletim/setup-vulkan-sdk@v1.2.1
+      - name: Install Vulkan SDK
+        uses: humbletim/install-vulkan-sdk@v1.1.1
         with:
-          vulkan-version: "1.3.296.0"
-          vulkan-components: "Vulkan-Headers,Vulkan-Loader,Vulkan-Tools,Shader-Toolchain"
+          version: latest
+          cache: true
 
       - name: Install Blood ${{ env.BLOOD_VERSION }}
         shell: pwsh
@@ -106,7 +106,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: third_party/transcribe/transcribe/lib
-          key: transcribe-win-x64-static-v${{ env.TRANSCRIBE_VERSION }}-v1
+          key: transcribe-win-x64-static-v${{ env.TRANSCRIBE_VERSION }}-v2
 
       - name: Build static transcribe.cpp v${{ env.TRANSCRIBE_VERSION }} (Windows Vulkan + CPU)
         if: steps.cache-transcribe.outputs.cache-hit != 'true'
@@ -130,6 +130,8 @@ jobs:
             -DTRANSCRIBE_BUILD_TESTS=OFF `
             -DTRANSCRIBE_BUILD_EXAMPLES=OFF `
             -DTRANSCRIBE_BUILD_TOOLS=OFF `
+            -DTRANSCRIBE_USE_OPENMP=OFF `
+            -DTRANSCRIBE_USE_SYSTEM_BLAS=OFF `
             -DTRANSCRIBE_VULKAN=ON `
             -DGGML_NATIVE=OFF
           if ($LASTEXITCODE -ne 0) { throw "CMake configure failed ($LASTEXITCODE)" }
