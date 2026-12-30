@@ -1,6 +1,6 @@
 namespace hush.ui_app
 
-// Hush 0.2.6 — Native Direct3D 12 Multi-Window Desktop App powered by PoraUI (Blood)
+// Hush 0.2.7 — Native Direct3D 12 Multi-Window Desktop App powered by PoraUI (Blood)
 // Windows:
 //   - WinId.Main : Frameless PoraUI studio with custom window controls (BloodRed Dark / Light)
 //   - WinId.Hud  : Compact floating Liquid Glass capsule with Blood Pulse (+ 5 live scopes)
@@ -46,6 +46,8 @@ pub enum Msg {
     ToggleTheme
     ToggleHudPreview
     ToggleHudTranscribingPreview
+    ToggleHudLiveTextPreview
+    ToggleHudHandsFreePreview
     DismissToast(str)
     ShowMain
     HideMain
@@ -62,6 +64,7 @@ pub enum Msg {
 
     // Dictation & Hotkeys
     ToggleDictate
+    FinishDictate
     CancelDictate
     PasteLast
     StartCaptureHotkey(i32) // 0=transcribe, 1=cancel, 2=paste_last
@@ -94,6 +97,7 @@ pub enum Msg {
     // Overlay & Look
     SetHudStyle(str)
     SetHudPosition(u64)
+    ToggleLivePreview
 
     // Vocabulary
     SelectVocabTab(VocabTab)
@@ -116,6 +120,7 @@ pub enum Msg {
     ToggleSelfCorrections
     ToggleFormatLists
     TogglePairedQuotes
+    ToggleSpokenPunctuation
     ToggleStripAsterisks
     ToggleAutoCapitalize
     SetTranscriptStyle(u64)
@@ -148,6 +153,9 @@ pub enum Msg {
     RescanModels
     SelectAndLoadModel(str)
     DownloadModel(str)
+    PauseDownload
+    ResumeDownload
+    DeleteModel(str)
     CancelDownload
     OpenModelsFolder
     OpenAppDataFolder
@@ -164,22 +172,31 @@ pub struct AppState {
     pub show_onboarding: bool
     pub onboard_step: i32
     pub onboard_model: str
-    pub hud_preview_mode: i32 // 0=off, 1=listening, 2=transcribing glass
+    pub hud_preview_mode: i32 // 0=off, 1=listening, 2=transcribing, 3=live text, 4=hands-free controls
     pub tab: NavTab
     pub search_settings: str
     pub toasts: Vec<poraui.Toast>
+    pub toast_times: Vec<f32>
     pub toast_seq: u64
 
-    // Elastic HUD pop-out spring & live shallow-water Blood Pulse physics
+    // Elastic HUD pop-out spring, smooth pill size interpolation & live Blood Pulse physics
     pub hud_spring_pos: f32
     pub hud_spring_vel: f32
+    pub hud_pill_w: f32
+    pub hud_pill_h: f32
+    pub last_tick_ms: u64
     pub fluid_sim: hush.hud.FluidSim
 
     // Dictation state machine
     pub dict_state: i32
     pub hands_free: bool
+    pub awaiting_double_tap: bool
+    pub double_tap_deadline_ms: u64
+    pub tail_stop_at_ms: u64
     pub hold_down_ms: u64
     pub last_tap_ms: u64
+    pub live_started: bool
+    pub live_text: str
     pub last_transcript: str
     pub active_app_at_start: str
     pub status_banner: str
@@ -256,8 +273,10 @@ fn push_toast(mut st: AppState, title: str, detail: str, color: poraui.core.Colo
     st.toast_seq += 1u64
     let key = "toast_${st.toast_seq}"
     st.toasts.push(poraui.Toast { key, title: title.clone(), detail: detail.clone(), color })
+    st.toast_times.push(st.anim_t)
     if st.toasts.len() > 3u64 {
         let kept: Vec<poraui.Toast> = []
+        let kept_t: Vec<f32> = []
         let start = st.toasts.len() - 3u64
         for i in start..st.toasts.len() {
             kept.push(poraui.Toast {
@@ -266,8 +285,10 @@ fn push_toast(mut st: AppState, title: str, detail: str, color: poraui.core.Colo
                 detail: st.toasts[i].detail.clone(),
                 color: st.toasts[i].color,
             })
+            if i < st.toast_times.len() { kept_t.push(st.toast_times[i]) }
         }
         st.toasts = kept
+        st.toast_times = kept_t
     }
 }
 
@@ -338,6 +359,42 @@ fn truncate_utf8(s: str, max_bytes: u64) -> str {
     }
     let cut = s[0u64..end]
     "${cut}..."
+}
+
+fn tail_single_line(s: str, max_bytes: u64) -> str {
+    let flat = ""
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 10u8 || b == 13u8 || b == 9u8 {
+            if flat.len() > 0u64 && flat.byte(flat.len() - 1u64) != 32u8 {
+                flat.push(" ")
+            }
+        } else {
+            flat.push(s[i..(i + 1u64)])
+        }
+        i += 1u64
+    }
+    let trimmed = flat.trim()
+    if trimmed.len() <= max_bytes { return trimmed }
+    let start = trimmed.len() - max_bytes
+    while start < trimmed.len() {
+        let b = trimmed.byte(start)
+        if b >= 128u8 && b < 192u8 {
+            start += 1u64
+        } else {
+            break
+        }
+    }
+    let sp = start
+    while sp < trimmed.len() && sp < start + 10u64 && trimmed.byte(sp) != 32u8 {
+        sp += 1u64
+    }
+    if sp < trimmed.len() && trimmed.byte(sp) == 32u8 && sp + 1u64 < trimmed.len() {
+        start = sp + 1u64
+    }
+    let tail = trimmed[start..trimmed.len()]
+    "... ${tail}"
 }
 
 fn short_model_name(filename: str) -> str {
@@ -544,6 +601,9 @@ fn init_state(start_hidden: bool, initial_tab: str, preview_hud: i32, preview_on
 
     // Scan mics & local GGUF models
     let mics = hush.ffi.audio_list_devices()
+    if !preview_only {
+        hush.ffi.audio_warmup(cfg.mic_device, cfg.avoid_bluetooth_mic)
+    }
     let mic_picker = build_mic_picker(mics, cfg.mic_device)
     let sound_picker = build_sound_picker(cfg.sound_effect)
     let lang_picker = build_lang_picker(cfg.language)
@@ -575,16 +635,25 @@ fn init_state(start_hidden: bool, initial_tab: str, preview_hud: i32, preview_on
         tab: parse_initial_tab(initial_tab),
         search_settings: "",
         toasts: [],
+        toast_times: [],
         toast_seq: 0u64,
 
         hud_spring_pos: if preview_hud > 0 { 0.0 } else { 0.0 },
         hud_spring_vel: 0.0,
+        hud_pill_w: 108.0,
+        hud_pill_h: 26.0,
+        last_tick_ms: hush.ffi.sys_now_ms(),
         fluid_sim: hush.hud.new_fluid_sim(),
 
         dict_state: hush.hud.STATE_REST,
         hands_free: false,
+        awaiting_double_tap: false,
+        double_tap_deadline_ms: 0u64,
+        tail_stop_at_ms: 0u64,
         hold_down_ms: 0u64,
         last_tap_ms: 0u64,
+        live_started: false,
+        live_text: "",
         last_transcript: "",
         active_app_at_start: "",
         status_banner: "Ready — Press ${format_shortcut(cfg.transcribe_shortcut)} to dictate",
@@ -708,7 +777,16 @@ fn begin_listening(mut st: AppState, hands_free: bool) needs { hush.ffi.HushNati
     st.hud_preview_mode = 0
     st.pending_transcribe = false
     st.unload_after_load = false
+    st.awaiting_double_tap = false
+    st.double_tap_deadline_ms = 0u64
+    st.tail_stop_at_ms = 0u64
+    st.success_until_ms = 0u64
+    st.live_started = false
+    st.live_text = ""
     st.active_app_at_start = hush.ffi.sys_foreground_app()
+
+    // Play start chime immediately on async background thread before WASAPI opens
+    play_chime_if_enabled(st, "start")
 
     // Start microphone immediately for zero cold-start delay, while concurrently pre-loading the model in the background
     let ok = hush.ffi.audio_start_capture(
@@ -733,14 +811,40 @@ fn begin_listening(mut st: AppState, hands_free: bool) needs { hush.ffi.HushNati
     st.dict_state = hush.hud.STATE_LISTENING
     st.hands_free = hands_free
     st.dict_start_ms = hush.ffi.sys_now_ms()
-    st.status_banner = if hands_free { "Listening (Hands-Free) — tap shortcut again or Esc to cancel" } else { "Listening..." }
+    if st.hud_spring_pos < 0.08 {
+        st.hud_spring_vel = 5.0
+    }
+    st.status_banner = if hands_free { "Listening (Hands-Free) — click ✓, tap shortcut again, or ✕ / Esc to cancel" } else { "Listening..." }
     hush.ffi.hotkey_set_cancel_armed(true)
     hush.ffi.sys_tray_set_state(1, "Hush — Listening...")
-    play_chime_if_enabled(st, "start")
+
+    // Start real-time streaming / live preview immediately if model is already ready
+    if st.cfg.live_preview && st.stt_state == hush.ffi.STT_READY {
+        let vocab = build_vocab_lines(st.cfg)
+        st.live_started = hush.ffi.stt_live_start(
+            st.cfg.language,
+            vocab,
+            hush.settings.transcript_style_code(st.cfg.transcript_style),
+            true,
+        )
+    }
 }
 
 fn finish_listening_and_transcribe(mut st: AppState) needs { hush.ffi.HushNative } {
     if st.dict_state != hush.hud.STATE_LISTENING { return }
+    // Keep audio capture open for 1.0s tail grace window so the final word is never clipped!
+    st.awaiting_double_tap = false
+    st.double_tap_deadline_ms = 0u64
+    st.hands_free = false
+    st.live_text = ""
+    st.dict_state = hush.hud.STATE_PROCESSING
+    st.tail_stop_at_ms = hush.ffi.sys_now_ms() + 1000u64
+    st.status_banner = "Wrapping up audio..."
+    hush.ffi.sys_tray_set_state(2, "Hush — Transcribing...")
+}
+
+fn commit_finish_listening(mut st: AppState) needs { hush.ffi.HushNative } {
+    st.tail_stop_at_ms = 0u64
     st.dict_duration_ms = hush.ffi.audio_get_duration_ms()
     let _ = hush.ffi.audio_stop_capture()
     hush.ffi.hotkey_set_cancel_armed(false)
@@ -748,9 +852,15 @@ fn finish_listening_and_transcribe(mut st: AppState) needs { hush.ffi.HushNative
 
     let samples = hush.ffi.audio_get_sample_count()
     if samples < 1600 {
+        if st.live_started {
+            hush.ffi.stt_live_cancel()
+            st.live_started = false
+        }
         st.dict_state = hush.hud.STATE_REST
         st.hands_free = false
         st.pending_transcribe = false
+        st.hud_spring_pos = 0.0
+        st.hud_spring_vel = 0.0
         st.status_banner = "Too short — ignored"
         hush.ffi.sys_tray_set_state(0, "Hush — Ready")
         unload_model_if_auto(mut st)
@@ -759,6 +869,18 @@ fn finish_listening_and_transcribe(mut st: AppState) needs { hush.ffi.HushNative
 
     st.dict_state = hush.hud.STATE_PROCESSING
     st.hands_free = false
+
+    // If native streaming was active, finalize it directly (near-zero latency!)
+    if st.live_started {
+        st.live_started = false
+        let stream_finalizing = hush.ffi.stt_live_finish()
+        if stream_finalizing {
+            st.pending_transcribe = false
+            st.status_banner = "Finalizing transcript..."
+            hush.ffi.sys_tray_set_state(2, "Hush — Transcribing...")
+            return
+        }
+    }
 
     if st.stt_state == hush.ffi.STT_READY {
         st.pending_transcribe = false
@@ -779,7 +901,13 @@ fn finish_listening_and_transcribe(mut st: AppState) needs { hush.ffi.HushNative
 }
 
 fn cancel_dictation(mut st: AppState) needs { hush.ffi.HushNative } {
-    if st.dict_state == hush.hud.STATE_LISTENING {
+    if st.live_started {
+        hush.ffi.stt_live_cancel()
+        st.live_started = false
+    }
+    let was_tail = st.tail_stop_at_ms > 0u64
+    st.tail_stop_at_ms = 0u64
+    if st.dict_state == hush.hud.STATE_LISTENING || was_tail {
         let _ = hush.ffi.audio_stop_capture()
     } else if st.dict_state == hush.hud.STATE_PROCESSING {
         hush.ffi.stt_cancel()
@@ -787,6 +915,10 @@ fn cancel_dictation(mut st: AppState) needs { hush.ffi.HushNative } {
     hush.ffi.hotkey_set_cancel_armed(false)
     st.dict_state = hush.hud.STATE_REST
     st.hands_free = false
+    st.awaiting_double_tap = false
+    st.double_tap_deadline_ms = 0u64
+    st.last_tap_ms = 0u64
+    st.live_text = ""
     st.pending_transcribe = false
     st.status_banner = "Dictation cancelled"
     hush.ffi.sys_tray_set_state(0, "Hush — Ready")
@@ -799,6 +931,8 @@ fn complete_transcription(mut st: AppState) needs { std.sys.Fs, hush.ffi.HushNat
 
     if res.err.len() > 0u64 {
         st.dict_state = hush.hud.STATE_REST
+        st.hud_spring_pos = 0.0
+        st.hud_spring_vel = 0.0
         st.status_banner = res.err
         unload_model_if_auto(mut st)
         return
@@ -807,6 +941,8 @@ fn complete_transcription(mut st: AppState) needs { std.sys.Fs, hush.ffi.HushNat
     let raw = res.text.trim()
     if raw.len() == 0u64 {
         st.dict_state = hush.hud.STATE_REST
+        st.hud_spring_pos = 0.0
+        st.hud_spring_vel = 0.0
         st.status_banner = "No speech detected"
         unload_model_if_auto(mut st)
         return
@@ -869,8 +1005,10 @@ fn complete_transcription(mut st: AppState) needs { std.sys.Fs, hush.ffi.HushNat
         st.history_entries = hush.history.list_entries(st.history_search, 60i64)
     }
 
-    st.dict_state = hush.hud.STATE_SUCCESS
-    st.success_until_ms = hush.ffi.sys_now_ms() + 620u64
+    st.dict_state = hush.hud.STATE_REST
+    st.success_until_ms = 0u64
+    st.hud_spring_pos = 0.0
+    st.hud_spring_vel = 0.0
     // Instantly free GPU/VRAM/RAM after transcription when Auto-Unload is enabled
     if st.cfg.auto_unload_model {
         hush.ffi.stt_unload_model()
@@ -882,8 +1020,49 @@ fn complete_transcription(mut st: AppState) needs { std.sys.Fs, hush.ffi.HushNat
 }
 
 fn poll_native_events(mut st: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, hush.ffi.HushNative } {
-    st.anim_t += 0.016
     let now_ms = hush.ffi.sys_now_ms()
+    let raw_dt: f32 = if now_ms > st.last_tick_ms {
+        (now_ms - st.last_tick_ms).to_f32() / 1000.0
+    } else {
+        0.016
+    }
+    st.last_tick_ms = now_ms
+    let dt = std.f32.clamp(raw_dt, 0.004, 0.032)
+    st.anim_t += dt
+
+    // Gracefully auto-dismiss toasts after 4.6s so they slide/fade out cleanly
+    if st.toasts.len() > 0u64 {
+        let expired = false
+        for i in 0u64..st.toast_times.len() {
+            if st.anim_t - st.toast_times[i] >= 4.6 {
+                expired = true
+                break
+            }
+        }
+        if expired {
+            let kept: Vec<poraui.Toast> = []
+            let kept_t: Vec<f32> = []
+            for i in 0u64..st.toasts.len() {
+                let age = if i < st.toast_times.len() { st.anim_t - st.toast_times[i] } else { 0.0 }
+                if age < 4.6 {
+                    kept.push(poraui.Toast {
+                        key: st.toasts[i].key.clone(),
+                        title: st.toasts[i].title.clone(),
+                        detail: st.toasts[i].detail.clone(),
+                        color: st.toasts[i].color,
+                    })
+                    if i < st.toast_times.len() { kept_t.push(st.toast_times[i]) }
+                }
+            }
+            st.toasts = kept
+            st.toast_times = kept_t
+        }
+    }
+
+    // Complete 1.0s tail audio drain once deadline arrives so final words are always captured
+    if st.tail_stop_at_ms > 0u64 && now_ms >= st.tail_stop_at_ms {
+        commit_finish_listening(mut st)
+    }
 
     // Attach frameless Win32 custom titlebar (38px bar, 132px custom controls) & track maximized state
     if st.main_visible {
@@ -962,25 +1141,40 @@ fn poll_native_events(mut st: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys.
             } else if mode == "double_tap" {
                 if st.dict_state == hush.hud.STATE_LISTENING {
                     finish_listening_and_transcribe(mut st)
-                } else if ev.time_ms - st.last_tap_ms <= 380u64 {
+                } else if st.last_tap_ms > 0u64 && ev.time_ms >= st.last_tap_ms && (ev.time_ms - st.last_tap_ms) <= 480u64 {
                     st.last_tap_ms = 0u64
                     begin_listening(mut st, true)
                 } else {
                     st.last_tap_ms = ev.time_ms
                 }
             } else if mode == "hold_or_double_tap" {
+                let is_second_tap = st.awaiting_double_tap
+                    || (st.last_tap_ms > 0u64 && ev.time_ms >= st.last_tap_ms && (ev.time_ms - st.last_tap_ms) <= 520u64)
                 if st.dict_state == hush.hud.STATE_LISTENING && st.hands_free {
                     finish_listening_and_transcribe(mut st)
-                } else if ev.time_ms - st.last_tap_ms <= 380u64 {
+                } else if is_second_tap {
+                    // Seamless double-tap promotion to Hands-Free (zero mic teardown or dropped audio!)
                     st.last_tap_ms = 0u64
-                    st.hands_free = true
-                    if st.dict_state != hush.hud.STATE_LISTENING {
-                        begin_listening(mut st, true)
+                    st.awaiting_double_tap = false
+                    st.double_tap_deadline_ms = 0u64
+                    if st.dict_state == hush.hud.STATE_LISTENING {
+                        st.hands_free = true
+                        st.status_banner = "Listening (Hands-Free) — click ✓, tap shortcut again, or ✕ / Esc to cancel"
+                        if !hush.ffi.audio_is_capturing() {
+                            let _ = hush.ffi.audio_start_capture(
+                                st.cfg.mic_device,
+                                st.cfg.avoid_bluetooth_mic,
+                                hush.settings.other_audio_code(st.cfg.other_audio_mode),
+                            )
+                        }
                     } else {
-                        st.status_banner = "Listening (Hands-Free) — tap shortcut again to stop"
+                        begin_listening(mut st, true)
                     }
                 } else {
                     st.hold_down_ms = ev.time_ms
+                    st.last_tap_ms = 0u64
+                    st.awaiting_double_tap = false
+                    st.double_tap_deadline_ms = 0u64
                     begin_listening(mut st, false)
                 }
             } else {
@@ -994,16 +1188,27 @@ fn poll_native_events(mut st: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys.
                     finish_listening_and_transcribe(mut st)
                 }
             } else if mode == "hold_or_double_tap" {
-                if st.dict_state == hush.hud.STATE_LISTENING && !st.hands_free {
-                    let held = ev.time_ms - st.hold_down_ms
-                    if held < 260u64 {
+                if st.dict_state == hush.hud.STATE_LISTENING && !st.hands_free && !st.awaiting_double_tap {
+                    let held = if ev.time_ms >= st.hold_down_ms { ev.time_ms - st.hold_down_ms } else { 0u64 }
+                    if held < 350u64 {
+                        // Quick tap: keep mic warm during 500ms double-tap grace window instead of tearing down audio!
                         st.last_tap_ms = ev.time_ms
-                        cancel_dictation(mut st)
+                        st.awaiting_double_tap = true
+                        st.double_tap_deadline_ms = now_ms + 500u64
                     } else {
                         finish_listening_and_transcribe(mut st)
                     }
                 }
             }
+        }
+    }
+
+    // Expire single accidental quick tap if no second tap arrived within the grace window
+    if st.awaiting_double_tap && now_ms >= st.double_tap_deadline_ms {
+        st.awaiting_double_tap = false
+        st.double_tap_deadline_ms = 0u64
+        if st.dict_state == hush.hud.STATE_LISTENING && !st.hands_free {
+            cancel_dictation(mut st)
         }
     }
 
@@ -1025,14 +1230,32 @@ fn poll_native_events(mut st: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys.
         cmds.quit()
     }
 
-    // 3. Poll live audio bars while listening + step elastic HUD pop-out spring & fluid sim
+    // 3. Poll live audio bars + live streaming text while listening + step elastic HUD spring & fluid sim
     if st.dict_state == hush.hud.STATE_LISTENING {
         st.audio_level = hush.ffi.audio_get_level()
         let _ = hush.ffi.audio_get_bars(mut st.audio_bars)
+        if st.cfg.live_preview && st.stt_state == hush.ffi.STT_READY && !st.live_started {
+            let vocab = build_vocab_lines(st.cfg)
+            st.live_started = hush.ffi.stt_live_start(
+                st.cfg.language,
+                vocab,
+                hush.settings.transcript_style_code(st.cfg.transcript_style),
+                true,
+            )
+        }
+        if st.live_started {
+            let lt = hush.ffi.stt_live_poll_text().trim()
+            if lt.len() > 0u64 {
+                st.live_text = lt
+            }
+        }
     } else {
         st.audio_level = st.audio_level * 0.84
         for bi in 0u64..st.audio_bars.len() {
             st.audio_bars[bi] = st.audio_bars[bi] * 0.84
+        }
+        if st.dict_state != hush.hud.STATE_LISTENING {
+            st.live_text = ""
         }
     }
 
@@ -1043,9 +1266,9 @@ fn poll_native_events(mut st: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys.
         || st.dict_state == hush.hud.STATE_SUCCESS
     )
     let spring_target: f32 = if hud_want { 1.0 } else { 0.0 }
-    let spring_force = (spring_target - st.hud_spring_pos) * 280.0 - st.hud_spring_vel * 17.0
-    st.hud_spring_vel = st.hud_spring_vel + spring_force * 0.016
-    st.hud_spring_pos = st.hud_spring_pos + st.hud_spring_vel * 0.016
+    let spring_force = (spring_target - st.hud_spring_pos) * 320.0 - st.hud_spring_vel * 19.0
+    st.hud_spring_vel = st.hud_spring_vel + spring_force * dt
+    st.hud_spring_pos = st.hud_spring_pos + st.hud_spring_vel * dt
     if !hud_want && st.hud_spring_pos < 0.01 && st.hud_spring_vel.abs() < 0.06 {
         st.hud_spring_pos = 0.0
         st.hud_spring_vel = 0.0
@@ -1054,6 +1277,28 @@ fn poll_native_events(mut st: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys.
         st.hud_spring_pos = 0.0
         if st.hud_spring_vel < 0.0 { st.hud_spring_vel = 0.0 }
     }
+
+    // Smooth Hex-style pill size interpolation:
+    // Compact (108x26) when showing waveform (no text), expands smoothly (168..420 x 32) when live text is visible!
+    let preview_live_str = if st.hud_preview_mode == 3 && st.dict_state == hush.hud.STATE_REST {
+        "Live preview expands cleanly as you speak..."
+    } else {
+        ""
+    }
+    let active_live = if st.dict_state == hush.hud.STATE_LISTENING && st.cfg.live_preview && st.live_text.len() > 0u64 {
+        tail_single_line(st.live_text, 54u64)
+    } else {
+        preview_live_str
+    }
+    let target_pill_w: f32 = if active_live.len() > 0u64 {
+        std.f32.clamp(active_live.len().to_f32() * 7.5 + 34.0, 172.0, 420.0)
+    } else {
+        108.0
+    }
+    let target_pill_h: f32 = if active_live.len() > 0u64 { 32.0 } else { 26.0 }
+    let lerp_k = std.f32.clamp(dt * 15.0, 0.05, 0.45)
+    st.hud_pill_w = st.hud_pill_w + (target_pill_w - st.hud_pill_w) * lerp_k
+    st.hud_pill_h = st.hud_pill_h + (target_pill_h - st.hud_pill_h) * lerp_k
 
     if hud_want || st.hud_spring_pos > 0.01 || st.tab == .Overlay {
         let is_prev = st.hud_preview_mode > 0 && st.dict_state == hush.hud.STATE_REST
@@ -1068,7 +1313,7 @@ fn poll_native_events(mut st: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys.
         let demo = hush.hud.demo_bars(st.anim_t)
         let eff_bars = if is_prev || gallery_demo { demo } else { st.audio_bars }
         let eff_lvl: f32 = if is_prev || gallery_demo { hush.hud.demo_level(st.anim_t) } else { st.audio_level }
-        hush.hud.step_fluid(mut st.fluid_sim, 0.016, eff_st, eff_lvl, eff_bars, st.anim_t)
+        hush.hud.step_fluid(mut st.fluid_sim, dt, eff_st, eff_lvl, eff_bars, st.anim_t)
     }
 
     // 4. Poll STT engine state
@@ -1113,8 +1358,12 @@ fn poll_native_events(mut st: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys.
     if st.dl_state == hush.ffi.DL_RUNNING || st.dl_state == hush.ffi.DL_VERIFYING {
         let dl = hush.ffi.sys_download_poll()
         st.dl_state = dl.state
-        st.dl_received = dl.received
-        st.dl_total = dl.total
+        if dl.received > 0u64 || dl.state == hush.ffi.DL_IDLE {
+            st.dl_received = dl.received
+        }
+        if dl.total > 0u64 {
+            st.dl_total = dl.total
+        }
         st.dl_bps = dl.bps
         st.dl_err = dl.err.clone()
         if dl.state == hush.ffi.DL_DONE {
@@ -1122,20 +1371,26 @@ fn poll_native_events(mut st: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys.
             st.cfg.selected_model = st.dl_model_file.clone()
             let _ = hush.settings.save_settings(st.cfg)
             st.loaded_model_file = st.dl_model_file.clone()
+            st.dl_state = hush.ffi.DL_IDLE
+            let done_file = st.dl_model_file.clone()
+            st.dl_model_file = ""
             if st.cfg.auto_unload_model {
                 st.stt_state = hush.ffi.STT_IDLE
-                st.status_banner = "Ready (Auto-Unload) · ${short_model_name(st.dl_model_file)}"
-                push_toast(mut st, "Model ready", "Verified ${short_model_name(st.dl_model_file)}. Loads on demand when you dictate.", .Success)
+                st.status_banner = "Ready (Auto-Unload) · ${short_model_name(done_file)}"
+                push_toast(mut st, "Model ready", "Verified ${short_model_name(done_file)}. Loads on demand when you dictate.", .Success)
             } else {
-                let full = hush.models.join_path(st.cfg.models_dir, st.dl_model_file)
+                let full = hush.models.join_path(st.cfg.models_dir, done_file)
                 let _ = hush.ffi.stt_load_model_async(full, hush.settings.backend_code(st.cfg.backend_mode))
                 st.stt_state = hush.ffi.STT_LOADING
-                st.status_banner = "Verified SHA-256 & loading ${short_model_name(st.dl_model_file)}..."
-                push_toast(mut st, "Model downloaded", "Verified SHA-256 for ${st.dl_model_file}.", .Success)
+                st.status_banner = "Verified SHA-256 & loading ${short_model_name(done_file)}..."
+                push_toast(mut st, "Model downloaded", "Verified SHA-256 for ${done_file}.", .Success)
             }
         } else if dl.state == hush.ffi.DL_ERROR {
             st.status_banner = "Download failed: ${dl.err}"
             push_toast(mut st, "Download failed", dl.err.clone(), .Danger)
+            st.dl_model_file = ""
+        } else if dl.state == hush.ffi.DL_IDLE {
+            st.dl_model_file = ""
         }
     }
 }
@@ -1194,14 +1449,36 @@ fn update_app(mut st: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
                 let _ = hush.settings.save_settings(st.cfg)
             }
         }
+        .ToggleHudLiveTextPreview => {
+            st.hud_preview_mode = if st.hud_preview_mode == 3 { 0 } else { 3 }
+            if st.hud_preview_mode > 0 && st.cfg.hud_position == "hidden" {
+                st.cfg.hud_position = "bottom"
+                let _ = hush.settings.save_settings(st.cfg)
+            }
+        }
+        .ToggleHudHandsFreePreview => {
+            st.hud_preview_mode = if st.hud_preview_mode == 4 { 0 } else { 4 }
+            if st.hud_preview_mode > 0 && st.cfg.hud_position == "hidden" {
+                st.cfg.hud_position = "bottom"
+                let _ = hush.settings.save_settings(st.cfg)
+            }
+        }
         .DismissToast(k) => {
             let kept: Vec<poraui.Toast> = []
-            for t in st.toasts {
-                if t.key != k {
-                    kept.push(poraui.Toast { key: t.key.clone(), title: t.title.clone(), detail: t.detail.clone(), color: t.color })
+            let kept_t: Vec<f32> = []
+            for i in 0u64..st.toasts.len() {
+                if st.toasts[i].key != k {
+                    kept.push(poraui.Toast {
+                        key: st.toasts[i].key.clone(),
+                        title: st.toasts[i].title.clone(),
+                        detail: st.toasts[i].detail.clone(),
+                        color: st.toasts[i].color,
+                    })
+                    if i < st.toast_times.len() { kept_t.push(st.toast_times[i]) }
                 }
             }
             st.toasts = kept
+            st.toast_times = kept_t
         }
         .ShowMain => { st.main_visible = true }
         .HideMain => {
@@ -1286,7 +1563,20 @@ fn update_app(mut st: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
                 begin_listening(mut st, true)
             }
         }
-        .CancelDictate => { cancel_dictation(mut st) }
+        .CancelDictate => {
+            if st.dict_state == hush.hud.STATE_REST && st.hud_preview_mode == 4 {
+                st.hud_preview_mode = 0
+            } else {
+                cancel_dictation(mut st)
+            }
+        }
+        .FinishDictate => {
+            if st.dict_state == hush.hud.STATE_LISTENING {
+                finish_listening_and_transcribe(mut st)
+            } else if st.hud_preview_mode == 4 {
+                st.hud_preview_mode = 0
+            }
+        }
         .PasteLast => {
             if st.last_transcript.len() > 0u64 {
                 let _ = hush.ffi.sys_copy_clipboard(st.last_transcript)
@@ -1348,6 +1638,7 @@ fn update_app(mut st: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
         .ToggleAvoidBluetooth => {
             st.cfg.avoid_bluetooth_mic = !st.cfg.avoid_bluetooth_mic
             let _ = hush.settings.save_settings(st.cfg)
+            hush.ffi.audio_warmup(st.cfg.mic_device, st.cfg.avoid_bluetooth_mic)
         }
         .SetSoundEffectId(id) => {
             st.cfg.sound_effect = id
@@ -1422,6 +1713,7 @@ fn update_app(mut st: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
             }
             st.mic_picker = build_mic_picker(st.mics, st.cfg.mic_device)
             let _ = hush.settings.save_settings(st.cfg)
+            hush.ffi.audio_warmup(st.cfg.mic_device, st.cfg.avoid_bluetooth_mic)
         }
         .MicPicker(ev) => {
             st.sound_picker.overlay.open = false
@@ -1430,6 +1722,7 @@ fn update_app(mut st: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
                 if st.mic_picker.data.item(idx) is .Some(item) {
                     st.cfg.mic_device = if item.key == "__default__" { "" } else { item.key.clone() }
                     let _ = hush.settings.save_settings(st.cfg)
+                    hush.ffi.audio_warmup(st.cfg.mic_device, st.cfg.avoid_bluetooth_mic)
                 }
             }
         }
@@ -1442,6 +1735,10 @@ fn update_app(mut st: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
         .SetHudPosition(ix) => {
             st.cfg.hud_position = if ix == 0u64 { "bottom" } else if ix == 1u64 { "top" } else { "hidden" }
             if st.cfg.hud_position == "hidden" { st.hud_preview_mode = 0 }
+            let _ = hush.settings.save_settings(st.cfg)
+        }
+        .ToggleLivePreview => {
+            st.cfg.live_preview = !st.cfg.live_preview
             let _ = hush.settings.save_settings(st.cfg)
         }
 
@@ -1525,6 +1822,7 @@ fn update_app(mut st: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
         .TogglePairedQuotes => { st.cfg.paired_quotes = !st.cfg.paired_quotes; let _ = hush.settings.save_settings(st.cfg) }
         .ToggleStripAsterisks => { st.cfg.strip_asterisks = !st.cfg.strip_asterisks; let _ = hush.settings.save_settings(st.cfg) }
         .ToggleAutoCapitalize => { st.cfg.auto_capitalize = !st.cfg.auto_capitalize; let _ = hush.settings.save_settings(st.cfg) }
+        .ToggleSpokenPunctuation => { st.cfg.spoken_punctuation = !st.cfg.spoken_punctuation; let _ = hush.settings.save_settings(st.cfg) }
         .SetTranscriptStyle(ix) => {
             st.cfg.transcript_style = if ix == 1u64 { "clean" } else if ix == 2u64 { "verbatim" } else { "default" }
             let _ = hush.settings.save_settings(st.cfg)
@@ -1738,10 +2036,82 @@ fn update_app(mut st: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
                 }
             }
         }
+        .PauseDownload => {
+            if st.dl_state == hush.ffi.DL_RUNNING {
+                hush.ffi.sys_download_pause()
+                st.dl_state = hush.ffi.DL_PAUSED
+                st.dl_bps = 0u64
+                push_toast(mut st, "Download paused", short_model_name(st.dl_model_file), .Default)
+            }
+        }
+        .ResumeDownload => {
+            if st.dl_state == hush.ffi.DL_PAUSED && st.dl_model_file.len() > 0u64 {
+                if hush.models.find_spec_by_filename(st.dl_model_file) is .Some(cat) {
+                    let dest = hush.models.join_path(st.cfg.models_dir, cat.filename)
+                    let ok = hush.ffi.sys_download_start(cat.url, dest, cat.sha256)
+                    if ok {
+                        st.dl_state = hush.ffi.DL_RUNNING
+                        st.dl_bps = 0u64
+                        push_toast(mut st, "Resuming download", cat.name.clone(), .Default)
+                    }
+                }
+            }
+        }
         .CancelDownload => {
+            let cancelled = st.dl_model_file.clone()
             hush.ffi.sys_download_cancel()
             st.dl_state = hush.ffi.DL_IDLE
-            push_toast(mut st, "Download cancelled", st.dl_model_file.clone(), .Warning)
+            st.dl_model_file = ""
+            st.dl_received = 0u64
+            st.dl_bps = 0u64
+            if cancelled.len() > 0u64 {
+                push_toast(mut st, "Download cancelled", short_model_name(cancelled), .Warning)
+            }
+        }
+        .DeleteModel(fname) => {
+            if st.dict_state == hush.hud.STATE_LISTENING || st.dict_state == hush.hud.STATE_PROCESSING {
+                push_toast(mut st, "Dictation in progress", "Finish or cancel dictation before deleting a model.", .Warning)
+            } else if (st.dl_state == hush.ffi.DL_RUNNING || st.dl_state == hush.ffi.DL_VERIFYING || st.dl_state == hush.ffi.DL_PAUSED) && st.dl_model_file.lower() == fname.lower() {
+                push_toast(mut st, "Download in progress", "Cancel the active download before deleting this model.", .Warning)
+            } else {
+                if st.loaded_model_file.lower() == fname.lower() {
+                    hush.ffi.stt_live_cancel()
+                    st.live_started = false
+                    hush.ffi.stt_unload_model()
+                    st.loaded_model_file = ""
+                    st.stt_state = hush.ffi.STT_IDLE
+                    st.stt_backend = ""
+                    st.stt_arch = ""
+                    st.stt_is_gpu = false
+                }
+                let full = hush.models.join_path(st.cfg.models_dir, fname)
+                let deleted = hush.ffi.sys_delete_file(full)
+                st.local_models = hush.models.scan_local_models(st.cfg.models_dir)
+                if deleted {
+                    if st.cfg.selected_model.lower() == fname.lower() {
+                        if st.local_models.len() > 0u64 {
+                            let next_m = st.local_models[0u64].filename.clone()
+                            st.cfg.selected_model = next_m.clone()
+                            st.loaded_model_file = next_m.clone()
+                            if st.cfg.auto_unload_model {
+                                st.status_banner = "Auto-Unload Standby · ${short_model_name(next_m)}"
+                            } else {
+                                let next_full = hush.models.join_path(st.cfg.models_dir, next_m)
+                                let _ = hush.ffi.stt_load_model_async(next_full, hush.settings.backend_code(st.cfg.backend_mode))
+                                st.stt_state = hush.ffi.STT_LOADING
+                                st.status_banner = "Loading ${short_model_name(next_m)}..."
+                            }
+                        } else {
+                            st.cfg.selected_model = hush.models.DEFAULT_MODEL_FILE
+                            st.status_banner = "No speech model installed — download one in Models."
+                        }
+                        let _ = hush.settings.save_settings(st.cfg)
+                    }
+                    push_toast(mut st, "Model deleted", "Removed ${short_model_name(fname)} from disk.", .Success)
+                } else {
+                    push_toast(mut st, "Could not delete model", "File may be in use: ${fname}", .Danger)
+                }
+            }
         }
         .OpenModelsFolder => { let _ = hush.ffi.sys_open_path(st.cfg.models_dir) }
         .OpenAppDataFolder => { let _ = hush.ffi.sys_open_path(hush.ffi.sys_appdata_dir()) }
@@ -1769,8 +2139,9 @@ fn shell_app(st: AppState, mut sh: ui.app.Shell<WinId, Msg>) {
     sh.on_close(Msg.HideMain)
 
     // Compact Floating Liquid Glass HUD Capsule with Elastic Pop-Out Stage
-    // Outer transparent stage gives room for elastic overshoot, drop shadow & chromatic rim glow
-    let stage_w: f32 = 224.0
+    // Wide transparent stage accommodates compact pill, Hex-style live text expansion,
+    // and clickable X / Tick buttons in hands-free double-tap mode without swapchain resize flicker.
+    let stage_w: f32 = 540.0
     let stage_h: f32 = 76.0
     let hud_active = st.hud_preview_mode > 0
         || st.dict_state == hush.hud.STATE_LISTENING
@@ -1789,7 +2160,7 @@ fn shell_app(st: AppState, mut sh: ui.app.Shell<WinId, Msg>) {
         kind: ui.app.WindowKind.OverlayHud {
             size: ui.Size { w: stage_w, h: stage_h },
             origin: .Some(ui.app.Point { x: hx, y: hy }),
-            ignores_mouse: true,
+            ignores_mouse: false,
             level: ui.WindowLevel.Status,
             close: .Hide,
             visible: hud_show,
@@ -1800,11 +2171,11 @@ fn shell_app(st: AppState, mut sh: ui.app.Shell<WinId, Msg>) {
     sh.window_with(WinId.Hud, "Hush HUD", hud_spec)
 }
 
-// ---- Sleek Compact Liquid Glass HUD Overlay Renderer (Elastic Pop-Out + Prism Transcribing, Zero Dot) ----
+// ---- Sleek Compact Liquid Glass HUD Overlay Renderer (Compact Pill, Hex Live Text, Hands-Free Controls) ----
 
 fn draw_hud(st: AppState, mut v: ui.View<Msg>) {
-    let pill_w: f32 = 156.0
-    let pill_h: f32 = 34.0
+    let pill_w: f32 = st.hud_pill_w
+    let pill_h: f32 = st.hud_pill_h
 
     let is_preview = st.hud_preview_mode > 0 && st.dict_state == hush.hud.STATE_REST
     let eff_state = if is_preview {
@@ -1816,13 +2187,25 @@ fn draw_hud(st: AppState, mut v: ui.View<Msg>) {
     let is_processing = eff_state == hush.hud.STATE_PROCESSING
     let is_success = eff_state == hush.hud.STATE_SUCCESS
 
+    // Hex-style live text: when live text is available, expand pill and hide waveform
+    let eff_live_text = if is_preview && st.hud_preview_mode == 3 {
+        "Live preview expands cleanly as you speak..."
+    } else if st.dict_state == hush.hud.STATE_LISTENING && st.cfg.live_preview && st.live_text.len() > 0u64 {
+        tail_single_line(st.live_text, 54u64)
+    } else {
+        ""
+    }
+    let has_live_text = eff_live_text.len() > 0u64
+    let show_hf_btns = (st.dict_state == hush.hud.STATE_LISTENING && st.hands_free)
+        || (is_preview && st.hud_preview_mode == 4)
+
     // Elastic spring pop-out transform (scales smoothly with subtle bounce ~1.06 -> 1.0)
     let p = st.hud_spring_pos
     let pop_scale = std.f32.clamp(0.56 + 0.44 * p, 0.50, 1.14)
     let pop_opacity = std.f32.clamp(p * 1.45, 0.0, 1.0)
     let lift_px = (1.0 - std.f32.clamp(p, 0.0, 1.12)) * 12.0
     let pad_top: f32 = if st.cfg.hud_position == "top" {
-        if lift_px < 0.0 { 0.0 } else { 0.0 }
+        0.0
     } else {
         if lift_px > 0.0 { lift_px } else { 0.0 }
     }
@@ -1832,83 +2215,240 @@ fn draw_hud(st: AppState, mut v: ui.View<Msg>) {
         0.0
     }
 
-    // Pure edge Liquid Glass capsule optics (wash = 0.0 keeps interior crystal clear — zero shine on the waveform!)
+    // Harmonized Liquid Glass capsule rim (matches each waveform's unique aesthetic during processing)
+    let shift = std.f32.sin(st.anim_t * 3.0) * 0.5 + 0.5
     let rim_col = if is_success {
-        ui.Color.srgb(94u8, 234u8, 172u8, 0.42)
+        ui.Color.srgb(94u8, 234u8, 172u8, 0.48)
     } else if is_processing {
-        let shift = std.f32.sin(st.anim_t * 2.8) * 0.5 + 0.5
-        let rc = (206.0 + shift * 44.0).to_u8()
-        let gc = (224.0 - shift * 16.0).to_u8()
-        let bc = (255.0 - shift * 10.0).to_u8()
-        ui.Color.srgb(rc, gc, bc, 0.52)
+        if st.cfg.hud_style == "blood_pulse" || st.cfg.hud_style == "horizon_line" {
+            let rc = (232.0 + shift * 23.0).to_u8()
+            let gc = (52.0 + shift * 34.0).to_u8()
+            let bc = (70.0 + shift * 28.0).to_u8()
+            ui.Color.srgb(rc, gc, bc, 0.56)
+        } else if st.cfg.hud_style == "hex_ember" {
+            let rc = (248.0 + shift * 7.0).to_u8()
+            let gc = (128.0 + shift * 56.0).to_u8()
+            let bc = (68.0 + shift * 34.0).to_u8()
+            ui.Color.srgb(rc, gc, bc, 0.56)
+        } else if st.cfg.hud_style == "silk_braid" {
+            let rc = (224.0 + shift * 24.0).to_u8()
+            let gc = (212.0 + shift * 22.0).to_u8()
+            let bc = (252.0 - shift * 6.0).to_u8()
+            ui.Color.srgb(rc, gc, bc, 0.52)
+        } else {
+            let rc = (234.0 + shift * 20.0).to_u8()
+            let gc = (238.0 + shift * 14.0).to_u8()
+            let bc = (248.0 + shift * 6.0).to_u8()
+            ui.Color.srgb(rc, gc, bc, 0.50)
+        }
+    } else if has_live_text {
+        ui.Color.srgb(245u8, 246u8, 252u8, 0.34)
     } else if is_listening {
-        ui.Color.srgb(235u8, 238u8, 248u8, 0.28)
+        ui.Color.srgb(238u8, 240u8, 250u8, 0.30)
     } else {
-        ui.Color.srgb(255u8, 255u8, 255u8, 0.18)
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.20)
     }
 
     let glass_rim = if is_processing {
         ui.GlassRim {
             width: 1.25,
-            glow_spread: 4.5,
-            glow: 0.15,
-            prism: 0.86,
-            sheen: 0.82,
-            corner: 0.66,
+            glow_spread: 5.0,
+            glow: 0.16,
+            prism: 0.78,
+            sheen: 0.86,
+            corner: 0.68,
             wash: 0.0,
         }
     } else {
         ui.GlassRim {
-            width: 1.10,
-            glow_spread: 4.0,
-            glow: if is_listening { 0.09 } else { 0.05 },
-            prism: 0.24,
-            sheen: 0.68,
-            corner: 0.60,
+            width: 1.12,
+            glow_spread: 4.5,
+            glow: if is_listening { 0.10 } else { 0.05 },
+            prism: 0.38,
+            sheen: 0.76,
+            corner: 0.62,
             wash: 0.0,
         }
     }
 
-    // Deep crystal-clear dark glass interior holding the blood / waveforms
-    let bg_col = ui.Color.srgb(8u8, 8u8, 12u8, 0.92)
+    // Translucent deep Liquid Glass capsule interior (wash=0 keeps waveform/text razor-sharp)
+    let bg_col = ui.Color.srgb(10u8, 10u8, 15u8, 0.86)
 
+    let stage_st = v.style(ui.Style { blocks_input: false })
     let pill_st = v.style(ui.Style {
         bg: .Some(bg_col),
         border: .Some(rim_col),
         border_w: if is_processing { 1.20 } else { 1.05 },
         corners: .Capsule,
         glass: .Pill,
-        frost: 0.12,
+        frost: 0.24,
         vibrancy: false,
-        shadow_blur: 14.0,
+        shadow_blur: 16.0,
         shadow_dy: 4.0,
-        shadow_alpha: 0.54,
+        shadow_alpha: 0.56,
         scale: pop_scale,
         opacity: pop_opacity,
         clip_children: true,
+        blocks_input: false,
         glass_rim: .Some(glass_rim),
     })
 
-    // Centered inside transparent stage (pure Liquid Glass edge capsule holding live waveform)
-    v.row("hud_stage", ui.Box {
-        w: .Fill, h: .Fill, align: .Center, justify: .Center,
-        pad: ui.Insets { top: pad_top, bottom: pad_bot, specified: true },
-    }) { mut v =>
-        v.stack("hud_pill", ui.Box { w: .Fixed(pill_w), h: .Fixed(pill_h), style: pill_st }) { mut v =>
-            let style_id = st.cfg.hud_style
-            let t_sec = st.anim_t
-            let bars = if is_preview { hush.hud.demo_bars(t_sec) } else { st.audio_bars }
-            let lvl: f32 = if is_preview { hush.hud.demo_level(t_sec) } else { st.audio_level }
-            let fluid_h = st.fluid_sim.h
+    // Clickable Liquid Glass orb button styles for Hands-Free Double-Tap mode (blocks_input: true!)
+    let orb_rim = ui.GlassRim {
+        width: 1.10, glow_spread: 4.0, glow: 0.12, prism: 0.44, sheen: 0.80, corner: 0.64, wash: 0.0,
+    }
+    let cancel_orb_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(30u8, 12u8, 16u8, 0.88)),
+        hover_bg: .Some(ui.Color.srgb(190u8, 28u8, 56u8, 0.94)),
+        pressed_bg: .Some(ui.Color.srgb(156u8, 18u8, 42u8, 0.98)),
+        border: .Some(ui.Color.srgb(248u8, 113u8, 133u8, 0.42)),
+        border_w: 1.05,
+        color: .Some(ui.Color.clear()),
+        corners: .Capsule,
+        glass: .Pill,
+        frost: 0.26,
+        shadow_blur: 12.0,
+        shadow_dy: 3.0,
+        shadow_alpha: 0.48,
+        scale: pop_scale,
+        opacity: pop_opacity,
+        blocks_input: true,
+        fade_enter: true,
+        transition: .Curve(motion.SWIFT.enter),
+        glass_rim: .Some(orb_rim),
+        pad: ui.Insets.all(0.0),
+    })
+    let tick_orb_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(10u8, 28u8, 20u8, 0.88)),
+        hover_bg: .Some(ui.Color.srgb(22u8, 163u8, 74u8, 0.94)),
+        pressed_bg: .Some(ui.Color.srgb(16u8, 128u8, 58u8, 0.98)),
+        border: .Some(ui.Color.srgb(74u8, 222u8, 128u8, 0.44)),
+        border_w: 1.05,
+        color: .Some(ui.Color.clear()),
+        corners: .Capsule,
+        glass: .Pill,
+        frost: 0.26,
+        shadow_blur: 12.0,
+        shadow_dy: 3.0,
+        shadow_alpha: 0.48,
+        scale: pop_scale,
+        opacity: pop_opacity,
+        blocks_input: true,
+        fade_enter: true,
+        transition: .Curve(motion.SWIFT.enter),
+        glass_rim: .Some(orb_rim),
+        pad: ui.Insets.all(0.0),
+    })
+    let live_txt_st = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(245u8, 246u8, 250u8, 0.96)),
+        font: ui.Font { size_pt: 12.5, face: ui.FACE_MEDIUM, explicit_face: true },
+        text_trim: .Cap,
+        blocks_input: false,
+    })
 
-            v.canvas("hud_scope", ui.Size { w: pill_w, h: pill_h }) { mut ctx, _ =>
-                hush.hud.paint_scope_live(mut ctx, style_id, pill_w, pill_h, t_sec, eff_state, lvl, bars, fluid_h, true)
+    // Centered inside wide transparent stage; click-through everywhere except X & Tick orbs
+    v.row("hud_stage", ui.Box {
+        w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 8.0,
+        pad: ui.Insets { top: pad_top, bottom: pad_bot, specified: true },
+        style: stage_st,
+    }) { mut v =>
+        if show_hf_btns {
+            v.stack("hud_hf_cancel", ui.Box { w: .Fixed(26.0), h: .Fixed(26.0) }) { mut v =>
+                v.button_box("hf_x_btn", "Cancel dictation", .Fixed(26.0), .Fixed(26.0), cancel_orb_st, Msg.CancelDictate)
+                v.row("hf_x_glyph", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: stage_st }) { mut v =>
+                    v.decorative()
+                    v.canvas("hf_x_can", ui.Size { w: 14.0, h: 14.0 }) { mut ctx, _ =>
+                        let s = ui.canvas.StrokeStyle { width: 1.7, ink: ui.Color.srgb(254u8, 205u8, 211u8, 0.96), caps: ui.CAP_ROUND }
+                        ctx.line(ui.canvas.Pt.new(3.5, 3.5), ui.canvas.Pt.new(10.5, 10.5), s)
+                        ctx.line(ui.canvas.Pt.new(10.5, 3.5), ui.canvas.Pt.new(3.5, 10.5), s)
+                    }
+                }
+            }
+        }
+
+        v.stack("hud_pill", ui.Box { w: .Fixed(pill_w), h: .Fixed(pill_h), style: pill_st }) { mut v =>
+            if has_live_text {
+                // Hex-style live preview: waveform hidden, single-line text fills the grown pill
+                v.row("hud_live_row", ui.Box {
+                    w: .Fill, h: .Fill, align: .Center, justify: .Center,
+                    pad: ui.Insets.xy(14.0, 0.0),
+                    style: stage_st,
+                }) { mut v =>
+                    v.text("hud_live_txt", eff_live_text, live_txt_st)
+                }
+            } else {
+                let style_id = st.cfg.hud_style
+                let t_sec = st.anim_t
+                let bars = if is_preview { hush.hud.demo_bars(t_sec) } else { st.audio_bars }
+                let lvl: f32 = if is_preview { hush.hud.demo_level(t_sec) } else { st.audio_level }
+                let fluid_h = st.fluid_sim.h
+
+                v.canvas("hud_scope", ui.Size { w: pill_w, h: pill_h }) { mut ctx, _ =>
+                    hush.hud.paint_scope_live(mut ctx, style_id, pill_w, pill_h, t_sec, eff_state, lvl, bars, fluid_h, true)
+                }
+            }
+        }
+
+        if show_hf_btns {
+            v.stack("hud_hf_done", ui.Box { w: .Fixed(26.0), h: .Fixed(26.0) }) { mut v =>
+                v.button_box("hf_ok_btn", "Finish dictation", .Fixed(26.0), .Fixed(26.0), tick_orb_st, Msg.FinishDictate)
+                v.row("hf_ok_glyph", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: stage_st }) { mut v =>
+                    v.decorative()
+                    v.canvas("hf_ok_can", ui.Size { w: 14.0, h: 14.0 }) { mut ctx, _ =>
+                        let s = ui.canvas.StrokeStyle { width: 1.85, ink: ui.Color.srgb(187u8, 247u8, 208u8, 0.98), caps: ui.CAP_ROUND }
+                        ctx.line(ui.canvas.Pt.new(2.8, 7.2), ui.canvas.Pt.new(5.8, 10.2), s)
+                        ctx.line(ui.canvas.Pt.new(5.8, 10.2), ui.canvas.Pt.new(11.4, 3.8), s)
+                    }
+                }
             }
         }
     }
 }
 
-// ---- Reusable PoraUI Layout Primitives ----
+// ---- Reusable Solid Surface Card & Detached Liquid Glass Picker Helpers ----
+
+fn glass_card(mut v: ui.View<Msg>, key: str, dark_mode: bool, t: poraui.theme.Theme, padding: f32, gap: f32, body: (mut ui.View<Msg>) -> ()) {
+    let card_r = t.capped(t.radius * 3.0)
+    let card_st = v.style(ui.Style {
+        bg: .Some(poraui.ink(t.surface)),
+        border: .Some(poraui.ink(t.border)),
+        border_w: t.border_width,
+        radius: card_r,
+        squircle: true,
+        shadow_blur: if dark_mode { 10.0 } else { 8.0 },
+        shadow_dy: 2.0,
+        shadow_alpha: if dark_mode { 0.20 } else { 0.06 },
+        animate: true,
+        transition: .Curve(motion.SWIFT.enter),
+    })
+    v.col(key, ui.Box { w: .Fill, gap, pad: ui.Insets.all(padding), style: card_st }) { mut v =>
+        body(mut v)
+    }
+}
+
+fn draw_detached_pickers(st: AppState, mut v: ui.View<Msg>) {
+    let t = st.theme
+    if st.lang_picker.overlay.open {
+        poraui.select_menu(mut v, "menu_lang_root", st.lang_picker, t, poraui.Picker {
+            width: 256.0, menu_width: 276.0, rows: 6u64, row_height: 36.0,
+            placement: .TopStart, detached_menu: true,
+        }) { move ev => Msg.LangPicker(move ev) }
+    }
+    if st.mic_picker.overlay.open {
+        let (mic_trig_w, mic_menu_w) = mic_picker_widths(st.mics)
+        let mic_rows: u64 = std.num.min(7u64, st.mics.len() + 1u64)
+        poraui.select_menu(mut v, "menu_mic_root", st.mic_picker, t, poraui.Picker {
+            width: mic_trig_w, menu_width: mic_menu_w, rows: mic_rows, row_height: 38.0,
+            placement: .BottomStart, detached_menu: true,
+        }) { move ev => Msg.MicPicker(move ev) }
+    }
+    if st.sound_picker.overlay.open {
+        poraui.select_menu(mut v, "menu_snd_root", st.sound_picker, t, poraui.Picker {
+            width: 220.0, menu_width: 248.0, rows: 6u64, row_height: 36.0,
+            placement: .BottomStart, detached_menu: true,
+        }) { move ev => Msg.SoundPicker(move ev) }
+    }
+}
 
 fn page_header(mut v: ui.View<Msg>, key: str, title: str, subtitle: str, t: poraui.theme.Theme, action: (mut ui.View<Msg>) -> ()) {
     v.row(key, ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 16.0 }) { mut v =>
@@ -2007,7 +2547,7 @@ fn draw_dictation_tab(st: AppState, mut v: ui.View<Msg>) {
     }
 
     // Card 1: Global Shortcuts
-    poraui.card(mut v, "card_hk", t, poraui.Card { padding: 20.0, gap: 14.0 }) { mut v =>
+    glass_card(mut v, "card_hk", st.dark_mode, t, 20.0, 14.0) { mut v =>
         poraui.card_header(mut v) { mut v =>
             poraui.card_title(mut v, "Global Shortcuts", t)
             poraui.card_description(mut v, "Win+Space suppresses the Windows input-language switcher and Start menu automatically.", t)
@@ -2084,11 +2624,12 @@ fn draw_dictation_tab(st: AppState, mut v: ui.View<Msg>) {
         }
     }
 
-    // Card 2: Spoken Language
-    poraui.card(mut v, "card_lang", t, poraui.Card { padding: 20.0, gap: 14.0 }) { mut v =>
+    // Card 2: Spoken Language (opens UPWARD cleanly via detached Liquid Glass root menu)
+    glass_card(mut v, "card_lang", st.dark_mode, t, 20.0, 14.0) { mut v =>
         setting_row(mut v, "del_lang", "Spoken Language", "Auto-detect across 14+ languages or lock recognition to a single language.", t) { mut v =>
             poraui.select(mut v, "sel_lang", "Spoken Language", st.lang_picker, t, poraui.Picker {
                 width: 256.0, menu_width: 276.0, rows: 6u64, row_height: 36.0,
+                placement: .TopStart, detached_menu: true,
             }) { move ev => Msg.LangPicker(move ev) }
         }
     }
@@ -2111,7 +2652,7 @@ fn draw_audio_tab(st: AppState, mut v: ui.View<Msg>) {
     }
 
     // Card 1: Microphone & Background Audio
-    poraui.card(mut v, "card_mic", t, poraui.Card { padding: 20.0, gap: 14.0 }) { mut v =>
+    glass_card(mut v, "card_mic", st.dark_mode, t, 20.0, 14.0) { mut v =>
         v.col("mic_pick_col", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
             v.col("mic_info", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
                 poraui.card_title(mut v, "Microphone Input", t)
@@ -2119,6 +2660,7 @@ fn draw_audio_tab(st: AppState, mut v: ui.View<Msg>) {
             }
             poraui.select(mut v, "sel_mic", "System Default", st.mic_picker, t, poraui.Picker {
                 width: mic_trig_w, menu_width: mic_menu_w, rows: mic_rows, row_height: 38.0,
+                placement: .BottomStart, detached_menu: true,
             }) { move ev => Msg.MicPicker(move ev) }
         }
 
@@ -2140,10 +2682,11 @@ fn draw_audio_tab(st: AppState, mut v: ui.View<Msg>) {
     }
 
     // Card 2: Feedback Sounds & Volume
-    poraui.card(mut v, "card_sounds", t, poraui.Card { padding: 20.0, gap: 14.0 }) { mut v =>
+    glass_card(mut v, "card_sounds", st.dark_mode, t, 20.0, 14.0) { mut v =>
         setting_row(mut v, "snd_row", "Feedback Sound", "Subtle, volume-scaled acoustic cue when listening begins and stops.", t) { mut v =>
             poraui.select(mut v, "sel_snd", "Feedback Sound", st.sound_picker, t, poraui.Picker {
                 width: 220.0, menu_width: 248.0, rows: 6u64, row_height: 36.0,
+                placement: .BottomStart, detached_menu: true,
             }) { move ev => Msg.SoundPicker(move ev) }
             if st.cfg.sound_effect != "off" {
                 poraui.button(mut v, "btn_test_snd", "Test", t, poraui.Button {
@@ -2170,12 +2713,12 @@ fn draw_overlay_tab(st: AppState, mut v: ui.View<Msg>) {
     page_header(
         mut v, "app_hdr",
         "Overlay & Look",
-        "Elastic Liquid Glass dictation capsule with 6 live Direct3D 12 GPU oscilloscopes.",
+        "Compact Liquid Glass dictation pill with live Hex-style text preview and 6 GPU scopes.",
         t,
     ) { mut v =>
         poraui.button(
             mut v, "btn_prev_hud",
-            if st.hud_preview_mode == 1 { "Hide Listening" } else { "Preview Listening" },
+            if st.hud_preview_mode == 1 { "Hide" } else { "Listening" },
             t,
             poraui.Button {
                 variant: if st.hud_preview_mode == 1 { .Primary } else { .Outline },
@@ -2186,7 +2729,7 @@ fn draw_overlay_tab(st: AppState, mut v: ui.View<Msg>) {
         )
         poraui.button(
             mut v, "btn_prev_tr",
-            if st.hud_preview_mode == 2 { "Hide Glass" } else { "Preview Transcribing" },
+            if st.hud_preview_mode == 2 { "Hide" } else { "Processing" },
             t,
             poraui.Button {
                 variant: if st.hud_preview_mode == 2 { .Primary } else { .Outline },
@@ -2195,18 +2738,44 @@ fn draw_overlay_tab(st: AppState, mut v: ui.View<Msg>) {
             },
             Msg.ToggleHudTranscribingPreview,
         )
+        poraui.button(
+            mut v, "btn_prev_lt",
+            if st.hud_preview_mode == 3 { "Hide" } else { "Live Text" },
+            t,
+            poraui.Button {
+                variant: if st.hud_preview_mode == 3 { .Primary } else { .Outline },
+                size: .Sm,
+                icon: .Some(.MessageSquare),
+            },
+            Msg.ToggleHudLiveTextPreview,
+        )
+        poraui.button(
+            mut v, "btn_prev_hf",
+            if st.hud_preview_mode == 4 { "Hide" } else { "Hands-Free" },
+            t,
+            poraui.Button {
+                variant: if st.hud_preview_mode == 4 { .Primary } else { .Outline },
+                size: .Sm,
+                icon: .Some(.MousePointer),
+            },
+            Msg.ToggleHudHandsFreePreview,
+        )
     }
 
-    // Floating Pill Position & Theme Card
-    poraui.card(mut v, "app_pos_card", t, poraui.Card { padding: 20.0, gap: 14.0 }) { mut v =>
+    // Floating Pill Position, Live Preview & Theme Card
+    glass_card(mut v, "app_pos_card", st.dark_mode, t, 20.0, 14.0) { mut v =>
         let pos_ix: u64 = if st.cfg.hud_position == "bottom" { 0u64 } else if st.cfg.hud_position == "top" { 1u64 } else { 2u64 }
         setting_row(mut v, "app_pos", "Floating Pill Position", "Where the elastic Liquid Glass capsule pops out while you speak.", t) { mut v =>
             poraui.tabs(mut v, "tab_hpos", make_items(["Bottom", "Top", "Hidden"]), pos_ix, t, poraui.Tabs { size: .Sm }) { nav =>
                 Msg.SetHudPosition(nav.index)
             }
         }
+        poraui.separator(mut v, "app_s0", .Horizontal, t)
+        setting_row(mut v, "app_live", "Live Text Preview Pill", "Expand the pill into a single-line Hex-style text bar as live transcription arrives; stays compact when empty.", t) { mut v =>
+            poraui.switch(mut v, "sw_live_prev", "Live text preview", st.cfg.live_preview, t, poraui.Choice { compact: true }, Msg.ToggleLivePreview)
+        }
         poraui.separator(mut v, "app_s1", .Horizontal, t)
-        setting_row(mut v, "app_theme", "Window Appearance", "Switch between Obsidian Blood Red dark mode and crisp Gallery light mode.", t) { mut v =>
+        setting_row(mut v, "app_theme", "Window Appearance", "Switch between Obsidian Liquid Glass dark mode and frosted Gallery light mode.", t) { mut v =>
             poraui.button(
                 mut v, "btn_app_theme",
                 if st.dark_mode { "Switch to Light" } else { "Switch to Dark" },
@@ -2217,28 +2786,29 @@ fn draw_overlay_tab(st: AppState, mut v: ui.View<Msg>) {
         }
     }
 
-    // 2-Column Live GPU Scope Gallery
+    // 2-Column Live GPU Scope Gallery (mirrors Processing animation when Processing preview is active!)
     let demo = hush.hud.demo_bars(st.anim_t)
     let demo_lvl = hush.hud.demo_level(st.anim_t)
     let scopes = hush.hud.all_scopes()
     let t_sec = st.anim_t
     let fluid_h = st.fluid_sim.h
-    let pill_preview_w: f32 = 156.0
-    let pill_preview_h: f32 = 34.0
+    let gallery_state = if st.hud_preview_mode == 2 { hush.hud.STATE_PROCESSING } else { hush.hud.STATE_LISTENING }
+    let pill_preview_w: f32 = 112.0
+    let pill_preview_h: f32 = 28.0
 
     let glass_rim = ui.GlassRim {
-        width: 1.05, glow_spread: 4.5, glow: 0.10, prism: 0.22, sheen: 0.64, corner: 0.58, wash: 0.0,
+        width: 1.10, glow_spread: 4.5, glow: 0.11, prism: 0.36, sheen: 0.74, corner: 0.62, wash: 0.0,
     }
     let pill_box_st = v.style(ui.Style {
-        bg: .Some(ui.Color.srgb(8u8, 8u8, 12u8, 0.94)),
-        border: .Some(ui.Color.srgb(235u8, 238u8, 248u8, 0.28)),
+        bg: .Some(ui.Color.srgb(10u8, 10u8, 15u8, 0.90)),
+        border: .Some(ui.Color.srgb(235u8, 238u8, 248u8, 0.30)),
         border_w: 1.05,
         corners: .Capsule,
         glass: .Pill,
-        frost: 0.12,
-        shadow_blur: 10.0,
+        frost: 0.22,
+        shadow_blur: 12.0,
         shadow_dy: 3.0,
-        shadow_alpha: 0.48,
+        shadow_alpha: 0.50,
         clip_children: true,
         glass_rim: .Some(glass_rim),
     })
@@ -2250,6 +2820,9 @@ fn draw_overlay_tab(st: AppState, mut v: ui.View<Msg>) {
         border: .Some(poraui.ink(t.border)),
         border_w: 1.0,
         radius: card_r,
+        squircle: true,
+        animate: true,
+        transition: .Curve(motion.SWIFT.enter),
     })
     let card_st_sel = v.style(ui.Style {
         bg: .Some(poraui.ink(t.surface)),
@@ -2257,6 +2830,9 @@ fn draw_overlay_tab(st: AppState, mut v: ui.View<Msg>) {
         border: .Some(poraui.ink(t.accent)),
         border_w: 1.6,
         radius: card_r,
+        squircle: true,
+        animate: true,
+        transition: .Curve(motion.SWIFT.enter),
     })
 
     poraui.columns(mut v, "scope_grid", poraui.Columns { min_width: 310.0, gap: 16.0, most: 2u64 }) { mut v =>
@@ -2281,13 +2857,13 @@ fn draw_overlay_tab(st: AppState, mut v: ui.View<Msg>) {
                     }
                 }
 
-                // Centered live Liquid Glass capsule pill directly on the card (no recessed box behind it)
+                // Centered compact Liquid Glass capsule pill directly on the card
                 v.row("sc_stage_${i}", ui.Box {
-                    w: .Fill, h: .Fixed(56.0), align: .Center, justify: .Center,
+                    w: .Fill, h: .Fixed(52.0), align: .Center, justify: .Center,
                 }) { mut v =>
                     v.col("sc_pill_${i}", ui.Box { w: .Fixed(pill_preview_w), h: .Fixed(pill_preview_h), style: pill_box_st }) { mut v =>
                         v.canvas("sc_can_${i}", ui.Size { w: pill_preview_w, h: pill_preview_h }) { mut ctx, _ =>
-                            hush.hud.paint_scope_live(mut ctx, sid, pill_preview_w, pill_preview_h, t_sec, hush.hud.STATE_LISTENING, demo_lvl, demo, fluid_h, use_sim)
+                            hush.hud.paint_scope_live(mut ctx, sid, pill_preview_w, pill_preview_h, t_sec, gallery_state, demo_lvl, demo, fluid_h, use_sim)
                         }
                     }
                 }
@@ -2325,7 +2901,7 @@ fn draw_vocabulary_tab(st: AppState, mut v: ui.View<Msg>) {
 
     match st.vocab_tab {
         .Terms => {
-            poraui.card(mut v, "vt_add", t, poraui.Card { padding: 20.0, gap: 12.0 }) { mut v =>
+            glass_card(mut v, "vt_add", st.dark_mode, t, 20.0, 12.0) { mut v =>
                 poraui.card_header(mut v) { mut v =>
                     poraui.card_title(mut v, "Custom Terms", t)
                     poraui.card_description(mut v, "Biases transcribe.cpp decoding and snaps close misspellings via fuzzy Levenshtein matching.", t)
@@ -2344,7 +2920,7 @@ fn draw_vocabulary_tab(st: AppState, mut v: ui.View<Msg>) {
                     surface: .Default,
                 }) { _ => () }
             } else {
-                poraui.card(mut v, "vt_list", t, poraui.Card { padding: 16.0, gap: 10.0 }) { mut v =>
+                glass_card(mut v, "vt_list", st.dark_mode, t, 16.0, 10.0) { mut v =>
                     for i in 0u64..st.cfg.vocab_terms.len() {
                         if i > 0u64 { poraui.separator(mut v, "ts_${i}", .Horizontal, t) }
                         let term = st.cfg.vocab_terms[i]
@@ -2359,7 +2935,7 @@ fn draw_vocabulary_tab(st: AppState, mut v: ui.View<Msg>) {
             }
         }
         .Replacements => {
-            poraui.card(mut v, "vr_add", t, poraui.Card { padding: 20.0, gap: 12.0 }) { mut v =>
+            glass_card(mut v, "vr_add", st.dark_mode, t, 20.0, 12.0) { mut v =>
                 poraui.card_header(mut v) { mut v =>
                     poraui.card_title(mut v, "Spoken Replacements", t)
                     poraui.card_description(mut v, "Automatically replace spoken words with exact formatting (prefix ~ for substring match).", t)
@@ -2379,7 +2955,7 @@ fn draw_vocabulary_tab(st: AppState, mut v: ui.View<Msg>) {
                     surface: .Default,
                 }) { _ => () }
             } else {
-                poraui.card(mut v, "vr_list", t, poraui.Card { padding: 16.0, gap: 10.0 }) { mut v =>
+                glass_card(mut v, "vr_list", st.dark_mode, t, 16.0, 10.0) { mut v =>
                     for i in 0u64..st.cfg.vocab_replacements.len() {
                         if i > 0u64 { poraui.separator(mut v, "rs_${i}", .Horizontal, t) }
                         let r = st.cfg.vocab_replacements[i]
@@ -2398,7 +2974,7 @@ fn draw_vocabulary_tab(st: AppState, mut v: ui.View<Msg>) {
             }
         }
         .Snippets => {
-            poraui.card(mut v, "vs_add", t, poraui.Card { padding: 20.0, gap: 12.0 }) { mut v =>
+            glass_card(mut v, "vs_add", st.dark_mode, t, 20.0, 12.0) { mut v =>
                 poraui.card_header(mut v) { mut v =>
                     poraui.card_title(mut v, "Voice Snippets", t)
                     poraui.card_description(mut v, "Say a short trigger phrase to expand full templates, emails, or addresses.", t)
@@ -2418,7 +2994,7 @@ fn draw_vocabulary_tab(st: AppState, mut v: ui.View<Msg>) {
                     surface: .Default,
                 }) { _ => () }
             } else {
-                poraui.card(mut v, "vs_list", t, poraui.Card { padding: 16.0, gap: 10.0 }) { mut v =>
+                glass_card(mut v, "vs_list", st.dark_mode, t, 16.0, 10.0) { mut v =>
                     for i in 0u64..st.cfg.vocab_snippets.len() {
                         if i > 0u64 { poraui.separator(mut v, "ss_${i}", .Horizontal, t) }
                         let sn = st.cfg.vocab_snippets[i]
@@ -2449,7 +3025,7 @@ fn draw_typing_tab(st: AppState, mut v: ui.View<Msg>) {
     ) { _ => () }
 
     // Card 1: Text Delivery & Spacing
-    poraui.card(mut v, "card_deliv", t, poraui.Card { padding: 20.0, gap: 14.0 }) { mut v =>
+    glass_card(mut v, "card_deliv", st.dark_mode, t, 20.0, 14.0) { mut v =>
         poraui.card_header(mut v) { mut v =>
             poraui.card_title(mut v, "Text Insertion", t)
             poraui.card_description(mut v, "How recognized text is pasted, spaced, and submitted into the focused window.", t)
@@ -2494,7 +3070,7 @@ fn draw_typing_tab(st: AppState, mut v: ui.View<Msg>) {
     }
 
     // Card 2: Local Smart Autocorrect
-    poraui.card(mut v, "cl_rules", t, poraui.Card { padding: 20.0, gap: 14.0 }) { mut v =>
+    glass_card(mut v, "cl_rules", st.dark_mode, t, 20.0, 14.0) { mut v =>
         poraui.card_header(mut v) { mut v =>
             poraui.card_title(mut v, "Local Smart Autocorrect", t)
             poraui.card_description(mut v, "100% offline deterministic cleanup running in microseconds.", t)
@@ -2536,6 +3112,10 @@ fn draw_typing_tab(st: AppState, mut v: ui.View<Msg>) {
         setting_row(mut v, "r_quo", "Paired Spoken Quotes", "Convert 'open quote ... close quote' into real quotation marks.", t) { mut v =>
             poraui.switch(mut v, "sw_quo", "Paired quotes", st.cfg.paired_quotes, t, poraui.Choice { compact: true }, Msg.TogglePairedQuotes)
         }
+        poraui.separator(mut v, "cl_s5b", .Horizontal, t)
+        setting_row(mut v, "r_spunc", "Convert Spoken Punctuation", "Turn spoken symbols like 'A slash B', 'question mark', 'underscore', or 'new line' into actual punctuation (A/B, ?, _, \\n).", t) { mut v =>
+            poraui.switch(mut v, "sw_spunc", "Spoken punctuation", st.cfg.spoken_punctuation, t, poraui.Choice { compact: true }, Msg.ToggleSpokenPunctuation)
+        }
         poraui.separator(mut v, "cl_s6", .Horizontal, t)
         setting_row(mut v, "r_ast", "Strip Markdown Asterisks", "Remove stray emphasis asterisks emitted by models.", t) { mut v =>
             poraui.switch(mut v, "sw_ast", "Strip asterisks", st.cfg.strip_asterisks, t, poraui.Choice { compact: true }, Msg.ToggleStripAsterisks)
@@ -2547,7 +3127,7 @@ fn draw_typing_tab(st: AppState, mut v: ui.View<Msg>) {
     }
 
     // Card 3: Live Autocorrect Sandbox
-    poraui.card(mut v, "cl_sand", t, poraui.Card { padding: 20.0, gap: 12.0 }) { mut v =>
+    glass_card(mut v, "cl_sand", st.dark_mode, t, 20.0, 12.0) { mut v =>
         v.row("sb_hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
             poraui.card_header(mut v) { mut v =>
                 poraui.card_title(mut v, "Live Cleanup Sandbox", t)
@@ -2585,7 +3165,7 @@ fn draw_modes_tab(st: AppState, mut v: ui.View<Msg>) {
         }
     }
 
-    poraui.card(mut v, "mod_add", t, poraui.Card { padding: 20.0, gap: 12.0 }) { mut v =>
+    glass_card(mut v, "mod_add", st.dark_mode, t, 20.0, 12.0) { mut v =>
         poraui.card_header(mut v) { mut v =>
             poraui.card_title(mut v, "Add App Rule", t)
             poraui.card_description(mut v, "Match an executable name (such as slack, discord, code, or outlook).", t)
@@ -2607,7 +3187,7 @@ fn draw_modes_tab(st: AppState, mut v: ui.View<Msg>) {
     } else {
         for i in 0u64..st.cfg.app_modes.len() {
             let r = st.cfg.app_modes[i]
-            poraui.card(mut v, "mode_c_${i}", t, poraui.Card { padding: 16.0, gap: 10.0 }) { mut v =>
+            glass_card(mut v, "mode_c_${i}", st.dark_mode, t, 16.0, 10.0) { mut v =>
                 v.row("mode_r_${i}", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
                     v.col("mode_ml_${i}", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
                         v.row("mode_t_${i}", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
@@ -2659,7 +3239,7 @@ fn draw_history_tab(st: AppState, mut v: ui.View<Msg>) {
     }
 
     // Filter & Controls Card
-    poraui.card(mut v, "his_bar", t, poraui.Card { padding: 16.0, gap: 12.0 }) { mut v =>
+    glass_card(mut v, "his_bar", st.dark_mode, t, 16.0, 12.0) { mut v =>
         poraui.search_field(mut v, "fld_hs", "Search transcripts or app names...", st.history_search, t, poraui.Input { width: .Fill }) { move s =>
             Msg.SearchHistoryChanged(move s)
         }
@@ -2694,7 +3274,7 @@ fn draw_history_tab(st: AppState, mut v: ui.View<Msg>) {
     } else {
         for i in 0u64..st.history_entries.len() {
             let e = st.history_entries[i]
-            poraui.card(mut v, "he_c_${i}", t, poraui.Card { padding: 16.0, gap: 10.0 }) { mut v =>
+            glass_card(mut v, "he_c_${i}", st.dark_mode, t, 16.0, 10.0) { mut v =>
                 v.row("he_top_${i}", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
                     v.row("he_meta_${i}", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
                         poraui.chip(mut v, "he_app_${i}", e.app_name.clone(), t, poraui.Chip { color: .Default, variant: .Soft, size: .Sm })
@@ -2752,7 +3332,7 @@ fn draw_models_tab(st: AppState, mut v: ui.View<Msg>) {
     }
 
     // Engine & Storage Card
-    poraui.card(mut v, "mdl_eng", t, poraui.Card { padding: 20.0, gap: 14.0 }) { mut v =>
+    glass_card(mut v, "mdl_eng", st.dark_mode, t, 20.0, 14.0) { mut v =>
         let bk_ix: u64 = if st.cfg.backend_mode == "auto" { 0u64 } else if st.cfg.backend_mode == "vulkan" { 1u64 } else { 2u64 }
         let active_bk = if st.stt_backend.len() > 0u64 { st.stt_backend.clone() } else { "Standby" }
         setting_row(mut v, "mdl_bk", "Inference Backend", "Active runtime: ${active_bk}. Auto prefers Vulkan GPU with seamless CPU fallback.", t) { mut v =>
@@ -2774,41 +3354,22 @@ fn draw_models_tab(st: AppState, mut v: ui.View<Msg>) {
         }
     }
 
-    // Live Download Progress Card
-    if st.dl_state == hush.ffi.DL_RUNNING || st.dl_state == hush.ffi.DL_VERIFYING {
-        poraui.card(mut v, "mdl_dl", t, poraui.Card { padding: 20.0, gap: 10.0 }) { mut v =>
-            let ratio: f32 = if st.dl_total > 0u64 {
-                st.dl_received.to_f32() / st.dl_total.to_f32()
-            } else { 0.0 }
-            let phase = if st.dl_state == hush.ffi.DL_VERIFYING {
-                "Verifying SHA-256 checksum..."
-            } else {
-                "${hush.models.format_bytes(st.dl_received)} / ${hush.models.format_bytes(st.dl_total)} · ${hush.models.format_bytes(st.dl_bps)}/s"
-            }
-            v.row("dl_r", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
-                v.col("dl_l", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
-                    poraui.card_title(mut v, st.dl_model_file.clone(), t)
-                    poraui.progress_bar(
-                        mut v, "dl_pb", phase,
-                        if st.dl_state == hush.ffi.DL_VERIFYING { .None } else { .Some(ratio) },
-                        t, poraui.Progress { width: 420.0, height: 8.0, color: .Accent },
-                    )
-                }
-                poraui.button(mut v, "btn_dl_c", "Cancel", t, poraui.Button { variant: .DangerSoft, size: .Sm, icon: .Some(.X) }, Msg.CancelDownload)
-            }
-        }
-    }
-
-    // Curated <1 GB Catalog
+    // Curated <1 GB Catalog (downloads render inline inside each model's own card!)
     let cats = hush.models.catalog()
+    let any_dl_active = st.dl_state == hush.ffi.DL_RUNNING
+        || st.dl_state == hush.ffi.DL_VERIFYING
+        || st.dl_state == hush.ffi.DL_PAUSED
     for i in 0u64..cats.len() {
         let m = cats[i]
         let installed = hush.models.is_model_installed(st.local_models, m.filename)
         let is_selected = st.cfg.selected_model.lower() == m.filename.lower() && installed
         let active = (st.loaded_model_file.lower() == m.filename.lower() && st.stt_state == hush.ffi.STT_READY)
             || (is_selected && st.cfg.auto_unload_model)
+        let is_dl_this = any_dl_active && st.dl_model_file.lower() == m.filename.lower()
+        let is_dl_paused = is_dl_this && st.dl_state == hush.ffi.DL_PAUSED
+        let is_dl_verifying = is_dl_this && st.dl_state == hush.ffi.DL_VERIFYING
 
-        poraui.card(mut v, "cat_${i}", t, poraui.Card { padding: 18.0, gap: 8.0 }) { mut v =>
+        glass_card(mut v, "cat_${i}", st.dark_mode, t, 18.0, 10.0) { mut v =>
             v.row("cat_top_${i}", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 14.0 }) { mut v =>
                 v.col("cat_info_${i}", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
                     v.row("cat_t_${i}", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
@@ -2816,7 +3377,14 @@ fn draw_models_tab(st: AppState, mut v: ui.View<Msg>) {
                         if m.is_recommended {
                             poraui.chip(mut v, "cat_rec_${i}", "Recommended", t, poraui.Chip { color: .Accent, variant: .Soft, size: .Sm, icon: .Some(.Star) })
                         }
-                        if active {
+                        if is_dl_this {
+                            poraui.chip(
+                                mut v, "cat_dlst_${i}",
+                                if is_dl_verifying { "Verifying" } else if is_dl_paused { "Paused" } else { "Downloading" },
+                                t,
+                                poraui.Chip { color: if is_dl_paused { .Warning } else { .Accent }, variant: .Soft, size: .Sm, icon: .Some(if is_dl_paused { .Pause } else { .Download }) },
+                            )
+                        } else if active {
                             poraui.chip(mut v, "cat_act_${i}", if st.cfg.auto_unload_model && st.stt_state != hush.ffi.STT_READY { "Selected · Auto-Unload" } else { "Active" }, t, poraui.Chip { color: .Success, variant: .Soft, size: .Sm, icon: .Some(.Check) })
                         } else if installed {
                             poraui.chip(mut v, "cat_ins_${i}", "Installed", t, poraui.Chip { color: .Default, variant: .Soft, size: .Sm })
@@ -2825,12 +3393,99 @@ fn draw_models_tab(st: AppState, mut v: ui.View<Msg>) {
                     poraui.text(mut v, "cat_m_${i}", "${m.size_label} · ${m.wer_label} · ${m.languages_label} · ${m.license}", t, poraui.Text { muted: true, size: t.font_xs, width: .Fill })
                     poraui.text(mut v, "cat_s_${i}", m.summary, t, poraui.Text { size: t.font_sm, width: .Fill })
                 }
-                if active {
-                    poraui.button(mut v, "cat_done_${i}", if st.cfg.auto_unload_model && st.stt_state != hush.ffi.STT_READY { "Selected" } else { "Loaded" }, t, poraui.Button { variant: .Secondary, size: .Sm, disabled: true, icon: .Some(.Check) }, Msg.RescanModels)
-                } else if installed {
-                    poraui.button(mut v, "cat_use_${i}", if st.cfg.auto_unload_model { "Use Model" } else { "Load Model" }, t, poraui.Button { variant: .Primary, size: .Sm, icon: .Some(.Play) }, Msg.SelectAndLoadModel(m.filename.clone()))
+                v.row("cat_acts_${i}", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                    if is_dl_this {
+                        if !is_dl_verifying {
+                            if is_dl_paused {
+                                poraui.button(mut v, "cat_res_${i}", "Resume", t, poraui.Button { variant: .Primary, size: .Sm, icon: .Some(.Play) }, Msg.ResumeDownload)
+                            } else {
+                                poraui.button(mut v, "cat_pau_${i}", "Pause", t, poraui.Button { variant: .Outline, size: .Sm, icon: .Some(.Pause) }, Msg.PauseDownload)
+                            }
+                        }
+                        poraui.button(mut v, "cat_can_${i}", "Cancel", t, poraui.Button { variant: .DangerSoft, size: .Sm, icon: .Some(.X) }, Msg.CancelDownload)
+                    } else if active {
+                        poraui.button(mut v, "cat_done_${i}", if st.cfg.auto_unload_model && st.stt_state != hush.ffi.STT_READY { "Selected" } else { "Loaded" }, t, poraui.Button { variant: .Secondary, size: .Sm, disabled: true, icon: .Some(.Check) }, Msg.RescanModels)
+                    } else if installed {
+                        poraui.button(mut v, "cat_use_${i}", if st.cfg.auto_unload_model { "Use Model" } else { "Load Model" }, t, poraui.Button { variant: .Primary, size: .Sm, icon: .Some(.Play) }, Msg.SelectAndLoadModel(m.filename.clone()))
+                    } else {
+                        poraui.button(mut v, "cat_dl_${i}", "Download ${m.size_label}", t, poraui.Button { variant: .Outline, size: .Sm, disabled: any_dl_active, icon: .Some(.Download) }, Msg.DownloadModel(m.filename.clone()))
+                    }
+                    if installed && !is_dl_this {
+                        poraui.button(mut v, "cat_del_${i}", "Delete", t, poraui.Button { variant: .DangerSoft, size: .Sm, icon: .Some(.Trash2), icon_only: true }, Msg.DeleteModel(m.filename.clone()))
+                    }
+                }
+            }
+
+            // Inline animated download progress bar inside this model's own card
+            if is_dl_this {
+                let total_b = if st.dl_total > 0u64 { st.dl_total } else { m.size_bytes }
+                let ratio: f32 = if total_b > 0u64 {
+                    std.f32.clamp(st.dl_received.to_f32() / total_b.to_f32(), 0.0, 1.0)
+                } else { 0.0 }
+                let phase = if is_dl_verifying {
+                    "Verifying SHA-256 checksum..."
+                } else if is_dl_paused {
+                    "Paused · ${hush.models.format_bytes(st.dl_received)} / ${hush.models.format_bytes(total_b)}"
                 } else {
-                    poraui.button(mut v, "cat_dl_${i}", "Download ${m.size_label}", t, poraui.Button { variant: .Outline, size: .Sm, icon: .Some(.Download) }, Msg.DownloadModel(m.filename.clone()))
+                    "${hush.models.format_bytes(st.dl_received)} / ${hush.models.format_bytes(total_b)} · ${hush.models.format_bytes(st.dl_bps)}/s"
+                }
+                let prog_wrap_st = v.style(ui.Style {
+                    fade_enter: true,
+                    enter_dy: 6.0,
+                    animate: true,
+                    transition: .Curve(motion.SWIFT.enter),
+                })
+                v.col("cat_dl_box_${i}", ui.Box { w: .Fill, gap: 6.0, pad: ui.Insets { top: 4.0, specified: true }, style: prog_wrap_st }) { mut v =>
+                    poraui.separator(mut v, "cat_dl_sep_${i}", .Horizontal, t)
+                    poraui.progress_bar(
+                        mut v, "cat_dl_pb_${i}", phase,
+                        if is_dl_verifying { .None } else { .Some(ratio) },
+                        t, poraui.Progress { width: 560.0, height: 8.0, color: if is_dl_paused { .Warning } else { .Accent } },
+                    )
+                }
+            }
+        }
+    }
+
+    // Any extra custom GGUF models discovered in the models folder
+    let custom_models: Vec<hush.models.LocalModel> = []
+    for lm in st.local_models {
+        if lm.spec_id == "custom" {
+            custom_models.push(hush.models.LocalModel {
+                filename: lm.filename.clone(),
+                full_path: lm.full_path.clone(),
+                size_bytes: lm.size_bytes,
+                spec_id: lm.spec_id.clone(),
+                display_name: lm.display_name.clone(),
+            })
+        }
+    }
+    if custom_models.len() > 0u64 {
+        poraui.heading(mut v, "cust_hdr", "Custom Local Models", t, .H4)
+        for i in 0u64..custom_models.len() {
+            let cm = custom_models[i]
+            let is_sel = st.cfg.selected_model.lower() == cm.filename.lower()
+            let is_act = (st.loaded_model_file.lower() == cm.filename.lower() && st.stt_state == hush.ffi.STT_READY)
+                || (is_sel && st.cfg.auto_unload_model)
+            glass_card(mut v, "cust_${i}", st.dark_mode, t, 16.0, 6.0) { mut v =>
+                v.row("cust_r_${i}", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+                    v.col("cust_info_${i}", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                        v.row("cust_t_${i}", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                            poraui.card_title(mut v, cm.filename.clone(), t)
+                            if is_act {
+                                poraui.chip(mut v, "cust_act_${i}", "Active", t, poraui.Chip { color: .Success, variant: .Soft, size: .Sm, icon: .Some(.Check) })
+                            }
+                        }
+                        poraui.text(mut v, "cust_m_${i}", "${hush.models.format_bytes(cm.size_bytes)} · Custom GGUF", t, poraui.Text { muted: true, size: t.font_xs, width: .Fill })
+                    }
+                    v.row("cust_acts_${i}", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                        if is_act {
+                            poraui.button(mut v, "cust_done_${i}", "Loaded", t, poraui.Button { variant: .Secondary, size: .Sm, disabled: true, icon: .Some(.Check) }, Msg.RescanModels)
+                        } else {
+                            poraui.button(mut v, "cust_use_${i}", if st.cfg.auto_unload_model { "Use Model" } else { "Load Model" }, t, poraui.Button { variant: .Primary, size: .Sm, icon: .Some(.Play) }, Msg.SelectAndLoadModel(cm.filename.clone()))
+                        }
+                        poraui.button(mut v, "cust_del_${i}", "Delete", t, poraui.Button { variant: .DangerSoft, size: .Sm, icon: .Some(.Trash2), icon_only: true }, Msg.DeleteModel(cm.filename.clone()))
+                    }
                 }
             }
         }
@@ -2851,7 +3506,7 @@ fn draw_system_tab(st: AppState, mut v: ui.View<Msg>) {
     }
 
     // Windows Startup Card
-    poraui.card(mut v, "sys_boot", t, poraui.Card { padding: 20.0, gap: 14.0 }) { mut v =>
+    glass_card(mut v, "sys_boot", st.dark_mode, t, 20.0, 14.0) { mut v =>
         poraui.card_header(mut v) { mut v =>
             poraui.card_title(mut v, "Windows Startup", t)
             poraui.card_description(mut v, "Control how Hush launches when you sign into Windows.", t)
@@ -2867,7 +3522,7 @@ fn draw_system_tab(st: AppState, mut v: ui.View<Msg>) {
     }
 
     poraui.columns(mut v, "ab_grid", poraui.Columns { min_width: 300.0, gap: 16.0, most: 2u64 }) { mut v =>
-        poraui.card(mut v, "ab_arch", t, poraui.Card { padding: 20.0, gap: 12.0 }) { mut v =>
+        glass_card(mut v, "ab_arch", st.dark_mode, t, 20.0, 12.0) { mut v =>
             poraui.card_title(mut v, "Runtime Stack", t)
             poraui.separator(mut v, "ab_s1", .Horizontal, t)
             setting_row(mut v, "ab_r1", "Language & UI", "Blood 0.0.26 · PoraUI · Direct3D 12", t) { mut v =>
@@ -2882,7 +3537,7 @@ fn draw_system_tab(st: AppState, mut v: ui.View<Msg>) {
             }
         }
 
-        poraui.card(mut v, "ab_keys", t, poraui.Card { padding: 20.0, gap: 12.0 }) { mut v =>
+        glass_card(mut v, "ab_keys", st.dark_mode, t, 20.0, 12.0) { mut v =>
             poraui.card_title(mut v, "Shortcut Cheatsheet", t)
             poraui.separator(mut v, "ab_s2", .Horizontal, t)
             setting_row(mut v, "ab_k1", "Dictate", "Hold or double-tap hands-free", t) { mut v =>
@@ -2933,16 +3588,18 @@ fn build_search_index() -> Vec<SearchEntry> {
         SearchEntry { title: "Collapse Stutters & Repeats", desc: "Deduplicate repeated words like 'the the'.", section: "Typing & Cleanup", keywords: "stutter repeat duplicate words", tab: .Typing },
         SearchEntry { title: "Spoken Self-Corrections", desc: "Rewrite phrases after 'scratch that' or 'no sorry'.", section: "Typing & Cleanup", keywords: "scratch that correction undo rewrite", tab: .Typing },
         SearchEntry { title: "Auto-Punctuate & Capitalize", desc: "Toggle sentence capitalization and punctuation spacing.", section: "Typing & Cleanup", keywords: "punctuate capitalize auto sentence formatting", tab: .Typing },
+        SearchEntry { title: "Convert Spoken Punctuation", desc: "Turn spoken words like slash, question mark, underscore, or new line into symbols.", section: "Typing & Cleanup", keywords: "spoken punctuation slash backslash comma period question exclamation underscore colon semicolon newline symbol", tab: .Typing },
         SearchEntry { title: "Format Spoken Lists & Quotes", desc: "Convert spoken list numbers and open/close quotes.", section: "Typing & Cleanup", keywords: "lists quotes asterisks formatting", tab: .Typing },
 
         SearchEntry { title: "Floating Pill Position", desc: "Dock the floating Liquid Glass capsule at Bottom, Top, or Hidden.", section: "Overlay & Look", keywords: "pill overlay hud floating position top bottom hidden dock", tab: .Overlay },
+        SearchEntry { title: "Live Text Preview Pill", desc: "Expand the pill into a Hex-style live text bar while dictating.", section: "Overlay & Look", keywords: "live text preview hex streaming pill expand grow waveform", tab: .Overlay },
         SearchEntry { title: "Blood Pulse & HUD Scopes", desc: "Pick from Blood Pulse, Pearl Wave, Ember Glow, Ghost Matrix, Silk Braid, or Horizon Line.", section: "Overlay & Look", keywords: "blood pulse waveform oscilloscope scope liquid glass visualizer", tab: .Overlay },
-        SearchEntry { title: "Window Appearance (Dark / Light)", desc: "Switch between Obsidian Blood Red dark mode and Gallery light mode.", section: "Overlay & Look", keywords: "theme dark light mode appearance color", tab: .Overlay },
+        SearchEntry { title: "Window Appearance (Dark / Light)", desc: "Switch between Obsidian Blood Red dark mode and Gallery light mode.", section: "Overlay & Look", keywords: "theme dark light mode appearance color liquid glass", tab: .Overlay },
 
         SearchEntry { title: "Custom Vocabulary & Snippets", desc: "Add custom terms, spoken replacements, or voice snippets.", section: "Vocabulary", keywords: "vocabulary terms dictionary replacements snippets", tab: .Vocabulary },
         SearchEntry { title: "Per-App Rules", desc: "Override cleanup or auto-submit behavior for specific Windows apps.", section: "App Rules", keywords: "modes app rules per-app slack code terminal window", tab: .Modes },
 
-        SearchEntry { title: "Speech Models & Downloads", desc: "Manage local GGUF models, Cohere Nano, Parakeet, Nemotron, or Fluid Speech.", section: "Models", keywords: "model gguf download cohere parakeet nemotron fluid directory folder", tab: .Models },
+        SearchEntry { title: "Speech Models & Downloads", desc: "Download, load, or delete local GGUF models (Cohere Nano, Parakeet, Nemotron, Fluid Speech).", section: "Models", keywords: "model gguf download delete remove uninstall cohere parakeet nemotron fluid directory folder", tab: .Models },
         SearchEntry { title: "Auto-Unload Model After Transcription", desc: "Free GPU/RAM immediately once dictation completes and reload on demand.", section: "Models", keywords: "unload memory ram vram gpu free instant auto", tab: .Models },
         SearchEntry { title: "Inference Backend (Vulkan / CPU)", desc: "Choose Auto, Vulkan GPU acceleration, or CPU fallback.", section: "Models", keywords: "vulkan gpu cpu backend acceleration inference", tab: .Models },
         SearchEntry { title: "Silero VAD Silence Trimming", desc: "Trim silence before decoding for faster results and zero hallucinations.", section: "Models", keywords: "vad silero silence trimming hallucination", tab: .Models },
@@ -2995,7 +3652,7 @@ fn draw_search_results(st: AppState, mut v: ui.View<Msg>) {
             surface: .Default,
         }) { _ => () }
     } else {
-        poraui.card(mut v, "srch_list", t, poraui.Card { padding: 16.0, gap: 10.0 }) { mut v =>
+        glass_card(mut v, "srch_list", st.dark_mode, t, 16.0, 10.0) { mut v =>
             for i in 0u64..hits.len() {
                 if i > 0u64 { poraui.separator(mut v, "srch_s_${i}", .Horizontal, t) }
                 let e = hits[i]
@@ -3017,8 +3674,8 @@ fn draw_search_results(st: AppState, mut v: ui.View<Msg>) {
     }
 }
 
-// Left-aligned PoraUI sidebar navigation item (tight icon + label + subtle crimson indicator)
-fn sidebar_nav_item(
+// Transparent rail row used inside the fluid Liquid Glass sidebar stack (hover/active lenses glide behind it!)
+fn sidebar_rail_row(
     mut v: ui.View<Msg>,
     key: str,
     label: str,
@@ -3027,23 +3684,20 @@ fn sidebar_nav_item(
     t: poraui.theme.Theme,
     move press: Msg,
 ) {
-    let rest_bg = if active { poraui.ink(t.default) } else { ui.Color.clear() }
-    let hov_bg = poraui.ink(t.hover(.Default))
-    let prs_bg = poraui.ink(t.pressed(.Default))
-    let radius = t.corner(.Lg)
+    let clear = ui.Color.clear()
+    let hov_bg = if active { clear } else if t.is_dark() { ui.Color.srgb(255u8, 255u8, 255u8, 0.05) } else { ui.Color.srgb(15u8, 23u8, 42u8, 0.04) }
+    let prs_bg = ui.Color.srgb(225u8, 29u8, 72u8, 0.10)
     let btn_st = v.style(ui.Style {
-        bg: .Some(rest_bg),
+        bg: .Some(clear),
         hover_bg: .Some(hov_bg),
         pressed_bg: .Some(prs_bg),
-        color: .Some(ui.Color.clear()),
-        radius,
+        color: .Some(clear),
+        radius: 10.0,
+        squircle: true,
+        transition: .Curve(motion.SWIFT.enter),
         pad: ui.Insets.all(0.0),
     })
     let icon_tint = if active { t.accent } else { t.muted }
-    let bar_st = v.style(ui.Style {
-        bg: .Some(poraui.ink(t.accent)),
-        corners: .Capsule,
-    })
 
     v.stack(key, ui.Box { w: .Fill, h: .Fixed(35.0) }) { mut v =>
         v.button_box("act", label, .Fill, .Fixed(35.0), btn_st, move press)
@@ -3059,11 +3713,47 @@ fn sidebar_nav_item(
                 muted: !active,
             })
         }
-        if active {
-            v.row("ind", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Start, pad: ui.Insets { left: 2.0, specified: true } }) { mut v =>
-                v.decorative()
-                v.rect("bar", ui.Box { w: .Fixed(3.0), h: .Fixed(16.0), style: bar_st })
-            }
+    }
+}
+
+// Standalone Liquid Glass sidebar action button (e.g. Theme toggle)
+fn sidebar_nav_item(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    icon: poraui.theme.IconName,
+    active: bool,
+    dark_mode: bool,
+    t: poraui.theme.Theme,
+    move press: Msg,
+) {
+    let hov_bg = if dark_mode { ui.Color.srgb(255u8, 255u8, 255u8, 0.08) } else { ui.Color.srgb(15u8, 23u8, 42u8, 0.06) }
+    let prs_bg = if dark_mode { ui.Color.srgb(255u8, 255u8, 255u8, 0.13) } else { ui.Color.srgb(15u8, 23u8, 42u8, 0.10) }
+    let btn_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(hov_bg),
+        pressed_bg: .Some(prs_bg),
+        color: .Some(ui.Color.clear()),
+        radius: 10.0,
+        squircle: true,
+        transition: .Curve(motion.SWIFT.enter),
+        pad: ui.Insets.all(0.0),
+    })
+    let icon_tint = if active { t.accent } else { t.muted }
+
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed(35.0) }) { mut v =>
+        v.button_box("act", label, .Fill, .Fixed(35.0), btn_st, move press)
+        v.row("cnt", ui.Box {
+            w: .Fill, h: .Fill, align: .Center, justify: .Start, gap: 10.0,
+            pad: ui.Insets { left: 12.0, right: 10.0, specified: true },
+        }) { mut v =>
+            v.decorative()
+            poraui.pora_icon(mut v, "ico", icon, 16.0, icon_tint, "")
+            poraui.text(mut v, "lbl", label, t, poraui.Text {
+                size: t.font_sm,
+                face: if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM },
+                muted: !active,
+            })
         }
     }
 }
@@ -3083,7 +3773,9 @@ fn draw_window_controls(st: AppState, mut v: ui.View<Msg>) {
         hover_bg: .Some(btn_hov),
         pressed_bg: .Some(btn_prs),
         color: .Some(ui.Color.clear()),
-        radius: 6.0,
+        radius: 7.0,
+        squircle: true,
+        transition: .Curve(motion.SWIFT.enter),
         pad: ui.Insets.all(0.0),
     })
     let close_st = v.style(ui.Style {
@@ -3091,7 +3783,9 @@ fn draw_window_controls(st: AppState, mut v: ui.View<Msg>) {
         hover_bg: .Some(close_hov),
         pressed_bg: .Some(close_prs),
         color: .Some(ui.Color.clear()),
-        radius: 6.0,
+        radius: 7.0,
+        squircle: true,
+        transition: .Curve(motion.SWIFT.enter),
         pad: ui.Insets.all(0.0),
     })
     let is_max = st.is_maximized
@@ -3205,12 +3899,18 @@ fn draw_onboarding(st: AppState, mut v: ui.View<Msg>) {
             poraui.separator(mut v, "ob_top_div", .Horizontal, t)
 
             // Centered Onboarding Content Scroll
+            let step_enter_st = v.style(ui.Style {
+                fade_enter: true,
+                enter_dy: 10.0,
+                animate: true,
+                transition: .Curve(motion.SWIFT.enter),
+            })
             v.scroll("ob_scroll", ui.Box {
                 w: .Fill, h: .Fill,
                 pad: ui.Insets { left: 32.0, top: 32.0, right: 32.0, bottom: 28.0, specified: true },
             }) { mut v =>
                 v.row("ob_center_r", ui.Box { w: .Fill, justify: .Center }) { mut v =>
-                    v.col("ob_card_wrap", ui.Box { w: .Fixed(680.0), gap: 18.0 }) { mut v =>
+                    v.col("ob_step_${st.onboard_step}", ui.Box { w: .Fixed(680.0), gap: 18.0, style: step_enter_st }) { mut v =>
                     if st.onboard_step == 0 {
                         // STEP 1: Welcome & Shortcut
                         v.row("ob_hero", ui.Box { w: .Fill, align: .Center, gap: 14.0 }) { mut v =>
@@ -3225,7 +3925,7 @@ fn draw_onboarding(st: AppState, mut v: ui.View<Msg>) {
                             }
                         }
 
-                        poraui.card(mut v, "ob_c1", t, poraui.Card { padding: 20.0, gap: 14.0 }) { mut v =>
+                        glass_card(mut v, "ob_c1", st.dark_mode, t, 20.0, 14.0) { mut v =>
                             setting_row(mut v, "ob_hk", "Transcribe Shortcut", "Press a preset below or record your own global hotkey.", t) { mut v =>
                                 let chord = if st.capturing_target == 0 { st.capture_preview.clone() } else { format_shortcut(st.cfg.transcribe_shortcut) }
                                 poraui.kbd(mut v, "ob_kbd", chord, t)
@@ -3261,6 +3961,7 @@ fn draw_onboarding(st: AppState, mut v: ui.View<Msg>) {
                             setting_row(mut v, "ob_lang", "Spoken Language", "Auto-detect or lock to a specific language.", t) { mut v =>
                                 poraui.select(mut v, "ob_sel_l", "Spoken Language", st.lang_picker, t, poraui.Picker {
                                     width: 248.0, menu_width: 268.0, rows: 6u64, row_height: 36.0,
+                                    placement: .TopStart, detached_menu: true,
                                 }) { move ev => Msg.LangPicker(move ev) }
                             }
                         }
@@ -3273,11 +3974,12 @@ fn draw_onboarding(st: AppState, mut v: ui.View<Msg>) {
                             poraui.text(mut v, "ob_sub2", "Pick your microphone, feedback cue, and memory behavior.", t, poraui.Text { muted: true, size: t.font_sm, width: .Fill })
                         }
 
-                        poraui.card(mut v, "ob_c2", t, poraui.Card { padding: 20.0, gap: 14.0 }) { mut v =>
+                        glass_card(mut v, "ob_c2", st.dark_mode, t, 20.0, 14.0) { mut v =>
                             v.col("ob_mic_c", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
                                 poraui.card_title(mut v, "Microphone Input", t)
                                 poraui.select(mut v, "ob_sel_m", "System Default", st.mic_picker, t, poraui.Picker {
                                     width: std.f32.min(ob_mic_w, 460.0), menu_width: std.f32.min(ob_mic_mw, 500.0), rows: ob_mic_rows, row_height: 38.0,
+                                    placement: .BottomStart, detached_menu: true,
                                 }) { move ev => Msg.MicPicker(move ev) }
                             }
 
@@ -3285,6 +3987,7 @@ fn draw_onboarding(st: AppState, mut v: ui.View<Msg>) {
                             setting_row(mut v, "ob_snd", "Feedback Sound", "Gentle acoustic cue when listening begins and stops.", t) { mut v =>
                                 poraui.select(mut v, "ob_sel_s", "Feedback Sound", st.sound_picker, t, poraui.Picker {
                                     width: 210.0, menu_width: 236.0, rows: 6u64, row_height: 36.0,
+                                    placement: .BottomStart, detached_menu: true,
                                 }) { move ev => Msg.SoundPicker(move ev) }
                             }
 
@@ -3311,7 +4014,7 @@ fn draw_onboarding(st: AppState, mut v: ui.View<Msg>) {
                             let selected = st.onboard_model.lower() == m.filename.lower()
                             let installed = hush.models.is_model_installed(st.local_models, m.filename)
 
-                            poraui.card(mut v, "ob_mcard_${i}", t, poraui.Card { padding: 16.0, gap: 6.0 }) { mut v =>
+                            glass_card(mut v, "ob_mcard_${i}", st.dark_mode, t, 16.0, 6.0) { mut v =>
                                 v.row("ob_mc_r_${i}", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
                                     v.col("ob_mc_i_${i}", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
                                         v.row("ob_mc_t_${i}", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
@@ -3370,11 +4073,12 @@ fn draw_onboarding(st: AppState, mut v: ui.View<Msg>) {
             }
         }
 
+        draw_detached_pickers(st, mut v)
         poraui.toast_region(mut v, "ob_toasts", st.toasts, t) { k => Msg.DismissToast(k.clone()) }
     }
 }
 
-// ---- Main Window Renderer (Frameless Custom Titlebar + PoraUI Studio Layout + Global Search) ----
+// ---- Main Window Renderer (Solid Studio Surfaces + Fluid Liquid Glass Controls + Detached Root Popups) ----
 
 fn draw_main(st: AppState, mut v: ui.View<Msg>) {
     if st.show_onboarding {
@@ -3387,7 +4091,7 @@ fn draw_main(st: AppState, mut v: ui.View<Msg>) {
 
     v.stack("main_stack", ui.Box { w: .Fill, h: .Fill, style: root_bg }) { mut v =>
         v.row("main_root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            // Left Sidebar Surface (reaches y=0 seamlessly with draggable top 38px brand lockup)
+            // Solid Left Sidebar Surface (reaches y=0 seamlessly with draggable top 38px brand lockup)
             poraui.surface(mut v, "sidebar", t, .Default, ui.Box {
                 w: .Fixed(228.0), h: .Fill, gap: 3.0,
                 pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 14.0, specified: true },
@@ -3395,10 +4099,11 @@ fn draw_main(st: AppState, mut v: ui.View<Msg>) {
             }) { mut v =>
                 // Brand Lockup aligned inside the 38px draggable titlebar band
                 let icon_box_st = v.style(ui.Style {
-                    bg: .Some(ui.Color.srgb(20u8, 20u8, 22u8, 1.0)),
-                    border: .Some(ui.Color.srgb(45u8, 45u8, 50u8, 1.0)),
+                    bg: .Some(ui.Color.srgb(20u8, 20u8, 24u8, 1.0)),
+                    border: .Some(ui.Color.srgb(45u8, 45u8, 52u8, 1.0)),
                     border_w: 1.0,
                     radius: 8.0,
+                    squircle: true,
                 })
                 v.row("brand_row", ui.Box { w: .Fill, h: .Fixed(36.0), align: .Center, gap: 9.0, pad: ui.Insets { left: 4.0, bottom: 4.0, specified: true } }) { mut v =>
                     v.col("brand_ico_box", ui.Box { w: .Fixed(26.0), h: .Fixed(26.0), align: .Center, justify: .Center, style: icon_box_st }) { mut v =>
@@ -3417,28 +4122,82 @@ fn draw_main(st: AppState, mut v: ui.View<Msg>) {
                 v.spacer("nav_gap", .Hug, .Fixed(6.0))
 
                 let searching = st.search_settings.trim().len() > 0u64
+                let active_idx: f32 = match st.tab {
+                    .Dictation  => 0.0
+                    .Audio      => 1.0
+                    .Typing     => 2.0
+                    .Overlay    => 3.0
+                    .Vocabulary => 4.0
+                    .Modes      => 5.0
+                    .Models     => 6.0
+                    .History    => 7.0
+                    .System     => 8.0
+                }
+                let nav_stride: f32 = 38.0
+                let act_target_y: f32 = active_idx * nav_stride
 
-                sidebar_nav_item(mut v, "nav_dic", "Dictation", .Mic, !searching && st.tab == .Dictation, t, Msg.JumpToTab(.Dictation))
-                sidebar_nav_item(mut v, "nav_aud", "Audio & Sounds", .Volume2, !searching && st.tab == .Audio, t, Msg.JumpToTab(.Audio))
-                sidebar_nav_item(mut v, "nav_typ", "Typing & Cleanup", .WandSparkles, !searching && st.tab == .Typing, t, Msg.JumpToTab(.Typing))
-                sidebar_nav_item(mut v, "nav_ovr", "Overlay & Look", .Sparkles, !searching && st.tab == .Overlay, t, Msg.JumpToTab(.Overlay))
-                sidebar_nav_item(mut v, "nav_voc", "Vocabulary", .BookOpen, !searching && st.tab == .Vocabulary, t, Msg.JumpToTab(.Vocabulary))
-                sidebar_nav_item(mut v, "nav_mod", "App Rules", .Layers, !searching && st.tab == .Modes, t, Msg.JumpToTab(.Modes))
-                sidebar_nav_item(mut v, "nav_mdl", "Models", .Cpu, !searching && st.tab == .Models, t, Msg.JumpToTab(.Models))
-                sidebar_nav_item(mut v, "nav_his", "History", .History, !searching && st.tab == .History, t, Msg.JumpToTab(.History))
-                sidebar_nav_item(mut v, "nav_sys", "System", .Settings, !searching && st.tab == .System, t, Msg.JumpToTab(.System))
+                // Fluid Liquid Glass Sidebar Rail (gliding active selection lens!)
+                v.stack("nav_rail", ui.Box { w: .Fill, h: .Fixed(9.0 * 35.0 + 8.0 * 3.0) }) { mut v =>
+                    let act_y = v.spring("nav_act_y", act_target_y, motion.SWIFT)
+                    let act_vis = poraui.core.unit(v.spring("nav_act_v", if !searching { 1.0 } else { 0.0 }, motion.SWIFT))
+                    let act_swell = 1.0 + std.f32.min(0.045, (act_y - act_target_y).abs() * 0.0012)
+
+                    // 1. Fluid Active Liquid Glass Lens + Gliding Crimson Accent Bar
+                    if act_vis > 0.01 {
+                        let act_rim = ui.GlassRim {
+                            width: 1.15, glow_spread: 5.5,
+                            glow: if st.dark_mode { 0.14 } else { 0.09 },
+                            prism: 0.56, sheen: 0.88, corner: 0.70,
+                            wash: if st.dark_mode { 0.06 } else { 0.14 },
+                        }
+                        let act_lens_st = v.style(ui.Style {
+                            bg: .Some(if st.dark_mode { ui.Color.srgb(225u8, 29u8, 72u8, 0.18) } else { ui.Color.srgb(225u8, 29u8, 72u8, 0.12) }),
+                            border: .Some(if st.dark_mode { ui.Color.srgb(251u8, 113u8, 133u8, 0.36) } else { ui.Color.srgb(225u8, 29u8, 72u8, 0.30) }),
+                            border_w: 1.0, radius: 10.0, squircle: true, glass: .Pill,
+                            frost: 0.36, opacity: act_vis, scale: act_swell,
+                            shadow_blur: 10.0, shadow_dy: 2.0, shadow_alpha: if st.dark_mode { 0.28 } else { 0.09 },
+                            glass_rim: .Some(act_rim),
+                        })
+                        let bar_st = v.style(ui.Style {
+                            bg: .Some(poraui.ink(t.accent)),
+                            corners: .Capsule,
+                            opacity: act_vis,
+                        })
+                        v.col("nav_act_layer", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { top: std.f32.max(0.0, act_y), specified: true } }) { mut v =>
+                            v.decorative()
+                            v.stack("nav_act_pill", ui.Box { w: .Fill, h: .Fixed(35.0), style: act_lens_st }) { mut v =>
+                                v.row("nav_act_bar_r", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Start, pad: ui.Insets { left: 2.0, specified: true } }) { mut v =>
+                                    v.rect("bar", ui.Box { w: .Fixed(3.0), h: .Fixed(16.0), style: bar_st })
+                                }
+                            }
+                        }
+                    }
+
+                    // 3. Interactive Sidebar Rows sitting cleanly over the gliding Liquid Glass lenses
+                    v.col("rail_items", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                        sidebar_rail_row(mut v, "nav_dic", "Dictation", .Mic, !searching && st.tab == .Dictation, t, Msg.JumpToTab(.Dictation))
+                        sidebar_rail_row(mut v, "nav_aud", "Audio & Sounds", .Volume2, !searching && st.tab == .Audio, t, Msg.JumpToTab(.Audio))
+                        sidebar_rail_row(mut v, "nav_typ", "Typing & Cleanup", .WandSparkles, !searching && st.tab == .Typing, t, Msg.JumpToTab(.Typing))
+                        sidebar_rail_row(mut v, "nav_ovr", "Overlay & Look", .Sparkles, !searching && st.tab == .Overlay, t, Msg.JumpToTab(.Overlay))
+                        sidebar_rail_row(mut v, "nav_voc", "Vocabulary", .BookOpen, !searching && st.tab == .Vocabulary, t, Msg.JumpToTab(.Vocabulary))
+                        sidebar_rail_row(mut v, "nav_mod", "App Rules", .Layers, !searching && st.tab == .Modes, t, Msg.JumpToTab(.Modes))
+                        sidebar_rail_row(mut v, "nav_mdl", "Models", .Cpu, !searching && st.tab == .Models, t, Msg.JumpToTab(.Models))
+                        sidebar_rail_row(mut v, "nav_his", "History", .History, !searching && st.tab == .History, t, Msg.JumpToTab(.History))
+                        sidebar_rail_row(mut v, "nav_sys", "System", .Settings, !searching && st.tab == .System, t, Msg.JumpToTab(.System))
+                    }
+                }
 
                 v.spacer("side_sp", .Hug, .Fill)
                 poraui.separator(mut v, "side_sep", .Horizontal, t)
                 v.spacer("side_sp2", .Hug, .Fixed(4.0))
 
                 // Engine / Background Download Footer Dock
-                let is_dl = st.dl_state == hush.ffi.DL_RUNNING || st.dl_state == hush.ffi.DL_VERIFYING
+                let is_dl = st.dl_state == hush.ffi.DL_RUNNING || st.dl_state == hush.ffi.DL_VERIFYING || st.dl_state == hush.ffi.DL_PAUSED
                 let has_m = find_selected_model_path(st) is .Some(_)
                 let is_auto_standby = st.stt_state == hush.ffi.STT_IDLE && st.cfg.auto_unload_model && has_m
 
                 let eng_color: poraui.core.Color = if is_dl {
-                    .Accent
+                    if st.dl_state == hush.ffi.DL_PAUSED { .Warning } else { .Accent }
                 } else if st.stt_state == hush.ffi.STT_READY {
                     if st.stt_is_gpu { .Success } else { .Warning }
                 } else if is_auto_standby {
@@ -3449,7 +4208,7 @@ fn draw_main(st: AppState, mut v: ui.View<Msg>) {
                     .Danger
                 }
                 let eng_label = if is_dl {
-                    if st.dl_state == hush.ffi.DL_VERIFYING { "Verifying..." } else { "Downloading..." }
+                    if st.dl_state == hush.ffi.DL_VERIFYING { "Verifying..." } else if st.dl_state == hush.ffi.DL_PAUSED { "Paused" } else { "Downloading..." }
                 } else if st.stt_state == hush.ffi.STT_READY {
                     "${st.stt_backend}"
                 } else if is_auto_standby {
@@ -3463,13 +4222,13 @@ fn draw_main(st: AppState, mut v: ui.View<Msg>) {
                     v.row("side_st_r", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
                         poraui.chip(mut v, "side_eng", eng_label, t, poraui.Chip {
                             color: eng_color, variant: .Soft, size: .Sm,
-                            icon: .Some(if is_dl { .Download } else if st.stt_is_gpu || is_auto_standby { .Zap } else { .Cpu }),
+                            icon: .Some(if is_dl { if st.dl_state == hush.ffi.DL_PAUSED { .Pause } else { .Download } } else if st.stt_is_gpu || is_auto_standby { .Zap } else { .Cpu }),
                         })
                     }
                     if is_dl {
                         let ratio: f32 = if st.dl_total > 0u64 { st.dl_received.to_f32() / st.dl_total.to_f32() } else { 0.0 }
                         poraui.progress_bar(mut v, "side_dl_pb", "", if st.dl_state == hush.ffi.DL_VERIFYING { .None } else { .Some(ratio) }, t, poraui.Progress {
-                            width: 190.0, height: 5.0, color: .Accent,
+                            width: 190.0, height: 5.0, color: if st.dl_state == hush.ffi.DL_PAUSED { .Warning } else { .Accent },
                         })
                         poraui.text(mut v, "side_dl_n", short_model_name(st.dl_model_file), t, poraui.Text { muted: true, size: t.font_xs, width: .Fill })
                     } else if st.loaded_model_file.len() > 0u64 {
@@ -3480,43 +4239,70 @@ fn draw_main(st: AppState, mut v: ui.View<Msg>) {
                 sidebar_nav_item(
                     mut v, "btn_theme",
                     if st.dark_mode { "Light mode" } else { "Dark mode" },
-                    .SunMoon, false, t, Msg.ToggleTheme,
+                    .SunMoon, false, st.dark_mode, t, Msg.ToggleTheme,
                 )
             }
 
             poraui.separator(mut v, "rail_div", .Vertical, t)
 
-            // Right Workspace: Custom Frameless 38px Titlebar + Scrollable Settings Area
+            // Right Workspace: Custom Frameless 38px Titlebar + Scrollable Animated Settings Area
             v.col("workspace_col", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                 v.row("main_tb", ui.Box { w: .Fill, h: .Fixed(38.0), align: .Center, justify: .End }) { mut v =>
                     draw_window_controls(st, mut v)
                 }
+
+                let page_key = if st.search_settings.trim().len() > 0u64 {
+                    "pg_search"
+                } else {
+                    match st.tab {
+                        .Dictation  => "pg_dic"
+                        .Audio      => "pg_aud"
+                        .Typing     => "pg_typ"
+                        .Overlay    => "pg_ovr"
+                        .Vocabulary => "pg_voc"
+                        .Modes      => "pg_mod"
+                        .Models     => "pg_mdl"
+                        .History    => "pg_his"
+                        .System     => "pg_sys"
+                    }
+                }
+                let page_anim_st = v.style(ui.Style {
+                    fade_enter: true,
+                    enter_dy: 10.0,
+                    animate: true,
+                    transition: .Curve(motion.SWIFT.enter),
+                })
 
                 v.scroll("content_scroll", ui.Box {
                     w: .Fill, h: .Fill,
                     pad: ui.Insets { left: 28.0, top: 4.0, right: 28.0, bottom: 32.0, specified: true },
                     gap: 18.0,
                 }) { mut v =>
-                    if st.search_settings.trim().len() > 0u64 {
-                        draw_search_results(st, mut v)
-                    } else {
-                        match st.tab {
-                            .Dictation  => draw_dictation_tab(st, mut v)
-                            .Audio      => draw_audio_tab(st, mut v)
-                            .Typing     => draw_typing_tab(st, mut v)
-                            .Overlay    => draw_overlay_tab(st, mut v)
-                            .Vocabulary => draw_vocabulary_tab(st, mut v)
-                            .Modes      => draw_modes_tab(st, mut v)
-                            .Models     => draw_models_tab(st, mut v)
-                            .History    => draw_history_tab(st, mut v)
-                            .System     => draw_system_tab(st, mut v)
+                    v.col(page_key, ui.Box { w: .Fill, gap: 18.0, style: page_anim_st }) { mut v =>
+                        if st.search_settings.trim().len() > 0u64 {
+                            draw_search_results(st, mut v)
+                        } else {
+                            match st.tab {
+                                .Dictation  => draw_dictation_tab(st, mut v)
+                                .Audio      => draw_audio_tab(st, mut v)
+                                .Typing     => draw_typing_tab(st, mut v)
+                                .Overlay    => draw_overlay_tab(st, mut v)
+                                .Vocabulary => draw_vocabulary_tab(st, mut v)
+                                .Modes      => draw_modes_tab(st, mut v)
+                                .Models     => draw_models_tab(st, mut v)
+                                .History    => draw_history_tab(st, mut v)
+                                .System     => draw_system_tab(st, mut v)
+                            }
                         }
                     }
                 }
             }
         }
 
-        // Floating PoraUI Toast Stack (always last in root stack)
+        // Detached Collision-Aware Liquid Glass Dropdown Menus (always above scroll/cards!)
+        draw_detached_pickers(st, mut v)
+
+        // Floating Liquid Glass Toast Stack (always last in root stack)
         poraui.toast_region(mut v, "toasts", st.toasts, t) { k => Msg.DismissToast(k.clone()) }
     }
 }

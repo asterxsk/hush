@@ -334,6 +334,10 @@ static void* alsa_cap_thread(void* arg) {
     return NULL;
 }
 
+void hush_audio_warmup(const char* preferred_name, int32_t avoid_bluetooth) {
+    (void)preferred_name; (void)avoid_bluetooth;
+}
+
 int32_t hush_audio_start_capture(const char* preferred_name, int32_t avoid_bluetooth, int32_t other_audio_mode) {
     (void)avoid_bluetooth; (void)other_audio_mode;
     if (g_capturing) hush_audio_stop_capture();
@@ -547,6 +551,11 @@ int32_t hush_sys_open_path(const char* utf8_path) {
     return pid > 0 ? 1 : 0;
 }
 
+int32_t hush_sys_delete_file(const char* utf8_path) {
+    if (!utf8_path || !utf8_path[0]) return 0;
+    return unlink(utf8_path) == 0 ? 1 : 0;
+}
+
 int32_t hush_sys_pick_audio_file(char* out_buf, uint64_t out_cap) {
     if (!out_buf || out_cap == 0) return 0;
     out_buf[0] = '\0';
@@ -732,6 +741,7 @@ int32_t hush_sys_download_start(const char* url, const char* dest_path, const ch
     return 0;
 }
 
+void hush_sys_download_pause(void) { g_dl_cancel = 1; }
 void hush_sys_download_cancel(void) { g_dl_cancel = 1; }
 
 int32_t hush_sys_download_poll(uint64_t* out_received, uint64_t* out_total, uint64_t* out_bps, char* out_err, uint64_t err_cap) {

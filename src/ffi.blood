@@ -31,6 +31,7 @@ pub const DL_RUNNING: i32   = 1
 pub const DL_VERIFYING: i32 = 2
 pub const DL_DONE: i32      = 3
 pub const DL_ERROR: i32     = 4
+pub const DL_PAUSED: i32    = 5
 
 pub extern service HushNative {
     // Hotkey engine
@@ -48,6 +49,7 @@ pub extern service HushNative {
     fn hush_audio_device_count() -> i32 = "hush_audio_device_count"
     fn hush_audio_device_name(idx: i32, mut out_buf: [u8]) -> i32 = "hush_audio_device_name"
     fn hush_audio_device_flags(idx: i32) -> i32 = "hush_audio_device_flags"
+    fn hush_audio_warmup(preferred_name: std.ffi.CStr, avoid_bluetooth: i32) = "hush_audio_warmup"
     fn hush_audio_start_capture(preferred_name: std.ffi.CStr, avoid_bluetooth: i32, other_audio_mode: i32) -> i32 = "hush_audio_start_capture"
     fn hush_audio_stop_capture() -> i32 = "hush_audio_stop_capture"
     fn hush_audio_is_capturing() -> i32 = "hush_audio_is_capturing"
@@ -69,6 +71,11 @@ pub extern service HushNative {
     fn hush_stt_get_backend(mut out_buf: [u8]) -> i32 = "hush_stt_get_backend"
     fn hush_stt_get_arch(mut out_buf: [u8]) -> i32 = "hush_stt_get_arch"
     fn hush_stt_is_gpu() -> i32 = "hush_stt_is_gpu"
+    fn hush_stt_supports_streaming() -> i32 = "hush_stt_supports_streaming"
+    fn hush_stt_live_start(language: std.ffi.CStr, vocab_lines: std.ffi.CStr, style: i32, allow_offline_preview: i32) -> i32 = "hush_stt_live_start"
+    fn hush_stt_live_poll_text(mut out_buf: [u8]) -> i32 = "hush_stt_live_poll_text"
+    fn hush_stt_live_finish() -> i32 = "hush_stt_live_finish"
+    fn hush_stt_live_cancel() = "hush_stt_live_cancel"
     fn hush_stt_get_result(
         mut out_text: [u8],
         mut out_raw: [u8],
@@ -99,6 +106,7 @@ pub extern service HushNative {
     ) -> i32 = "hush_sys_deliver_text"
     fn hush_sys_set_autostart(enabled: i32, start_hidden: i32) -> i32 = "hush_sys_set_autostart"
     fn hush_sys_open_path(utf8_path: std.ffi.CStr) -> i32 = "hush_sys_open_path"
+    fn hush_sys_delete_file(utf8_path: std.ffi.CStr) -> i32 = "hush_sys_delete_file"
     fn hush_sys_pick_audio_file(mut out_buf: [u8]) -> i32 = "hush_sys_pick_audio_file"
     fn hush_sys_scan_gguf_dir(dir_path: std.ffi.CStr, mut out_buf: [u8]) -> i32 = "hush_sys_scan_gguf_dir"
 
@@ -108,6 +116,7 @@ pub extern service HushNative {
     fn hush_sys_tray_shutdown() = "hush_sys_tray_shutdown"
 
     fn hush_sys_download_start(url: std.ffi.CStr, dest_path: std.ffi.CStr, expected_sha256: std.ffi.CStr) -> i32 = "hush_sys_download_start"
+    fn hush_sys_download_pause() = "hush_sys_download_pause"
     fn hush_sys_download_cancel() = "hush_sys_download_cancel"
     fn hush_sys_download_poll(
         mut out_received: u64, mut out_total: u64, mut out_bps: u64,
@@ -275,6 +284,17 @@ pub fn audio_list_devices() -> Vec<MicDevice> needs { HushNative } {
     out
 }
 
+pub fn audio_warmup(preferred_name: str, avoid_bluetooth: bool) needs { HushNative } {
+    provide { std.mem.Arena } {
+        try {
+            HushNative.hush_audio_warmup(
+                to_cstr(preferred_name)?,
+                if avoid_bluetooth { 1 } else { 0 },
+            )
+        } catch { _ => {} }
+    }
+}
+
 pub fn audio_start_capture(preferred_name: str, avoid_bluetooth: bool, other_audio_mode: i32) -> bool needs { HushNative } {
     provide { std.mem.Arena } {
         try {
@@ -392,6 +412,37 @@ pub fn stt_get_arch() -> str needs { HushNative } {
 
 pub fn stt_is_gpu() -> bool needs { HushNative } {
     HushNative.hush_stt_is_gpu() != 0
+}
+
+pub fn stt_supports_streaming() -> bool needs { HushNative } {
+    HushNative.hush_stt_supports_streaming() != 0
+}
+
+pub fn stt_live_start(language: str, vocab_lines: str, style: i32, allow_offline_preview: bool) -> bool needs { HushNative } {
+    provide { std.mem.Arena } {
+        try {
+            HushNative.hush_stt_live_start(
+                to_cstr(language)?,
+                to_cstr(vocab_lines)?,
+                style,
+                if allow_offline_preview { 1 } else { 0 },
+            ) != 0
+        } catch { _ => false }
+    }
+}
+
+pub fn stt_live_poll_text() -> str needs { HushNative } {
+    let buf = zero_bytes(4096u64)
+    let n = HushNative.hush_stt_live_poll_text(mut buf)
+    if n <= 0 { "" } else { cstr_buf_to_str(buf) }
+}
+
+pub fn stt_live_finish() -> bool needs { HushNative } {
+    HushNative.hush_stt_live_finish() != 0
+}
+
+pub fn stt_live_cancel() needs { HushNative } {
+    HushNative.hush_stt_live_cancel()
 }
 
 pub fn stt_get_result() -> SttResult needs { HushNative } {
@@ -526,6 +577,14 @@ pub fn sys_open_path(path: str) -> bool needs { HushNative } {
     }
 }
 
+pub fn sys_delete_file(path: str) -> bool needs { HushNative } {
+    provide { std.mem.Arena } {
+        try {
+            HushNative.hush_sys_delete_file(to_cstr(path)?) != 0
+        } catch { _ => false }
+    }
+}
+
 pub fn sys_pick_audio_file() -> str needs { HushNative } {
     let buf = zero_bytes(1024u64)
     let n = HushNative.hush_sys_pick_audio_file(mut buf)
@@ -583,6 +642,10 @@ pub fn sys_download_start(url: str, dest_path: str, expected_sha256: str) -> boo
             ) != 0
         } catch { _ => false }
     }
+}
+
+pub fn sys_download_pause() needs { HushNative } {
+    HushNative.hush_sys_download_pause()
 }
 
 pub fn sys_download_cancel() needs { HushNative } {

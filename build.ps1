@@ -9,7 +9,7 @@ $ErrorActionPreference = 'Stop'
 Push-Location $PSScriptRoot
 try {
     $pkgManifest = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'package.blood') -Raw
-    $appVersion = '0.2.6'
+    $appVersion = '0.2.7'
     if ($pkgManifest -match '(?m)^\s*version\s*:\s*"([^"]+)"') {
         $appVersion = $Matches[1]
     }

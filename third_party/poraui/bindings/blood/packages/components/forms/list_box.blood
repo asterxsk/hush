@@ -52,7 +52,8 @@ priv fn row_styles<Msg>(mut v: ui.View<Msg>, t: poraui.theme.Theme, surface: boo
     let ground = if surface || is_table { t.surface } else { t.overlay }
     let r = item_corner_radius(t, surface, is_table)
     let base = ui.Style {
-        radius: r, bg: .Some(ui.Color.clear()), hover_bg: .Some(ink(t.default))
+        radius: r, bg: .Some(ui.Color.clear())
+        hover_bg: .Some(ink(t.default))
         pressed_bg: .Some(ink(t.hover(.Default))), inherit_hover: true, transition: .Curve(motion.SNAP.enter)
     }
     let danger_bg = for_blend(t.soft(.Danger, false), ground)
@@ -153,19 +154,11 @@ priv fn row_content<Msg>(mut v: ui.View<Msg>, item: Item, styles: RowStyles, t: 
     if picked && marks { pora_icon(mut v, "tick", .Check, 16.0, if item.danger { t.danger } else { t.accent }, "") }
 }
 
-priv fn row_window<Msg>(
-    mut v: ui.View<Msg>, c: Collection, t: poraui.theme.Theme, spec: ListBox, p: Projection, columns: [TableColumn], send: (ListEvent) -> Msg
+priv fn row_list_body<Msg>(
+    mut v: ui.View<Msg>, c: Collection, t: poraui.theme.Theme, spec: ListBox, p: Projection,
+    columns: [TableColumn], styles: RowStyles, badges: [StatusStyles; 5], is_table: bool, item_r: f32,
+    send: (ListEvent) -> Msg
 ) {
-    let is_table = columns.len() > 0
-    let styles = row_styles(mut v, t, spec.surface, is_table)
-    let badges = table_styles(mut v, t, is_table)
-    if c.len() == 0 {
-        v.row("empty", ui.Box { h: .Fixed(p.height), justify: .Center, align: .Center }) { mut v =>
-            v.text("hint", "No results", styles.detail)
-        }
-        return
-    }
-    let item_r = item_corner_radius(t, spec.surface, is_table)
     v.list("rows", ui.Box { h: .Fixed(p.height), style: v.style(ui.Style { clip_children: true, snap_children: true }) }, p.at) { mut v =>
         let parent = v.scope_id()
         // A Blood focus ring requires a concrete ID. Bind the last focused source once,
@@ -250,6 +243,22 @@ priv fn row_window<Msg>(
             v.describe(flags, row.label)
         }
     }
+}
+
+priv fn row_window<Msg>(
+    mut v: ui.View<Msg>, c: Collection, t: poraui.theme.Theme, spec: ListBox, p: Projection, columns: [TableColumn], send: (ListEvent) -> Msg
+) {
+    let is_table = columns.len() > 0
+    let styles = row_styles(mut v, t, spec.surface, is_table)
+    let badges = table_styles(mut v, t, is_table)
+    if c.len() == 0 {
+        v.row("empty", ui.Box { h: .Fixed(p.height), justify: .Center, align: .Center }) { mut v =>
+            v.text("hint", "No results", styles.detail)
+        }
+        return
+    }
+    let item_r = item_corner_radius(t, spec.surface, is_table)
+    row_list_body(mut v, c, t, spec, p, columns, styles, badges, is_table, item_r, send)
 }
 
 @derive(Eq, Hash)

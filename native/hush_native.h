@@ -36,6 +36,7 @@ int32_t hush_audio_device_name(int32_t idx, char* out_buf, uint64_t out_cap);
 int32_t hush_audio_device_flags(int32_t idx); /* bit0=default, bit1=bluetooth */
 
 /* other_audio_mode: 0=Off, 1=Duck, 2=Mute, 3=Pause */
+void    hush_audio_warmup(const char* preferred_name, int32_t avoid_bluetooth);
 int32_t hush_audio_start_capture(const char* preferred_name, int32_t avoid_bluetooth, int32_t other_audio_mode);
 int32_t hush_audio_stop_capture(void);
 int32_t hush_audio_is_capturing(void);
@@ -80,6 +81,15 @@ int32_t hush_stt_transcribe_wav_sync(const char* model_path, const char* wav_pat
 /* Internal shared audio buffer access between hush_audio.c and hush_transcribe.c */
 const float* hush_audio_borrow_pcm(int32_t* out_count);
 void         hush_audio_unlock_pcm(void);
+int32_t      hush_audio_copy_pcm_range(int32_t offset, float* out_buf, int32_t max_count);
+
+/* Live streaming / preview STT helpers */
+int32_t hush_stt_supports_streaming(void);
+int32_t hush_stt_live_start(const char* language, const char* vocab_lines, int32_t style, int32_t allow_offline_preview);
+int32_t hush_stt_live_poll_text(char* out_buf, uint64_t out_cap);
+/* Returns 1 if native streaming is finalizing (will reach HUSH_STT_DONE), 0 if caller should run normal hush_stt_start_transcribe */
+int32_t hush_stt_live_finish(void);
+void    hush_stt_live_cancel(void);
 
 /* ---- System / Win32 / Tray / Clipboard / WinHTTP / Secrets ---- */
 #define HUSH_TRAY_NONE        0
@@ -102,6 +112,7 @@ int32_t  hush_sys_deliver_text(const char* utf8_text, int32_t paste_method, int3
                                int32_t delay_ms, int32_t after_ms, int32_t auto_submit, int32_t submit_key);
 int32_t  hush_sys_set_autostart(int32_t enabled, int32_t start_hidden);
 int32_t  hush_sys_open_path(const char* utf8_path);
+int32_t  hush_sys_delete_file(const char* utf8_path);
 int32_t  hush_sys_pick_audio_file(char* out_buf, uint64_t out_cap);
 int32_t  hush_sys_scan_gguf_dir(const char* dir_path, char* out_buf, uint64_t out_cap);
 
@@ -116,8 +127,10 @@ void     hush_sys_tray_shutdown(void);
 #define HUSH_DL_VERIFYING 2
 #define HUSH_DL_DONE      3
 #define HUSH_DL_ERROR     4
+#define HUSH_DL_PAUSED    5
 
 int32_t  hush_sys_download_start(const char* url, const char* dest_path, const char* expected_sha256);
+void     hush_sys_download_pause(void);
 void     hush_sys_download_cancel(void);
 int32_t  hush_sys_download_poll(uint64_t* out_received, uint64_t* out_total, uint64_t* out_bps,
                                 char* out_err, uint64_t err_cap);

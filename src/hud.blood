@@ -1,14 +1,13 @@
 namespace hush.hud
 
 // 6 Native Direct3D 12 GPU Oscilloscope HUD Scopes for Hush (Blood Edition):
-//   1. Blood Pulse  (DEFAULT) — Coupled 1D shallow-water living arterial crimson fluid
-//                               held cleanly inside a Liquid Glass capsule (zero mesh seams,
-//                               zero glare/shine overlays, rich two-layer parallax depth).
-//   2. Pearl Wave             — Studio-grade multi-harmonic platinum-pearl acoustic waves
-//   3. Ember Glow             — Molten crimson-amber dual vocal formant ribbons
-//   4. Ghost Matrix           — Precision 27-band Mel acoustic bar matrix with crimson peak accents
-//   5. Silk Braid             — Three frequency-separated intertwined silk ribbons
-//   6. Horizon Line           — Minimalist architectural horizon with Gaussian acoustic bloom
+//   1. Blood Pulse  (DEFAULT) — Decibel-vibrating arterial crimson fluid inside Liquid Glass;
+//                               simmers & boils with rising thermal bubbles while transcribing.
+//   2. Pearl Wave             — Multi-harmonic platinum-pearl acoustic waves (standing-wave resonance while processing)
+//   3. Ember Glow             — Molten crimson-amber dual vocal formant ribbons (forge helix + rising embers while processing)
+//   4. Ghost Matrix           — Precision Mel acoustic bar matrix with crimson peak accents (symmetrical DSP ripple while processing)
+//   5. Silk Braid             — Three band-separated intertwined silk ribbons (3-strand triple-helix loom while processing)
+//   6. Horizon Line           — Minimalist architectural horizon with Gaussian bloom (pendulum oscilloscope ping while processing)
 
 pub const STATE_REST: i32       = 0
 pub const STATE_LISTENING: i32  = 1
@@ -26,7 +25,7 @@ pub struct ScopeMeta {
     pub tagline: str
 }
 
-// 1D Coupled Shallow-Water Wave Solver (33 columns across the capsule)
+// 1D Coupled Acoustic Surface-Vibration Solver (33 columns across the capsule)
 pub struct FluidSim {
     pub h: [f32; 33]
     pub v: [f32; 33]
@@ -41,12 +40,12 @@ pub fn new_fluid_sim() -> FluidSim {
 
 pub fn all_scopes() -> Vec<ScopeMeta> {
     [
-        ScopeMeta { id: "blood_pulse",  name: "Blood Pulse",  tagline: "Shallow-water living arterial crimson fluid" },
-        ScopeMeta { id: "hex_pearl",    name: "Pearl Wave",   tagline: "Multi-harmonic studio pearl acoustic waves" },
-        ScopeMeta { id: "hex_ember",    name: "Ember Glow",   tagline: "Molten crimson-amber vocal formant ribbons" },
-        ScopeMeta { id: "ghost_matrix", name: "Ghost Matrix", tagline: "Precision 27-band Mel acoustic bar matrix" },
-        ScopeMeta { id: "silk_braid",   name: "Silk Braid",   tagline: "Three band-separated intertwined silk waves" },
-        ScopeMeta { id: "horizon_line", name: "Horizon Line", tagline: "Minimalist studio horizon oscilloscope" },
+        ScopeMeta { id: "blood_pulse",  name: "Blood Pulse",  tagline: "Decibel-vibrating arterial fluid · boils while transcribing" },
+        ScopeMeta { id: "hex_pearl",    name: "Pearl Wave",   tagline: "Multi-harmonic studio pearl waves · resonant nodes" },
+        ScopeMeta { id: "hex_ember",    name: "Ember Glow",   tagline: "Molten crimson-amber ribbons · rising forge sparks" },
+        ScopeMeta { id: "ghost_matrix", name: "Ghost Matrix", tagline: "Precision Mel bar matrix · symmetrical radar pulse" },
+        ScopeMeta { id: "silk_braid",   name: "Silk Braid",   tagline: "Three intertwined silk waves · triple-helix weave" },
+        ScopeMeta { id: "horizon_line", name: "Horizon Line", tagline: "Minimalist studio horizon · precision sonar ping" },
     ]
 }
 
@@ -65,6 +64,10 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
 fn smoothstep(x: f32) -> f32 {
     let u = clamp01(x)
     u * u * (3.0 - 2.0 * u)
+}
+
+fn fract(x: f32) -> f32 {
+    x - x.floor()
 }
 
 // Opaque sRGB color blended onto the dark capsule ground — eliminates round-cap joint polka dots!
@@ -122,74 +125,73 @@ fn band_high(bars: [f32]) -> f32 {
     (sample_bar(bars, 0.08) + sample_bar(bars, 0.16) + sample_bar(bars, 0.84) + sample_bar(bars, 0.92)) * 0.25
 }
 
-// Step the coupled 1D shallow-water liquid blood simulation.
-// Tuned for authentic blood viscosity: calm & poised in silence, responsive arterial swells
-// and travelling ripples driven accurately by vocal formants and syllable impulses.
+// Step the coupled 1D cymatic capillary-ripple solver for Blood Pulse.
+// Zero DC lift: the blood rests at a steady level and vibrates rapidly with voice decibels
+// (Faraday ripples while listening) and churns with convective simmering turbulence while processing.
 pub fn step_fluid(mut sim: FluidSim, dt_raw: f32, state: i32, level: f32, bars: [f32], t: f32) {
     let dt = clampf(dt_raw, 0.004, 0.025)
     let is_listen = state == STATE_LISTENING
     let is_proc = state == STATE_PROCESSING
     let is_ok = state == STATE_SUCCESS
     let lvl = clamp01(level)
-    let active = smoothstep(lvl * 3.8)
+    let db_drive = smoothstep(lvl * 1.35) * (0.18 + 0.82 * lvl)
+    let lo = band_low(bars)
+    let mi = band_mid(bars)
     let hi = band_high(bars)
 
-    // 1. Acoustic pressure forcing into fluid velocity field
+    // 1. Zero-mean acoustic cymatic forcing (pure vibration, no giant rising hump)
     for i in 0u64..33u64 {
         let u = i.to_f32() / 32.0
         let env = std.f32.sin(u * 3.1415926)
-        let wall = 0.22 + 0.78 * env
+        let wall = 0.25 + 0.75 * env
 
         let target: f32 = if is_listen {
             let bin = sample_bar(bars, u)
-            // Subtle traveling capillary ripples scaled strictly by real vocal presence
-            let ripple = (
-                0.085 * std.f32.sin(u * 10.5 - t * 4.8)
-                + 0.055 * std.f32.cos(u * 16.5 + t * 6.2) * (0.4 + 0.6 * hi)
-            ) * active
-            let calm = 0.012 * std.f32.sin(u * 4.2 - t * 1.4)
-            (bin * 0.96 + ripple + calm) * wall
+            // High-frequency Faraday standing-wave surface tremors scaled directly by voice dB
+            let f1 = std.f32.sin(u * 22.0 - t * 26.0) * (0.48 + 0.52 * lo)
+            let f2 = std.f32.cos(u * 36.0 + t * 40.0) * (0.34 + 0.46 * mi)
+            let f3 = std.f32.sin(u * 54.0 - t * 58.0) * (0.24 + 0.50 * hi)
+            let local_tremor = std.f32.cos(u * 29.0 + t * 33.0) * bin * 0.42
+            let micro_idle = 0.022 * std.f32.sin(u * 7.5 - t * 2.2)
+            ((f1 * 0.46 + f2 * 0.34 + f3 * 0.20) * db_drive * 0.88 + local_tremor * db_drive + micro_idle) * wall
         } else if is_proc {
-            // Graceful rolling crimson tide gliding smoothly across the capsule while transcribing
-            let sweep = (t * 0.54) - (t * 0.54).floor()
-            let d = (u - sweep).abs()
-            let d_wrap = if d > 0.5 { 1.0 - d } else { d }
-            let ridge = smoothstep(1.0 - d_wrap * 3.1)
-            let under = 0.06 * std.f32.sin(u * 7.2 - t * 3.0)
-            (ridge * 0.44 + under + 0.05) * wall
+            // Turbulent convective boiling agitation across the surface
+            let b1 = 0.32 * std.f32.sin(u * 19.5 - t * 14.5)
+            let b2 = 0.24 * std.f32.cos(u * 31.0 + t * 19.0)
+            let b3 = 0.16 * std.f32.sin(u * 47.0 - t * 24.5)
+            (b1 + b2 + b3) * wall
         } else if is_ok {
-            let ripple = std.f32.sin((u - 0.5).abs() * 14.0 - t * 7.5) * 0.05
-            (0.05 + ripple) * wall
+            std.f32.sin((u - 0.5).abs() * 16.0 - t * 9.0) * 0.08 * wall
         } else {
-            0.010 * std.f32.sin(u * 4.0 - t * 1.3) * wall
+            0.015 * std.f32.sin(u * 6.0 - t * 1.6) * wall
         }
 
-        let stiffness: f32 = if is_listen { 28.0 } else { 20.0 }
+        let stiffness: f32 = if is_listen { 92.0 } else if is_proc { 72.0 } else { 32.0 }
         let drive = (target - sim.h[i]) * stiffness
         sim.v[i] = sim.v[i] + drive * dt
     }
 
-    // 2. Shallow-water Laplacian wave propagation (reflective glass capsule walls)
+    // 2. Fast capillary wave propagation across the glass capsule
     let next_h: [f32; 33] = [0.0; 33]
     let next_v: [f32; 33] = [0.0; 33]
-    let c_wave: f32 = 64.0
-    let damp: f32 = if is_listen { 0.875 } else { 0.905 }
+    let c_wave: f32 = if is_listen { 118.0 } else { 88.0 }
+    let damp: f32 = if is_listen { 0.82 } else if is_proc { 0.86 } else { 0.88 }
 
     for i in 0u64..33u64 {
         let left = if i > 0u64 { sim.h[i - 1u64] } else { sim.h[0u64] }
         let right = if i < 32u64 { sim.h[i + 1u64] } else { sim.h[32u64] }
         let lap = left + right - 2.0 * sim.h[i]
         let v_new = (sim.v[i] + lap * c_wave * dt) * damp
-        let h_new = clampf(sim.h[i] + v_new * dt, -0.22, 0.95)
+        let h_new = clampf(sim.h[i] + v_new * dt, -0.75, 0.75)
         next_v[i] = v_new
         next_h[i] = h_new
     }
 
-    // 3. Cohesive blood surface-tension smoothing pass
+    // 3. Light cohesive surface-tension smoothing (preserves crisp vibration detail!)
     for i in 0u64..33u64 {
         let l = if i > 0u64 { next_h[i - 1u64] } else { next_h[0u64] }
         let r = if i < 32u64 { next_h[i + 1u64] } else { next_h[32u64] }
-        sim.h[i] = l * 0.12 + next_h[i] * 0.76 + r * 0.12
+        sim.h[i] = l * 0.08 + next_h[i] * 0.84 + r * 0.08
         sim.v[i] = next_v[i]
     }
 }
@@ -262,7 +264,6 @@ fn draw_ribbon_fill(
         let d0 = ya[i] - yb[i]
         let d1 = ya[j] - yb[j]
         if d0 * d1 < 0.0 {
-            // Exact crossing point split into two non-overlapping triangles (0 bowtie twist!)
             let t = d0 / (d0 - d1)
             let mx = xs[i] + (xs[j] - xs[i]) * t
             let my = yb[i] + (yb[j] - yb[i]) * t
@@ -276,9 +277,10 @@ fn draw_ribbon_fill(
     }
 }
 
-// ---- 1. BLOOD PULSE (DEFAULT): Seamless Living Arterial Blood Inside Glass Capsule ----
-// Zero triangle seams (TRI_SHARP internal edges), zero white neon shine, wall-to-wall
-// capsule liquid containment with two-layer arterial/venous parallax depth.
+// ---- 1. BLOOD PULSE (DEFAULT): Decibel-Vibrating Arterial Blood + Boiling Processing Mode ----
+// Listening: Steady liquid level (~48%) vibrating with high-frequency Faraday/cymatic ripples
+//            scaled directly by voice decibels (no slow giant rising mound!).
+// Processing: Simmering & boiling blood with rising translucent crimson bubbles that burst at the meniscus!
 
 fn paint_blood_pulse(
     mut c: ui.canvas.Ctx,
@@ -294,94 +296,128 @@ fn paint_blood_pulse(
     if w <= 12.0 || h <= 10.0 { return }
 
     let lvl = clamp01(level)
-    let active = smoothstep(lvl * 3.2)
+    let db_amp = smoothstep(lvl * 1.30) * (0.16 + 0.84 * lvl)
     let is_listen = state == STATE_LISTENING
     let is_proc = state == STATE_PROCESSING
     let is_ok = state == STATE_SUCCESS
 
-    // Resting fill sits cleanly around 30% of the glass capsule; rises organically with vocal energy
-    let base_fill: f32 = if is_listen {
-        h * (0.28 + 0.08 * active)
-    } else if is_proc {
-        h * 0.34
+    // Anchored steady liquid level in the lower half of the glass vial (does NOT swell up like a tidal wave)
+    let base_y: f32 = if is_proc {
+        h * 0.50
     } else {
-        h * 0.27
+        h * 0.52
     }
-    let lift_k: f32 = h * 0.68
+    let vib_max: f32 = h * 0.34
 
-    // 28 columns = 27 segments -> 54 rear tris + 54 front tris = 108 tris (under CTX_TRIS = 128!)
-    let seg_pts: u64 = 28u64
-    let vx: [f32; 28] = [0.0; 28]
-    let v_front: [f32; 28] = [0.0; 28]
-    let v_back: [f32; 28] = [0.0; 28]
-    let v_energy: [f32; 28] = [0.0; 28]
+    // 25 columns = 24 segments -> 48 rear tris + 48 front tris = 96 tris (well under CTX_TRIS = 128!)
+    let seg_pts: u64 = 25u64
+    let vx: [f32; 25] = [0.0; 25]
+    let v_front: [f32; 25] = [0.0; 25]
+    let v_back: [f32; 25] = [0.0; 25]
+    let v_energy: [f32; 25] = [0.0; 25]
 
     let y_bot = h + 1.5
-    let y_top_limit: f32 = 3.4
+    let y_top_limit: f32 = 2.8
+    let hi = if is_listen { band_high(bars) } else { 0.0 }
+    let mi = if is_listen { band_mid(bars) } else { 0.0 }
+
+    // Precompute boiling bubble x-positions & eruption intensity so the meniscus visibly dimples where bubbles pop!
+    let bub_u: [f32; 9] = [0.12, 0.22, 0.33, 0.44, 0.52, 0.61, 0.71, 0.80, 0.88]
+    let bub_spd: [f32; 9] = [0.92, 1.18, 0.84, 1.30, 1.05, 1.24, 0.88, 1.12, 0.96]
+    let bub_ph: [f32; 9] = [0.05, 0.41, 0.73, 0.19, 0.58, 0.86, 0.31, 0.67, 0.94]
 
     for i in 0u64..seg_pts {
         let u = i.to_f32() / (seg_pts - 1u64).to_f32()
-        // Extend slightly past 0..w so the capsule clip holds the liquid flush against the curved glass
         let x = -1.0 + u * (w + 2.0)
         let env = std.f32.sin(u * 3.1415926)
-        let wall = 0.22 + 0.78 * env
+        let wall = 0.28 + 0.72 * env
 
-        let field = if use_sim {
-            sample_fluid(fluid_h, u)
-        } else if is_listen {
+        let disp_f: f32 = if is_listen {
+            let sim_v = if use_sim { sample_fluid(fluid_h, u) } else { 0.0 }
             let bin = sample_bar(bars, u)
-            let rip = 0.075 * std.f32.sin(u * 10.5 - t * 4.5) * active
-            (bin * 0.90 + rip + 0.012 * std.f32.sin(u * 4.2 - t * 1.4)) * wall
+            // Direct crisp high-frequency cymatic surface vibration driven by voice dB + Mel spectrum
+            let tremor = (
+                std.f32.sin(u * 25.0 - t * 32.0) * 0.46
+                + std.f32.cos(u * 42.0 + t * 48.0) * (0.32 + 0.22 * mi)
+                + std.f32.sin(u * 64.0 - t * 68.0) * (0.22 + 0.28 * hi)
+            ) * db_amp * (0.55 + 0.65 * bin)
+            let calm_cap = 0.025 * std.f32.sin(u * 9.0 - t * 2.2)
+            let combined = if use_sim { sim_v * 0.48 + tremor * 0.72 + calm_cap } else { tremor + calm_cap }
+            combined * vib_max * wall
         } else if is_proc {
-            let sweep = (t * 0.54) - (t * 0.54).floor()
-            let d = (u - sweep).abs()
-            let dw = if d > 0.5 { 1.0 - d } else { d }
-            (smoothstep(1.0 - dw * 3.1) * 0.44 + 0.05) * wall
+            // Boiling convective meniscus chop + localized dome lift as rising bubbles breach the surface!
+            let chop = (
+                0.34 * std.f32.sin(u * 20.0 - t * 13.5)
+                + 0.24 * std.f32.cos(u * 34.0 + t * 18.5)
+                + 0.16 * std.f32.sin(u * 50.0 - t * 23.0)
+            ) * (h * 0.16)
+            let dome: f32 = 0.0
+            for b in 0u64..9u64 {
+                let age = fract(t * bub_spd[b] + bub_ph[b])
+                if age > 0.62 && age < 0.88 {
+                    let bx = bub_u[b] + 0.015 * std.f32.sin(age * 16.0 + b.to_f32() * 2.1)
+                    let du = (u - bx).abs()
+                    if du < 0.11 {
+                        let k = smoothstep(1.0 - du / 0.11)
+                        let crest = std.f32.sin(((age - 0.62) / 0.26) * 3.1415926)
+                        dome = dome + k * crest * (h * 0.16)
+                    }
+                }
+            }
+            (chop - dome) * wall
+        } else if is_ok {
+            std.f32.sin((u - 0.5).abs() * 16.0 - t * 9.0) * (h * 0.05) * wall
         } else {
-            0.012 * std.f32.sin(u * 4.0 - t * 1.4) * wall
+            0.02 * std.f32.sin(u * 7.0 - t * 1.6) * h * wall
         }
 
-        // Smooth rational soft-clip so loud peaks form luscious curved liquid crests (never flat-topped!)
-        let max_rise = h - base_fill - (y_top_limit + 1.5)
-        let raw_rise_f = field * lift_k
-        let rise_f = if raw_rise_f > 0.0 {
-            (raw_rise_f * max_rise) / (raw_rise_f + max_rise * 1.05)
-        } else {
-            raw_rise_f * 0.45
-        }
-        let y_front = clampf(h - base_fill - rise_f, y_top_limit + 1.2, h - 2.0)
+        let y_front = clampf(base_y + disp_f, y_top_limit + 1.0, h - 2.5)
 
-        // Rear deeper venous parallax wave: counter-phased crest peeks cleanly behind troughs
-        let back_u = clamp01(1.0 - u)
-        let back_sample = if use_sim { sample_fluid(fluid_h, back_u) * 0.55 + field * 0.45 } else { field }
-        let back_sw = (0.095 * std.f32.cos(u * 6.4 + t * 2.5) + 0.05 * std.f32.sin(u * 11.2 - t * 3.2)) * (if is_listen { 0.30 + 0.70 * active } else if is_proc { 0.85 } else { 0.25 })
-        let raw_rise_b = (back_sample * 0.74 + back_sw) * (lift_k * 0.88) + 2.8
-        let max_rise_b = h - base_fill - y_top_limit
-        let rise_b = if raw_rise_b > 0.0 {
-            (raw_rise_b * max_rise_b) / (raw_rise_b + max_rise_b * 1.05)
+        // Rear deeper venous parallax surface: counter-vibrates cleanly out of phase behind the front meniscus
+        let disp_b: f32 = if is_listen {
+            let b_trem = (
+                std.f32.cos(u * 20.0 + t * 28.0) * 0.50
+                + std.f32.sin(u * 38.0 - t * 44.0) * 0.35
+            ) * db_amp * (vib_max * 0.85) * wall
+            b_trem - (1.4 + 1.6 * db_amp)
+        } else if is_proc {
+            let b_boil = (
+                0.30 * std.f32.cos(u * 17.0 + t * 11.0)
+                + 0.22 * std.f32.sin(u * 29.0 - t * 16.0)
+            ) * (h * 0.15) * wall
+            b_boil - 1.8
         } else {
-            raw_rise_b * 0.45
+            -1.3
         }
-        let y_back = clampf(h - base_fill - rise_b, y_top_limit, h - 2.5)
+        let y_back = clampf(base_y + disp_b, y_top_limit, h - 3.0)
 
         vx[i] = x
         v_front[i] = y_front
         v_back[i] = y_back
-        v_energy[i] = clamp01(field * 1.25 + lvl * 0.22)
+        let local_vib = clamp01(disp_f.abs() / (vib_max * 0.65 + 0.01))
+        v_energy[i] = if is_proc {
+            clamp01(0.45 + local_vib * 0.55)
+        } else {
+            clamp01(db_amp * 0.72 + local_vib * 0.42)
+        }
     }
 
-    // 1. Rear deep venous claret parallax layer (54 seamless GPU Gouraud tris)
+    // 1. Rear deep venous claret parallax layer (48 seamless GPU Gouraud tris)
     for i in 0u64..(seg_pts - 1u64) {
         let j = i + 1u64
         let c_top = if is_ok {
             ui.Color.srgb(22u8, 118u8, 80u8, 0.86)
+        } else if is_proc {
+            ui.Color.srgb(138u8, 14u8, 30u8, 0.90)
         } else {
-            ui.Color.srgb(118u8, 12u8, 32u8, 0.88)
+            ui.Color.srgb(112u8, 11u8, 30u8, 0.88)
         }
         let c_bot = if is_ok {
             ui.Color.srgb(10u8, 46u8, 32u8, 0.94)
+        } else if is_proc {
+            ui.Color.srgb(74u8, 6u8, 14u8, 0.96)
         } else {
-            ui.Color.srgb(44u8, 4u8, 12u8, 0.96)
+            ui.Color.srgb(42u8, 4u8, 12u8, 0.96)
         }
         draw_seamless_quad(
             mut c,
@@ -394,7 +430,7 @@ fn paint_blood_pulse(
         )
     }
 
-    // 2. Front volumetric arterial blood body (54 seamless GPU Gouraud tris: dark oxblood floor -> rich arterial ruby)
+    // 2. Front volumetric arterial blood body (48 seamless GPU Gouraud tris)
     for i in 0u64..(seg_pts - 1u64) {
         let j = i + 1u64
         let e0 = v_energy[i]
@@ -402,41 +438,73 @@ fn paint_blood_pulse(
 
         let top0 = if is_ok {
             ui.Color.srgb(38u8, 184u8, 126u8, 0.97)
+        } else if is_proc {
+            // Simmering superheated crimson surface
+            ui.Color.srgb(
+                lerp(186.0, 236.0, e0).to_u8(),
+                lerp(18.0, 36.0, e0).to_u8(),
+                lerp(30.0, 48.0, e0).to_u8(),
+                0.97,
+            )
         } else {
             ui.Color.srgb(
-                lerp(160.0, 218.0, e0).to_u8(),
-                lerp(13.0, 24.0, e0).to_u8(),
-                lerp(32.0, 50.0, e0).to_u8(),
+                lerp(154.0, 224.0, e0).to_u8(),
+                lerp(12.0, 26.0, e0).to_u8(),
+                lerp(30.0, 52.0, e0).to_u8(),
                 0.97,
             )
         }
         let top1 = if is_ok {
             ui.Color.srgb(38u8, 184u8, 126u8, 0.97)
+        } else if is_proc {
+            ui.Color.srgb(
+                lerp(186.0, 236.0, e1).to_u8(),
+                lerp(18.0, 36.0, e1).to_u8(),
+                lerp(30.0, 48.0, e1).to_u8(),
+                0.97,
+            )
         } else {
             ui.Color.srgb(
-                lerp(160.0, 218.0, e1).to_u8(),
-                lerp(13.0, 24.0, e1).to_u8(),
-                lerp(32.0, 50.0, e1).to_u8(),
+                lerp(154.0, 224.0, e1).to_u8(),
+                lerp(12.0, 26.0, e1).to_u8(),
+                lerp(30.0, 52.0, e1).to_u8(),
                 0.97,
             )
         }
         let bot0 = if is_ok {
             ui.Color.srgb(14u8, 68u8, 46u8, 1.0)
+        } else if is_proc {
+            // Warm glowing heated floor under boiling blood
+            let heat = 0.5 + 0.5 * std.f32.sin(t * 4.5 + i.to_f32() * 0.6)
+            ui.Color.srgb(
+                lerp(92.0, 134.0, heat).to_u8(),
+                lerp(8.0, 18.0, heat).to_u8(),
+                lerp(14.0, 22.0, heat).to_u8(),
+                1.0,
+            )
         } else {
             ui.Color.srgb(
-                lerp(60.0, 92.0, e0).to_u8(),
+                lerp(56.0, 96.0, e0).to_u8(),
                 5u8,
-                lerp(15.0, 24.0, e0).to_u8(),
+                lerp(14.0, 26.0, e0).to_u8(),
                 1.0,
             )
         }
         let bot1 = if is_ok {
             ui.Color.srgb(14u8, 68u8, 46u8, 1.0)
+        } else if is_proc {
+            let heat = 0.5 + 0.5 * std.f32.sin(t * 4.5 + j.to_f32() * 0.6)
+            ui.Color.srgb(
+                lerp(92.0, 134.0, heat).to_u8(),
+                lerp(8.0, 18.0, heat).to_u8(),
+                lerp(14.0, 22.0, heat).to_u8(),
+                1.0,
+            )
         } else {
             ui.Color.srgb(
-                lerp(60.0, 92.0, e1).to_u8(),
+                lerp(56.0, 96.0, e1).to_u8(),
                 5u8,
-                lerp(15.0, 24.0, e1).to_u8(),
+                lerp(14.0, 26.0, e1).to_u8(),
                 1.0,
             )
         }
@@ -452,24 +520,77 @@ fn paint_blood_pulse(
         )
     }
 
-    // 3. Restrained, razor-clean arterial surface-tension edge (zero white glare or pink neon!)
+    // 3. Arterial meniscus surface-tension edge (brightens cleanly with voice dB or boiling heat)
     let crest_col = if is_ok {
         mix_rgb_opaque(62.0, 210.0, 150.0, 92.0, 232.0, 176.0, lvl)
+    } else if is_proc {
+        mix_rgb_opaque(222.0, 34.0, 52.0, 255.0, 96.0, 108.0, 0.45 + 0.35 * std.f32.sin(t * 7.5))
     } else {
-        mix_rgb_opaque(194.0, 24.0, 48.0, 236.0, 46.0, 74.0, lvl * 0.72 + 0.18)
+        mix_rgb_opaque(188.0, 22.0, 46.0, 248.0, 62.0, 92.0, db_amp * 0.85 + 0.12)
     }
-    draw_smooth_curve(mut c, vx, v_front, seg_pts, stroke_round(1.35, crest_col))
+    draw_smooth_curve(mut c, vx, v_front, seg_pts, stroke_round(1.30, crest_col))
+
+    // 4. PROCESSING ONLY: Rising thermal boiling bubbles & surface-burst micro-droplets!
+    if is_proc {
+        let h_scale = clampf(h / 28.0, 0.72, 1.25)
+        for b in 0u64..9u64 {
+            let age = fract(t * bub_spd[b] + bub_ph[b])
+            let bu = bub_u[b]
+            // Approximate local surface height at bu
+            let col_pos = clamp01(bu) * (seg_pts - 1u64).to_f32()
+            let ci = col_pos.to_u64()
+            let y_surf = v_front[if ci < seg_pts { ci } else { seg_pts - 1u64 }]
+
+            if age < 0.76 {
+                // Rising wobbling bubble inside the simmering blood
+                let prog = age / 0.76
+                let wobble = std.f32.sin(age * 18.0 + b.to_f32() * 2.3) * (1.5 * h_scale)
+                let bx = bu * w + wobble
+                let y_start = h - 1.6
+                let ease = prog * prog * 0.35 + prog * 0.65
+                let by = lerp(y_start, y_surf + 0.9, ease)
+                let rad = lerp(0.85, 2.25, prog) * h_scale
+
+                let pt = ui.canvas.Pt.new(bx, by)
+                let core_a = clamp01(0.35 + prog * 0.50)
+                // Dark crimson translucent bubble pocket (1 stroke)
+                c.line(pt, pt, stroke_round(rad * 2.0, ui.Color.srgb(88u8, 6u8, 16u8, core_a)))
+                // Glossy upper ruby highlight crescent (1 stroke)
+                c.arc(pt, rad, -2.55, -0.45, stroke_round(0.80, ui.Color.srgb(255u8, 118u8, 132u8, clamp01(0.48 + prog * 0.45))))
+            } else {
+                // Surface pop: expanding crimson burst arc + tiny leaping blood droplet!
+                let pop = (age - 0.76) / 0.24
+                let bx = bu * w + std.f32.sin(0.76 * 18.0 + b.to_f32() * 2.3) * (1.5 * h_scale)
+                let fade = 1.0 - pop
+                let pop_r = (1.6 + pop * 2.8) * h_scale
+                c.arc(
+                    ui.canvas.Pt.new(bx, y_surf + 0.5),
+                    pop_r,
+                    -2.9,
+                    -0.25,
+                    stroke_round(0.85, ui.Color.srgb(252u8, 92u8, 110u8, fade * 0.85)),
+                )
+                let dir: f32 = if (b % 2u64) == 0u64 { 1.0 } else { -1.0 }
+                let drop_x = bx + dir * pop * (2.6 * h_scale)
+                let drop_y = y_surf - std.f32.sin(pop * 3.1415926) * (4.4 * h_scale)
+                if drop_y > 2.0 {
+                    let dp = ui.canvas.Pt.new(drop_x, drop_y)
+                    c.line(dp, dp, stroke_round(1.35 * h_scale, ui.Color.srgb(242u8, 52u8, 76u8, fade * 0.92)))
+                }
+            }
+        }
+    }
 }
 
-// ---- 2. PEARL WAVE: Studio-Grade Multi-Harmonic Platinum-Pearl Waves ----
-// Driven genuinely by 3 vocal frequency bands (low F0, mid F1/F2, high F3/consonants).
-// Settles cleanly to a poised centerline in silence; twist-free translucent wash + zero joint beads.
+// ---- 2. PEARL WAVE: Multi-Harmonic Platinum-Pearl Acoustic Waves ----
+// Listening: 3-band traveling platinum-pearl acoustic waves.
+// Processing: Harmonic standing-wave Chladni resonance spindles with luminous pulsing antinode pearls.
 
 fn paint_hex_pearl(mut c: ui.canvas.Ctx, w: f32, h: f32, t: f32, state: i32, level: f32, bars: [f32]) {
     let mid_y = h * 0.5
-    let pad_x: f32 = 14.0
+    let pad_x: f32 = if w < 125.0 { 9.0 } else { 14.0 }
     let uw = w - pad_x * 2.0
-    let n: u64 = 29u64
+    let n: u64 = 27u64
     let lvl = clamp01(level)
     let is_listen = state == STATE_LISTENING
     let is_proc = state == STATE_PROCESSING
@@ -478,18 +599,18 @@ fn paint_hex_pearl(mut c: ui.canvas.Ctx, w: f32, h: f32, t: f32, state: i32, lev
     let lo = if is_listen { band_low(bars) } else { 0.0 }
     let mi = if is_listen { band_mid(bars) } else { 0.0 }
     let hi = if is_listen { band_high(bars) } else { 0.0 }
-    let max_amp = h * 0.42
+    let max_amp = h * 0.40
 
-    let xs: [f32; 29] = [0.0; 29]
-    let y1: [f32; 29] = [0.0; 29]
-    let y2: [f32; 29] = [0.0; 29]
-    let y3: [f32; 29] = [0.0; 29]
-    let ym: [f32; 29] = [mid_y; 29]
+    let xs: [f32; 27] = [0.0; 27]
+    let y1: [f32; 27] = [0.0; 27]
+    let y2: [f32; 27] = [0.0; 27]
+    let y3: [f32; 27] = [0.0; 27]
+    let ym: [f32; 27] = [mid_y; 27]
 
     for i in 0u64..n {
         let u = i.to_f32() / (n - 1u64).to_f32()
         let s = std.f32.sin(u * 3.1415926)
-        let env = s * s // Hann window: smooth zero-slope anchor at both ends
+        let env = s * s
         xs[i] = pad_x + u * uw
 
         if is_listen {
@@ -498,7 +619,7 @@ fn paint_hex_pearl(mut c: ui.canvas.Ctx, w: f32, h: f32, t: f32, state: i32, lev
             let w_lo = std.f32.sin(u * 6.2831853 * 1.45 - t * 4.2) * (0.54 + 0.46 * lo)
             let w_mi = std.f32.sin(u * 6.2831853 * 2.65 - t * 6.2 + 0.7) * (0.30 * mi)
             let w_hi = std.f32.sin(u * 6.2831853 * 4.2 + t * 8.6) * (0.16 * hi)
-            let breath = 0.55 * std.f32.sin(u * 6.2831853 - t * 2.0) * env
+            let breath = 0.45 * std.f32.sin(u * 6.2831853 - t * 2.0) * env
             y1[i] = mid_y + (w_lo + w_mi + w_hi) * local_amp + breath
 
             let s_lo = std.f32.cos(u * 6.2831853 * 1.25 + t * 3.2) * (0.50 + 0.50 * mi)
@@ -507,50 +628,69 @@ fn paint_hex_pearl(mut c: ui.canvas.Ctx, w: f32, h: f32, t: f32, state: i32, lev
 
             y3[i] = mid_y - std.f32.sin(u * 6.2831853 * 1.8 - t * 2.8 + 2.4) * (local_amp * 0.46)
         } else if is_proc {
-            let pulse_u = (t * 0.65) - (t * 0.65).floor()
-            let d = (u - pulse_u).abs()
-            let dw = if d > 0.5 { 1.0 - d } else { d }
-            let packet = smoothstep(1.0 - dw * 3.4)
-            let a = (0.14 + 0.34 * packet) * max_amp * env
-            y1[i] = mid_y + std.f32.sin(u * 12.0 - t * 5.0) * a
-            y2[i] = mid_y + std.f32.cos(u * 9.0 + t * 3.6) * (a * 0.66)
-            y3[i] = mid_y - std.f32.sin(u * 7.5 - t * 3.0) * (a * 0.40)
+            // Unique Pearl Processing: Standing-wave 3-node harmonic resonance spindle
+            let node3 = std.f32.sin(u * 3.1415926 * 3.0)
+            let node2 = std.f32.sin(u * 3.1415926 * 2.0)
+            let osc1 = std.f32.sin(t * 4.2)
+            let osc2 = std.f32.cos(t * 4.2)
+            let osc3 = std.f32.sin(t * 2.8 + 1.1)
+            let amp = max_amp * 0.78 * s
+            y1[i] = mid_y + node3 * osc1 * amp
+            y2[i] = mid_y - node3 * osc2 * (amp * 0.74)
+            y3[i] = mid_y + node2 * osc3 * (amp * 0.48)
         } else {
-            let settle: f32 = if is_ok { 1.1 } else { 0.45 }
+            let settle: f32 = if is_ok { 1.0 } else { 0.40 }
             y1[i] = mid_y + std.f32.sin(u * 6.28 - t * 2.0) * settle * env
             y2[i] = mid_y
             y3[i] = mid_y
         }
     }
 
-    // Twist-free subtle platinum wash between primary wave and baseline
-    let fill_a: f32 = if is_listen { 0.04 + lvl * 0.11 } else if is_proc { 0.09 } else { 0.02 }
+    let fill_a: f32 = if is_listen { 0.04 + lvl * 0.11 } else if is_proc { 0.14 } else { 0.02 }
     let c_fill = if is_ok {
         ui.Color.srgb(94u8, 234u8, 172u8, fill_a)
     } else {
-        ui.Color.srgb(220u8, 230u8, 248u8, fill_a)
+        ui.Color.srgb(224u8, 234u8, 252u8, fill_a)
     }
-    let c_zero = ui.Color.srgb(220u8, 230u8, 248u8, 0.0)
-    draw_ribbon_fill(mut c, xs, y1, ym, n, c_fill, c_zero)
+    let c_zero = ui.Color.srgb(224u8, 234u8, 252u8, 0.0)
+    if is_proc {
+        draw_ribbon_fill(mut c, xs, y1, y2, n, c_fill, ui.Color.srgb(190u8, 206u8, 238u8, 0.06))
+    } else {
+        draw_ribbon_fill(mut c, xs, y1, ym, n, c_fill, c_zero)
+    }
 
-    // Faint third harmonic shadow strand -> crisp silver secondary -> luminous pearl primary
-    let tri_col = if is_ok { mix_bg(52.0, 148.0, 112.0, 0.34) } else { mix_bg(134.0, 146.0, 172.0, 0.28 + lvl * 0.16) }
-    let sec_col = if is_ok { mix_bg(68.0, 182.0, 138.0, 0.58) } else { mix_bg(174.0, 184.0, 206.0, 0.48 + lvl * 0.24) }
-    let pri_col = if is_ok { ui.Color.srgb(118u8, 242u8, 188u8, 1.0) } else { mix_bg(246.0, 248.0, 254.0, 0.86 + lvl * 0.14) }
+    let tri_col = if is_ok { mix_bg(52.0, 148.0, 112.0, 0.34) } else { mix_bg(134.0, 146.0, 172.0, if is_proc { 0.46 } else { 0.28 + lvl * 0.16 }) }
+    let sec_col = if is_ok { mix_bg(68.0, 182.0, 138.0, 0.58) } else { mix_bg(182.0, 194.0, 218.0, if is_proc { 0.76 } else { 0.48 + lvl * 0.24 }) }
+    let pri_col = if is_ok { ui.Color.srgb(118u8, 242u8, 188u8, 1.0) } else { mix_bg(248.0, 250.0, 255.0, if is_proc { 0.96 } else { 0.86 + lvl * 0.14 }) }
 
     draw_smooth_curve(mut c, xs, y3, n, stroke_round(0.95, tri_col))
     draw_smooth_curve(mut c, xs, y2, n, stroke_round(1.25, sec_col))
-    draw_smooth_curve(mut c, xs, y1, n, stroke_round(1.80, pri_col))
+    draw_smooth_curve(mut c, xs, y1, n, stroke_round(1.70, pri_col))
+
+    // Luminous platinum-pearl resonance beads pulsing sequentially across the 3 standing-wave antinodes
+    if is_proc {
+        let anti: [f32; 3] = [0.167, 0.50, 0.833]
+        for k in 0u64..3u64 {
+            let phase = 0.5 + 0.5 * std.f32.sin(t * 5.2 - k.to_f32() * 1.35)
+            let px = pad_x + anti[k] * uw
+            let p_pt = ui.canvas.Pt.new(px, mid_y)
+            let glow_col = ui.Color.srgb(232u8, 242u8, 255u8, 0.20 + phase * 0.35)
+            let bead_col = mix_rgb_opaque(176.0, 190.0, 216.0, 255.0, 255.0, 255.0, phase)
+            c.line(p_pt, p_pt, stroke_round(3.6 + phase * 2.4, glow_col))
+            c.line(p_pt, p_pt, stroke_round(1.7 + phase * 1.1, bead_col))
+        }
+    }
 }
 
 // ---- 3. EMBER GLOW: Molten Crimson-Amber Dual Vocal Formant Ribbons ----
-// Twist-free translucent ruby-gold fill strictly contained BETWEEN the two intertwining ribbons!
+// Listening: Intertwining molten crimson & warm amber-gold ribbons with ruby-gold interior fill.
+// Processing: Tightening furnace thermal helix shedding rising glowing ember sparks!
 
 fn paint_hex_ember(mut c: ui.canvas.Ctx, w: f32, h: f32, t: f32, state: i32, level: f32, bars: [f32]) {
     let mid_y = h * 0.5
-    let pad_x: f32 = 14.0
+    let pad_x: f32 = if w < 125.0 { 9.0 } else { 14.0 }
     let uw = w - pad_x * 2.0
-    let n: u64 = 29u64
+    let n: u64 = 27u64
     let lvl = clamp01(level)
     let is_listen = state == STATE_LISTENING
     let is_proc = state == STATE_PROCESSING
@@ -559,11 +699,11 @@ fn paint_hex_ember(mut c: ui.canvas.Ctx, w: f32, h: f32, t: f32, state: i32, lev
     let lo = if is_listen { band_low(bars) } else { 0.0 }
     let mi = if is_listen { band_mid(bars) } else { 0.0 }
     let hi = if is_listen { band_high(bars) } else { 0.0 }
-    let max_amp = h * 0.41
+    let max_amp = h * 0.40
 
-    let xs: [f32; 29] = [0.0; 29]
-    let y_crim: [f32; 29] = [0.0; 29]
-    let y_gold: [f32; 29] = [0.0; 29]
+    let xs: [f32; 27] = [0.0; 27]
+    let y_crim: [f32; 27] = [0.0; 27]
+    let y_gold: [f32; 27] = [0.0; 27]
 
     for i in 0u64..n {
         let u = i.to_f32() / (n - 1u64).to_f32()
@@ -574,66 +714,88 @@ fn paint_hex_ember(mut c: ui.canvas.Ctx, w: f32, h: f32, t: f32, state: i32, lev
         if is_listen {
             let b = sample_bar(bars, u)
             let e = (b * 0.76 + lvl * 0.24) * max_amp * env
-            let breath = 0.5 * std.f32.sin(u * 6.283 - t * 2.2) * env
+            let breath = 0.45 * std.f32.sin(u * 6.283 - t * 2.2) * env
 
-            // Scarlet strand tracks fundamental & mid vowel formants
             let c_wave = std.f32.sin(u * 6.2831853 * 1.45 - t * 4.6) * (0.60 + 0.40 * lo)
                 + std.f32.sin(u * 6.2831853 * 2.8 - t * 6.8) * (0.24 * mi)
             y_crim[i] = mid_y + c_wave * e + breath
 
-            // Amber-gold strand counter-weaves cleanly with upper formants & crisp consonants
             let g_wave = std.f32.sin(u * 6.2831853 * 1.95 + t * 3.8 + 1.57) * (0.52 + 0.48 * mi)
                 + std.f32.cos(u * 6.2831853 * 3.8 - t * 7.8) * (0.28 * hi)
             y_gold[i] = mid_y + g_wave * (e * 0.86) - breath * 0.5
         } else if is_proc {
-            let pulse_u = (t * 0.60) - (t * 0.60).floor()
-            let d = (u - pulse_u).abs()
-            let dw = if d > 0.5 { 1.0 - d } else { d }
-            let pk = smoothstep(1.0 - dw * 3.5)
-            let e = (0.12 + 0.34 * pk) * max_amp * env
-            y_crim[i] = mid_y + std.f32.sin(u * 9.5 - t * 4.6) * e
-            y_gold[i] = mid_y + std.f32.cos(u * 11.5 + t * 3.8) * (e * 0.80)
+            // Unique Ember Processing: Intense breathing molten double-helix coiling in furnace heat
+            let throb = 0.56 + 0.24 * std.f32.sin(t * 3.4 - u * 4.0)
+            let e = max_amp * throb * env
+            let ph = u * 6.2831853 * 2.2 - t * 5.2
+            y_crim[i] = mid_y + std.f32.sin(ph) * e
+            y_gold[i] = mid_y - std.f32.sin(ph + 0.35) * (e * 0.92)
         } else {
-            let rest: f32 = if is_ok { 1.0 } else { 0.45 }
+            let rest: f32 = if is_ok { 0.9 } else { 0.40 }
             y_crim[i] = mid_y + std.f32.sin(u * 6.28 - t * 2.0) * rest * env
             y_gold[i] = mid_y - std.f32.sin(u * 6.28 - t * 2.0) * (rest * 0.6) * env
         }
     }
 
-    // 1. Twist-free translucent ruby-amber wash strictly BETWEEN the crimson & amber ribbons
-    let fill_a: f32 = if is_listen { 0.08 + lvl * 0.18 } else if is_proc { 0.14 } else { 0.03 }
+    let fill_a: f32 = if is_listen { 0.08 + lvl * 0.18 } else if is_proc { 0.24 } else { 0.03 }
     let c_a = if is_ok { ui.Color.srgb(52u8, 211u8, 153u8, fill_a) } else { ui.Color.srgb(235u8, 46u8, 76u8, fill_a) }
-    let c_b = if is_ok { ui.Color.srgb(28u8, 168u8, 118u8, fill_a * 0.8) } else { ui.Color.srgb(245u8, 152u8, 46u8, fill_a * 0.82) }
+    let c_b = if is_ok { ui.Color.srgb(28u8, 168u8, 118u8, fill_a * 0.8) } else { ui.Color.srgb(248u8, 160u8, 46u8, fill_a * 0.88) }
     draw_ribbon_fill(mut c, xs, y_crim, y_gold, n, c_a, c_b)
 
-    // 2. Warm amber-gold upper-formant strand (opaque -> zero beads)
     let gold_col = if is_ok {
         mix_bg(110.0, 231.0, 183.0, 0.78)
+    } else if is_proc {
+        mix_bg(255.0, 184.0, 74.0, 0.96)
     } else {
         mix_bg(251.0, 164.0, 64.0, 0.76 + hi * 0.24)
     }
-    draw_smooth_curve(mut c, xs, y_gold, n, stroke_round(1.40, gold_col))
+    draw_smooth_curve(mut c, xs, y_gold, n, stroke_round(1.35, gold_col))
 
-    // 3. Molten crimson primary vocal strand
     let crim_col = if is_ok {
         ui.Color.srgb(82u8, 238u8, 174u8, 1.0)
+    } else if is_proc {
+        mix_bg(252.0, 62.0, 82.0, 0.98)
     } else {
         mix_bg(246.0, 52.0, 86.0, 0.88 + lvl * 0.12)
     }
-    draw_smooth_curve(mut c, xs, y_crim, n, stroke_round(1.80, crim_col))
+    draw_smooth_curve(mut c, xs, y_crim, n, stroke_round(1.75, crim_col))
+
+    // Rising molten ember sparks drifting off the helix while processing
+    if is_proc {
+        let su: [f32; 7] = [0.16, 0.28, 0.40, 0.52, 0.64, 0.74, 0.84]
+        let ssp: [f32; 7] = [0.78, 1.06, 0.88, 1.18, 0.94, 1.12, 0.82]
+        let sph: [f32; 7] = [0.10, 0.44, 0.72, 0.22, 0.56, 0.88, 0.35]
+        for k in 0u64..7u64 {
+            let age = fract(t * ssp[k] + sph[k])
+            let drift_x = std.f32.sin(age * 9.0 + k.to_f32() * 1.9) * 3.5 + age * 4.0
+            let sx = pad_x + su[k] * uw + drift_x
+            let sy = mid_y + (0.25 - age) * (h * 0.72)
+            let fade = smoothstep(age * 4.0) * smoothstep((1.0 - age) * 2.4)
+            if sy > 2.0 && sy < h - 2.0 && fade > 0.04 {
+                let sp = ui.canvas.Pt.new(sx, sy)
+                let is_gold = (k % 2u64) == 0u64
+                let col = if is_gold {
+                    ui.Color.srgb(255u8, 206u8, 96u8, fade * 0.94)
+                } else {
+                    ui.Color.srgb(255u8, 96u8, 86u8, fade * 0.90)
+                }
+                c.line(sp, sp, stroke_round(1.5 + fade * 0.8, col))
+            }
+        }
+    }
 }
 
-// ---- 4. GHOST MATRIX: Precision 27-Band Studio Mel Acoustic Bar Matrix ----
-// Crisp editorial palette: matte zinc at rest -> pure pearl-white speech -> arterial crimson ONLY on vocal peaks.
+// ---- 4. GHOST MATRIX: Precision Mel Acoustic Bar Matrix ----
+// Listening: Crisp matte zinc -> pearl-white -> arterial crimson vocal peak bars.
+// Processing: Symmetrical center-outward DSP telemetry wave with twin crimson radar peaks!
 
 fn paint_ghost_matrix(mut c: ui.canvas.Ctx, w: f32, h: f32, t: f32, state: i32, level: f32, bars: [f32]) {
     let mid_y = h * 0.5
-    let pad_x: f32 = 16.0
+    let pad_x: f32 = if w < 125.0 { 11.0 } else { 15.0 }
     let uw = w - pad_x * 2.0
-    let count: u64 = 27u64
+    let count: u64 = if w < 125.0 { 19u64 } else { 25u64 }
     let step = uw / (count - 1u64).to_f32()
-    // Keep 4.5px margin from top & bottom Liquid Glass edge even on loudest peaks
-    let max_half = h * 0.355
+    let max_half = h * 0.35
     let is_listen = state == STATE_LISTENING
     let is_proc = state == STATE_PROCESSING
     let is_ok = state == STATE_SUCCESS
@@ -642,16 +804,19 @@ fn paint_ghost_matrix(mut c: ui.canvas.Ctx, w: f32, h: f32, t: f32, state: i32, 
         let u = i.to_f32() / (count - 1u64).to_f32()
         let x = pad_x + i.to_f32() * step
         let s = std.f32.sin(u * 3.1415926)
-        // Balanced studio taper so outer consonant bands still visibly articulate cleanly
         let env = 0.34 + 0.66 * std.f32.sqrt(clamp01(s))
 
         let b: f32 = if is_listen {
             sample_bar(bars, u)
         } else if is_proc {
-            let sweep = (t * 0.72) - (t * 0.72).floor()
-            let d = (u - sweep).abs()
-            let dw = if d > 0.5 { 1.0 - d } else { d }
-            0.08 + 0.62 * smoothstep(1.0 - dw * 3.8)
+            // Unique Ghost Matrix Processing: Dual center-outward symmetrical DSP radar ripples
+            let d_center = (u - 0.5).abs() * 2.0
+            let wave1 = fract(t * 1.15)
+            let wave2 = fract(t * 1.15 + 0.5)
+            let p1 = smoothstep(1.0 - (d_center - wave1).abs() * 4.2)
+            let p2 = smoothstep(1.0 - (d_center - wave2).abs() * 4.2) * 0.65
+            let base_hum = 0.12 + 0.10 * (0.5 + 0.5 * std.f32.sin(d_center * 8.0 - t * 6.0))
+            clamp01(base_hum + (if p1 > p2 { p1 } else { p2 }) * 0.84)
         } else if is_ok {
             0.10 + 0.14 * s
         } else {
@@ -661,33 +826,33 @@ fn paint_ghost_matrix(mut c: ui.canvas.Ctx, w: f32, h: f32, t: f32, state: i32, 
         let mag = clamp01(b * env)
         let half = 0.55 + mag * max_half
 
-        // Refined studio gradation: cool zinc -> crisp pearl-white -> luminous crimson accent on true peaks (>0.54)
         let col = if is_ok {
             mix_rgb_opaque(76.0, 178.0, 134.0, 118.0, 242.0, 188.0, mag)
         } else if mag < 0.54 {
             mix_rgb_opaque(112.0, 116.0, 132.0, 244.0, 246.0, 252.0, mag / 0.54)
         } else {
-            let hot = clamp01((mag - 0.54) / 0.38)
-            mix_rgb_opaque(244.0, 246.0, 252.0, 242.0, 48.0, 82.0, hot)
+            let hot = clamp01((mag - 0.54) / 0.36)
+            mix_rgb_opaque(244.0, 246.0, 252.0, 244.0, 46.0, 82.0, hot)
         }
 
         c.line(
             ui.canvas.Pt.new(x, mid_y - half),
             ui.canvas.Pt.new(x, mid_y + half),
-            stroke_round(2.0, col),
+            stroke_round(if w < 125.0 { 1.85 } else { 2.0 }, col),
         )
     }
     let _ = level
 }
 
 // ---- 5. SILK BRAID: Three Band-Separated Intertwined Harmonic Silk Ribbons ----
-// Ribbon 0 (Crimson): Low chest/fundamental   Ribbon 1 (Ivory): Mid vowels   Ribbon 2 (Rose): High consonants
+// Listening: Crimson (low), Ivory (mid), Rose (high) silk waves.
+// Processing: Continuous 3-strand triple-helix loom weave spinning smoothly along the horizontal axis!
 
 fn paint_silk_braid(mut c: ui.canvas.Ctx, w: f32, h: f32, t: f32, state: i32, level: f32, bars: [f32]) {
     let mid_y = h * 0.5
-    let pad_x: f32 = 14.0
+    let pad_x: f32 = if w < 125.0 { 9.0 } else { 14.0 }
     let uw = w - pad_x * 2.0
-    let n: u64 = 29u64
+    let n: u64 = 27u64
     let lvl = clamp01(level)
     let is_listen = state == STATE_LISTENING
     let is_proc = state == STATE_PROCESSING
@@ -698,10 +863,10 @@ fn paint_silk_braid(mut c: ui.canvas.Ctx, w: f32, h: f32, t: f32, state: i32, le
     let hi = if is_listen { band_high(bars) } else { 0.0 }
     let max_amp = h * 0.38
 
-    let xs: [f32; 29] = [0.0; 29]
-    let y0: [f32; 29] = [0.0; 29]
-    let y1: [f32; 29] = [0.0; 29]
-    let y2: [f32; 29] = [0.0; 29]
+    let xs: [f32; 27] = [0.0; 27]
+    let y0: [f32; 27] = [0.0; 27]
+    let y1: [f32; 27] = [0.0; 27]
+    let y2: [f32; 27] = [0.0; 27]
 
     for i in 0u64..n {
         let u = i.to_f32() / (n - 1u64).to_f32()
@@ -712,48 +877,50 @@ fn paint_silk_braid(mut c: ui.canvas.Ctx, w: f32, h: f32, t: f32, state: i32, le
         if is_listen {
             let b = sample_bar(bars, u)
             let base = (b * 0.65 + lvl * 0.35) * max_amp * env
-            let rest = 0.5 * env
+            let rest = 0.45 * env
 
             y0[i] = mid_y + std.f32.sin(u * 6.2831853 * 1.35 - t * 3.6) * (base * (0.52 + 0.52 * lo) + rest)
             y1[i] = mid_y + std.f32.sin(u * 6.2831853 * 2.10 + t * 4.4 + 2.094) * (base * (0.45 + 0.52 * mi) + rest * 0.8)
             y2[i] = mid_y + std.f32.sin(u * 6.2831853 * 3.25 - t * 6.0 + 4.188) * (base * (0.34 + 0.58 * hi) + rest * 0.6)
         } else if is_proc {
-            let a = 0.28 * max_amp * env
-            y0[i] = mid_y + std.f32.sin(u * 8.4 - t * 3.8) * a
-            y1[i] = mid_y + std.f32.sin(u * 8.4 - t * 3.8 + 2.094) * (a * 0.88)
-            y2[i] = mid_y + std.f32.sin(u * 8.4 - t * 3.8 + 4.188) * (a * 0.76)
+            // Unique Silk Braid Processing: Tight 120-degree phase-locked triple-helix loom weave
+            let pinch = 0.55 + 0.45 * std.f32.sin(u * 3.1415926 * 2.0 - t * 2.4).abs()
+            let a = max_amp * 0.66 * s * pinch
+            let phase = u * 6.2831853 * 2.5 - t * 5.6
+            y0[i] = mid_y + std.f32.sin(phase) * a
+            y1[i] = mid_y + std.f32.sin(phase + 2.094395) * a
+            y2[i] = mid_y + std.f32.sin(phase + 4.188790) * a
         } else {
-            let rest: f32 = if is_ok { 1.0 } else { 0.45 }
+            let rest: f32 = if is_ok { 0.9 } else { 0.40 }
             y0[i] = mid_y + std.f32.sin(u * 6.28 - t * 1.8) * rest * env
             y1[i] = mid_y + std.f32.sin(u * 6.28 - t * 1.8 + 2.094) * rest * env
             y2[i] = mid_y + std.f32.sin(u * 6.28 - t * 1.8 + 4.188) * rest * env
         }
     }
 
-    // Twist-free translucent silk ribbon wash between crimson and ivory ribbons
-    let wash_a: f32 = if is_listen { 0.04 + lvl * 0.10 } else if is_proc { 0.07 } else { 0.02 }
+    let wash_a: f32 = if is_listen { 0.04 + lvl * 0.10 } else if is_proc { 0.13 } else { 0.02 }
     let c_w0 = if is_ok { ui.Color.srgb(72u8, 224u8, 162u8, wash_a) } else { ui.Color.srgb(232u8, 48u8, 86u8, wash_a) }
-    let c_w1 = if is_ok { ui.Color.srgb(160u8, 244u8, 210u8, wash_a * 0.7) } else { ui.Color.srgb(236u8, 134u8, 186u8, wash_a * 0.7) }
+    let c_w1 = if is_ok { ui.Color.srgb(160u8, 244u8, 210u8, wash_a * 0.7) } else { ui.Color.srgb(236u8, 134u8, 186u8, wash_a * 0.75) }
     draw_ribbon_fill(mut c, xs, y0, y1, n, c_w0, c_w1)
 
-    // Back -> Mid -> Front opaque-blended silk strands (zero overlapping-cap dots)
-    let c2 = if is_ok { mix_bg(86.0, 212.0, 168.0, 0.65) } else { mix_bg(218.0, 114.0, 168.0, 0.62 + hi * 0.30) }
-    let c1 = if is_ok { mix_bg(196.0, 248.0, 228.0, 0.84) } else { mix_bg(248.0, 238.0, 242.0, 0.78 + mi * 0.20) }
-    let c0 = if is_ok { ui.Color.srgb(72u8, 234u8, 170u8, 1.0) } else { mix_bg(240.0, 48.0, 84.0, 0.86 + lo * 0.14) }
+    let c2 = if is_ok { mix_bg(86.0, 212.0, 168.0, 0.65) } else { mix_bg(224.0, 120.0, 174.0, if is_proc { 0.86 } else { 0.62 + hi * 0.30 }) }
+    let c1 = if is_ok { mix_bg(196.0, 248.0, 228.0, 0.84) } else { mix_bg(250.0, 240.0, 244.0, if is_proc { 0.94 } else { 0.78 + mi * 0.20 }) }
+    let c0 = if is_ok { ui.Color.srgb(72u8, 234u8, 170u8, 1.0) } else { mix_bg(244.0, 50.0, 88.0, if is_proc { 0.96 } else { 0.86 + lo * 0.14 }) }
 
     draw_smooth_curve(mut c, xs, y2, n, stroke_round(1.25, c2))
-    draw_smooth_curve(mut c, xs, y1, n, stroke_round(1.50, c1))
-    draw_smooth_curve(mut c, xs, y0, n, stroke_round(1.75, c0))
+    draw_smooth_curve(mut c, xs, y1, n, stroke_round(1.45, c1))
+    draw_smooth_curve(mut c, xs, y0, n, stroke_round(1.70, c0))
 }
 
 // ---- 6. HORIZON LINE: Minimalist Precision Studio Oscilloscope ----
-// Architectural 1px hairline horizon with a razor-crisp centered crimson-bloom oscilloscope pulse.
+// Listening: Architectural 1px hairline horizon with centered crimson-bloom oscilloscope pulse.
+// Processing: Surgical crimson-and-ivory sonar ping packet sweeping smoothly back and forth along the horizon!
 
 fn paint_horizon_line(mut c: ui.canvas.Ctx, w: f32, h: f32, t: f32, state: i32, level: f32, bars: [f32]) {
     let mid_y = h * 0.5
-    let pad_x: f32 = 14.0
+    let pad_x: f32 = if w < 125.0 { 9.0 } else { 14.0 }
     let uw = w - pad_x * 2.0
-    let n: u64 = 29u64
+    let n: u64 = 27u64
     let lvl = clamp01(level)
     let is_listen = state == STATE_LISTENING
     let is_proc = state == STATE_PROCESSING
@@ -763,21 +930,23 @@ fn paint_horizon_line(mut c: ui.canvas.Ctx, w: f32, h: f32, t: f32, state: i32, 
     c.line(
         ui.canvas.Pt.new(pad_x, mid_y),
         ui.canvas.Pt.new(w - pad_x, mid_y),
-        stroke_round(1.0, mix_bg(180.0, 186.0, 202.0, 0.34)),
+        stroke_round(1.0, mix_bg(180.0, 186.0, 202.0, if is_proc { 0.44 } else { 0.34 })),
     )
 
     let mi = if is_listen { band_mid(bars) } else { 0.0 }
     let hi = if is_listen { band_high(bars) } else { 0.0 }
     let max_amp = h * 0.40
 
-    let xs: [f32; 29] = [0.0; 29]
-    let ys: [f32; 29] = [0.0; 29]
-    let fs: [f32; 29] = [0.0; 29]
-    let ym: [f32; 29] = [mid_y; 29]
+    let xs: [f32; 27] = [0.0; 27]
+    let ys: [f32; 27] = [0.0; 27]
+    let fs: [f32; 27] = [0.0; 27]
+    let ym: [f32; 27] = [mid_y; 27]
+
+    // Smooth pendulum ping position (0.14 <-> 0.86, zero wrap jump)
+    let ping_u = 0.5 + 0.36 * std.f32.sin(t * 2.95)
 
     for i in 0u64..n {
         let u = i.to_f32() / (n - 1u64).to_f32()
-        // Smooth bell focus spanning full width so outer arms taper seamlessly to 0 with zero step!
         let d = (u - 0.5).abs() * 2.0
         let k = clamp01(1.0 - d * d)
         let focus = k * k * k * k
@@ -792,32 +961,31 @@ fn paint_horizon_line(mut c: ui.canvas.Ctx, w: f32, h: f32, t: f32, state: i32, 
                 + std.f32.sin(u * 6.2831853 * 1.4 - t * 3.6) * (0.20 * mi)
             ys[i] = mid_y + carrier * amp
         } else if is_proc {
-            let sweep = (t * 0.72) - (t * 0.72).floor()
-            let pd = (u - sweep).abs()
-            let dw = if pd > 0.5 { 1.0 - pd } else { pd }
-            let pk = smoothstep(1.0 - dw * 3.8)
+            // Unique Horizon Processing: Surgical crimson-ivory Gabor impulse gliding along the hairline
+            let pd = (u - ping_u).abs()
+            let g = smoothstep(1.0 - pd * 4.4)
             let s = std.f32.sin(u * 3.1415926)
-            fs[i] = pk * s * s
-            ys[i] = mid_y + std.f32.sin(u * 18.0 - t * 7.6) * (max_amp * 0.44) * pk * s * s
+            let pkt = g * g * s
+            fs[i] = pkt
+            let ecg = std.f32.sin((u - ping_u) * 32.0 - t * 6.0)
+            ys[i] = mid_y + ecg * (max_amp * 0.88) * pkt
         } else {
             fs[i] = 0.0
             ys[i] = mid_y
         }
     }
 
-    // Twist-free crimson acoustic bloom fill strictly under the active pulse
-    let fill_a: f32 = if is_listen { 0.08 + lvl * 0.26 } else if is_proc { 0.16 } else { 0.0 }
+    let fill_a: f32 = if is_listen { 0.08 + lvl * 0.26 } else if is_proc { 0.24 } else { 0.0 }
     if fill_a > 0.01 {
         let c_top = if is_ok {
             ui.Color.srgb(52u8, 211u8, 153u8, fill_a)
         } else {
-            ui.Color.srgb(228u8, 32u8, 68u8, fill_a)
+            ui.Color.srgb(232u8, 36u8, 72u8, fill_a)
         }
-        let c_zero = ui.Color.srgb(228u8, 32u8, 68u8, 0.0)
+        let c_zero = ui.Color.srgb(232u8, 36u8, 72u8, 0.0)
         draw_ribbon_fill(mut c, xs, ys, ym, n, c_top, c_zero)
     }
 
-    // Per-segment tapered crimson bloom + razor ivory core (melts seamlessly into the 1px hairline at edges!)
     let has_motion = (is_listen && lvl > 0.015) || is_proc
     if has_motion {
         let prev_u = ui.canvas.Pt.new(xs[0u64], ys[0u64])
@@ -829,7 +997,7 @@ fn paint_horizon_line(mut c: ui.canvas.Ctx, w: f32, h: f32, t: f32, state: i32, 
                 let u_col = if is_ok {
                     mix_bg(52.0, 211.0, 153.0, 0.65 * w_foc)
                 } else {
-                    mix_bg(232.0, 38.0, 74.0, (0.42 + lvl * 0.48) * w_foc)
+                    mix_bg(236.0, 40.0, 76.0, (if is_proc { 0.88 } else { 0.42 + lvl * 0.48 }) * w_foc)
                 }
                 c.quad_bezier(prev_u, ctrl, next, stroke_round(1.0 + 1.45 * w_foc, u_col))
             }
@@ -845,105 +1013,25 @@ fn paint_horizon_line(mut c: ui.canvas.Ctx, w: f32, h: f32, t: f32, state: i32, 
                 let c_col = if is_ok {
                     mix_rgb_opaque(76.0, 82.0, 96.0, 190.0, 252.0, 224.0, w_foc)
                 } else {
-                    mix_rgb_opaque(76.0, 80.0, 92.0, 252.0, 246.0, 248.0, w_foc)
+                    mix_rgb_opaque(76.0, 80.0, 92.0, 254.0, 246.0, 248.0, w_foc)
                 }
                 c.quad_bezier(prev_c, ctrl, next, stroke_round(1.0 + 0.50 * w_foc, c_col))
             }
             prev_c = next
         }
     }
-}
 
-// ---- DEDICATED TRANSCRIBING WAVEFORM: Prism Neural Cadence ----
-// Visually distinct from all 6 listening waveforms: cool indigo-cyan-ice dual-phase
-// decoding interference spindle + smooth pendulum prism scanner + rhythmic token ticks.
-
-fn paint_transcribing_waveform(mut c: ui.canvas.Ctx, w: f32, h: f32, t: f32) {
-    if w <= 12.0 || h <= 10.0 { return }
-
-    let mid_y = h * 0.5
-    let pad_x: f32 = 13.0
-    let uw = w - pad_x * 2.0
-    let max_amp = h * 0.37
-
-    // Smooth pendulum inference scanner (0.15 <-> 0.85, zero modulo wrap jump)
-    let scan = 0.5 + 0.35 * std.f32.sin(t * 2.45)
-
-    // 1. Subtle architectural decoding track hairline
-    c.line(
-        ui.canvas.Pt.new(pad_x, mid_y),
-        ui.canvas.Pt.new(w - pad_x, mid_y),
-        stroke_round(1.0, mix_bg(112.0, 130.0, 186.0, 0.34)),
-    )
-
-    // 2. Nine delicate acoustic token ticks nestled along the spine (illuminate as prism lens sweeps past)
-    let tick_count: u64 = 9u64
-    for k in 0u64..tick_count {
-        let tu = 0.14 + 0.72 * (k.to_f32() / (tick_count - 1u64).to_f32())
-        let tx = pad_x + tu * uw
-        let td = (tu - scan).abs()
-        let focus = smoothstep(1.0 - td * 3.2)
-        let phase_pulse = 0.5 + 0.5 * std.f32.sin(t * 5.2 - k.to_f32() * 0.75)
-        let half = 0.65 + (focus * 1.95 + phase_pulse * 0.45)
-        let t_col = mix_rgb_opaque(68.0, 82.0, 124.0, 162.0, 232.0, 255.0, clamp01(focus * 0.90 + phase_pulse * 0.10))
-        c.line(
-            ui.canvas.Pt.new(tx, mid_y - half),
-            ui.canvas.Pt.new(tx, mid_y + half),
-            stroke_round(1.65, t_col),
-        )
+    // Crisp leading horizon ping bead during processing
+    if is_proc {
+        let px = pad_x + ping_u * uw
+        let bp = ui.canvas.Pt.new(px, mid_y)
+        c.line(bp, bp, stroke_round(4.6, ui.Color.srgb(236u8, 42u8, 78u8, 0.34)))
+        c.line(bp, bp, stroke_round(2.1, ui.Color.srgb(255u8, 246u8, 248u8, 0.96)))
     }
-
-    // 3. Counter-propagating dual-phase decoding interference spindle (n = 29 -> <= 56 tris)
-    let n: u64 = 29u64
-    let xs: [f32; 29] = [0.0; 29]
-    let y_cyan: [f32; 29] = [0.0; 29]
-    let y_viol: [f32; 29] = [0.0; 29]
-    let y_core: [f32; 29] = [0.0; 29]
-
-    for i in 0u64..n {
-        let u = i.to_f32() / (n - 1u64).to_f32()
-        let s = std.f32.sin(u * 3.1415926)
-        let env = s * s
-        let d = (u - scan).abs()
-        let lens = smoothstep(1.0 - d * 2.35)
-        let amp = (0.14 + 0.86 * lens) * max_amp * env
-
-        xs[i] = pad_x + u * uw
-
-        let w_c = std.f32.sin(u * 6.2831853 * 2.35 - t * 5.8) * 0.72
-            + std.f32.cos(u * 6.2831853 * 4.70 - t * 8.4) * 0.28
-        y_cyan[i] = mid_y + w_c * amp
-
-        let w_v = std.f32.sin(u * 6.2831853 * 2.35 + t * 4.6 + 0.85) * 0.68
-            + std.f32.sin(u * 6.2831853 * 3.90 - t * 7.2) * 0.26
-        y_viol[i] = mid_y - w_v * (amp * 0.88)
-
-        let w_k = std.f32.sin(u * 6.2831853 * 3.10 - t * 6.8)
-        y_core[i] = mid_y + w_k * (max_amp * 0.54 * lens * env)
-    }
-
-    // Twist-free translucent cyan-violet spectral interference wash strictly between the two strands
-    draw_ribbon_fill(
-        mut c,
-        xs,
-        y_cyan,
-        y_viol,
-        n,
-        ui.Color.srgb(56u8, 189u8, 248u8, 0.22),
-        ui.Color.srgb(139u8, 92u8, 246u8, 0.18),
-    )
-
-    // Opaque-blended C1 Bezier strands (zero round-cap beading, unmistakable cool prism identity)
-    let viol_col = mix_bg(154.0, 118.0, 252.0, 0.84)
-    let cyan_col = mix_bg(56.0, 208.0, 254.0, 0.96)
-    let core_col = mix_bg(234.0, 248.0, 255.0, 0.88)
-
-    draw_smooth_curve(mut c, xs, y_viol, n, stroke_round(1.45, viol_col))
-    draw_smooth_curve(mut c, xs, y_cyan, n, stroke_round(1.75, cyan_col))
-    draw_smooth_curve(mut c, xs, y_core, n, stroke_round(1.10, core_col))
 }
 
 // ---- Public Entrypoints ----
+// Every waveform renders BOTH its listening state AND its own unique matching processing animation!
 
 pub fn paint_scope_live(
     mut c: ui.canvas.Ctx,
@@ -957,13 +1045,6 @@ pub fn paint_scope_live(
     fluid_h: [f32; 33],
     use_sim: bool,
 ) {
-    // Dedicated Prism Neural Cadence waveform during transcription (distinct from all listening scopes)
-    if state == STATE_PROCESSING {
-        paint_transcribing_waveform(mut c, w, h, t_sec)
-        return
-    }
-
-    // Pure, unobstructed waveform inside the Liquid Glass capsule (zero interior glare/shine overlays)
     if style_id == "hex_pearl" {
         paint_hex_pearl(mut c, w, h, t_sec, state, level, bars)
     } else if style_id == "hex_ember" {
@@ -1009,14 +1090,13 @@ pub fn demo_level(t_sec: f32) -> f32 {
 pub fn demo_bars(t_sec: f32) -> Vec<f32> {
     let out: Vec<f32> = []
     let lvl = demo_level(t_sec)
-    // Natural speech profile: warm chest voice centered near d=0.05..0.18, formants drifting across mid/high
     let f1_pos = 0.06 + 0.14 * (std.f32.sin(t_sec * 2.0) * 0.5 + 0.5)
     let f2_pos = 0.38 + 0.22 * (std.f32.cos(t_sec * 3.1 + 1.1) * 0.5 + 0.5)
     let cons_burst = smoothstep(std.f32.sin(t_sec * 5.2 - 0.6) * 0.72 + 0.28)
 
     for i in 0u64..43u64 {
         let u = i.to_f32() / 42.0
-        let d = (u - 0.5).abs() * 2.0 // 0=center bass, 1=outer treble
+        let d = (u - 0.5).abs() * 2.0
         let side = if u < 0.5 { 0.0 } else { 0.055 }
         let dp = clamp01(d + side)
 

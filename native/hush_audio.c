@@ -56,21 +56,35 @@ static AudioDevEntry g_devs[MAX_AUDIO_DEVICES];
 static int32_t       g_dev_count = 0;
 
 static CRITICAL_SECTION g_pcm_cs;
+static CRITICAL_SECTION g_cap_cs;
+static CRITICAL_SECTION g_duck_cs;
 static volatile LONG    g_audio_inited = 0;
 static float*           g_pcm_buf = NULL;
 static int32_t          g_pcm_len = 0;
 static int32_t          g_pcm_cap = 0;
-static volatile LONG    g_capturing = 0;
-static volatile LONG    g_stop_req = 0;
+static volatile LONG    g_capturing = 0;    /* 1 while actively recording dictation */
+static volatile LONG    g_stop_req = 0;     /* 1 when recording is not active (for duck worker guard) */
 static volatile float   g_live_level = 0.0f;
 static float            g_bars[BAR_COUNT];
 static HANDLE           g_cap_thread = NULL;
+
+/* Persistent warm WASAPI capture standby + 160ms pre-roll ring so virtual AI mics
+ * (NVIDIA Broadcast, Maono AI, USB mics) NEVER suffer 1-2s cold-start silence! */
+#define PREROLL_CAP 2560 /* 160 ms @ 16 kHz */
+static float            g_preroll[PREROLL_CAP];
+static int32_t          g_preroll_pos = 0;
+static int32_t          g_preroll_len = 0;
+static volatile LONG    g_warm_reopen = 0;
+static volatile LONG    g_warm_shutdown = 0;
+static char             g_warm_pref[256] = "";
+static int32_t          g_warm_avoid_bt = 1;
 
 /* Other-audio duck/mute/pause state */
 #define MAX_DUCKED 32
 typedef struct {
     ISimpleAudioVolume* vol;
     float orig_volume;
+    int   muted_only;
 } DuckedSession;
 
 static int32_t       g_active_other_mode = 0;
@@ -82,6 +96,8 @@ static int32_t       g_ducked_count = 0;
 static void ensure_audio_init(void) {
     if (InterlockedCompareExchange(&g_audio_inited, 1, 0) == 0) {
         InitializeCriticalSection(&g_pcm_cs);
+        InitializeCriticalSection(&g_cap_cs);
+        InitializeCriticalSection(&g_duck_cs);
         memset(g_bars, 0, sizeof(g_bars));
     }
 }
@@ -209,31 +225,26 @@ static void send_media_play_pause(void) {
 }
 
 static void engage_other_audio(int32_t mode) {
+    EnterCriticalSection(&g_duck_cs);
+    if (InterlockedCompareExchange(&g_stop_req, 0, 0) || mode <= 0) {
+        LeaveCriticalSection(&g_duck_cs);
+        return;
+    }
     g_active_other_mode = mode;
     g_we_muted = 0;
     g_we_paused = 0;
     g_ducked_count = 0;
-    if (mode <= 0) return;
 
     IMMDeviceEnumerator* en = NULL;
     if (FAILED(CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
-                                &IID_IMMDeviceEnumerator, (void**)&en)) || !en) return;
+                                &IID_IMMDeviceEnumerator, (void**)&en)) || !en) {
+        LeaveCriticalSection(&g_duck_cs);
+        return;
+    }
     IMMDevice* render = NULL;
     if (SUCCEEDED(IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eRender, eConsole, &render)) && render) {
-        if (mode == 2) {
-            /* Mute */
-            IAudioEndpointVolume* epv = NULL;
-            if (SUCCEEDED(IMMDevice_Activate(render, &IID_IAudioEndpointVolume, CLSCTX_ALL, NULL, (void**)&epv)) && epv) {
-                BOOL muted = FALSE;
-                if (SUCCEEDED(IAudioEndpointVolume_GetMute(epv, &muted)) && !muted) {
-                    if (SUCCEEDED(IAudioEndpointVolume_SetMute(epv, TRUE, NULL))) {
-                        g_we_muted = 1;
-                    }
-                }
-                IAudioEndpointVolume_Release(epv);
-            }
-        } else if (mode == 1 || mode == 3) {
-            /* Duck or Pause active non-Hush sessions */
+        if (mode == 1 || mode == 2 || mode == 3) {
+            /* Duck, Mute (per-session so Hush's own chimes stay audible!), or Pause active non-Hush sessions */
             IAudioSessionManager2* mgr = NULL;
             if (SUCCEEDED(IMMDevice_Activate(render, &IID_IAudioSessionManager2, CLSCTX_ALL, NULL, (void**)&mgr)) && mgr) {
                 IAudioSessionEnumerator* senum = NULL;
@@ -263,6 +274,21 @@ static void engage_other_audio(int32_t mode) {
                                         ISimpleAudioVolume_SetMasterVolume(sv, orig * 0.15f, NULL);
                                         g_ducked[g_ducked_count].vol = sv;
                                         g_ducked[g_ducked_count].orig_volume = orig;
+                                        g_ducked[g_ducked_count].muted_only = 0;
+                                        g_ducked_count++;
+                                    } else {
+                                        ISimpleAudioVolume_Release(sv);
+                                    }
+                                }
+                            } else if (mode == 2 && g_ducked_count < MAX_DUCKED) {
+                                ISimpleAudioVolume* sv = NULL;
+                                if (SUCCEEDED(IAudioSessionControl_QueryInterface(ctrl, &IID_ISimpleAudioVolume, (void**)&sv)) && sv) {
+                                    BOOL was_muted = FALSE;
+                                    if (SUCCEEDED(ISimpleAudioVolume_GetMute(sv, &was_muted)) && !was_muted) {
+                                        ISimpleAudioVolume_SetMute(sv, TRUE, NULL);
+                                        g_ducked[g_ducked_count].vol = sv;
+                                        g_ducked[g_ducked_count].orig_volume = 1.0f;
+                                        g_ducked[g_ducked_count].muted_only = 1;
                                         g_ducked_count++;
                                     } else {
                                         ISimpleAudioVolume_Release(sv);
@@ -284,9 +310,19 @@ static void engage_other_audio(int32_t mode) {
         IMMDevice_Release(render);
     }
     IMMDeviceEnumerator_Release(en);
+    LeaveCriticalSection(&g_duck_cs);
+}
+
+static DWORD WINAPI engage_other_audio_worker(LPVOID param) {
+    int32_t mode = (int32_t)(intptr_t)param;
+    HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    engage_other_audio(mode);
+    if (SUCCEEDED(hr)) CoUninitialize();
+    return 0;
 }
 
 static void release_other_audio(void) {
+    EnterCriticalSection(&g_duck_cs);
     if (g_we_muted) {
         IMMDeviceEnumerator* en = NULL;
         if (SUCCEEDED(CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
@@ -306,7 +342,11 @@ static void release_other_audio(void) {
     }
     for (int i = 0; i < g_ducked_count; i++) {
         if (g_ducked[i].vol) {
-            ISimpleAudioVolume_SetMasterVolume(g_ducked[i].vol, g_ducked[i].orig_volume, NULL);
+            if (g_ducked[i].muted_only) {
+                ISimpleAudioVolume_SetMute(g_ducked[i].vol, FALSE, NULL);
+            } else {
+                ISimpleAudioVolume_SetMasterVolume(g_ducked[i].vol, g_ducked[i].orig_volume, NULL);
+            }
             ISimpleAudioVolume_Release(g_ducked[i].vol);
             g_ducked[i].vol = NULL;
         }
@@ -317,6 +357,15 @@ static void release_other_audio(void) {
         g_we_paused = 0;
     }
     g_active_other_mode = 0;
+    LeaveCriticalSection(&g_duck_cs);
+}
+
+static DWORD WINAPI release_other_audio_worker(LPVOID param) {
+    (void)param;
+    HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    release_other_audio();
+    if (SUCCEEDED(hr)) CoUninitialize();
+    return 0;
 }
 
 typedef struct {
@@ -324,6 +373,17 @@ typedef struct {
     int32_t avoid_bluetooth;
     int32_t other_audio_mode;
 } CaptureStartArgs;
+
+static void append_preroll_samples(const float* samples, int32_t n) {
+    if (n <= 0) return;
+    EnterCriticalSection(&g_pcm_cs);
+    for (int32_t i = 0; i < n; i++) {
+        g_preroll[g_preroll_pos] = samples[i];
+        g_preroll_pos = (g_preroll_pos + 1) % PREROLL_CAP;
+        if (g_preroll_len < PREROLL_CAP) g_preroll_len++;
+    }
+    LeaveCriticalSection(&g_pcm_cs);
+}
 
 static void append_pcm_samples(const float* samples, int32_t n) {
     if (n <= 0) return;
@@ -675,183 +735,250 @@ static IMMDevice* pick_capture_device(IMMDeviceEnumerator* en, const char* prefe
 }
 
 static DWORD WINAPI capture_thread_main(LPVOID param) {
-    CaptureStartArgs* args = (CaptureStartArgs*)param;
+    (void)param;
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     HRESULT hr_com = CoInitializeEx(NULL, COINIT_MULTITHREADED);
 
-    engage_other_audio(args->other_audio_mode);
+    while (!InterlockedCompareExchange(&g_warm_shutdown, 0, 0)) {
+        char pref[256];
+        int32_t avoid_bt = 1;
+        EnterCriticalSection(&g_cap_cs);
+        snprintf(pref, sizeof(pref), "%s", g_warm_pref);
+        avoid_bt = g_warm_avoid_bt;
+        InterlockedExchange(&g_warm_reopen, 0);
+        LeaveCriticalSection(&g_cap_cs);
 
-    IMMDeviceEnumerator* en = NULL;
-    IMMDevice* dev = NULL;
-    IAudioClient* client = NULL;
-    IAudioCaptureClient* cap = NULL;
-    WAVEFORMATEX* wf = NULL;
+        if (g_dev_count == 0 && (pref[0] != '\0' || avoid_bt)) {
+            hush_audio_refresh_devices();
+        }
 
-    if (SUCCEEDED(CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
-                                   &IID_IMMDeviceEnumerator, (void**)&en)) && en) {
-        dev = pick_capture_device(en, args->preferred, args->avoid_bluetooth);
-        if (dev && SUCCEEDED(IMMDevice_Activate(dev, &IID_IAudioClient, CLSCTX_ALL, NULL, (void**)&client)) && client) {
-            if (SUCCEEDED(IAudioClient_GetMixFormat(client, &wf)) && wf) {
-                REFERENCE_TIME hns_dur = 2000000; /* 200 ms buffer */
-                if (SUCCEEDED(IAudioClient_Initialize(client, AUDCLNT_SHAREMODE_SHARED, 0, hns_dur, 0, wf, NULL))) {
-                    if (SUCCEEDED(IAudioClient_GetService(client, &IID_IAudioCaptureClient, (void**)&cap)) && cap) {
-                        IAudioClient_Start(client);
+        IMMDeviceEnumerator* en = NULL;
+        IMMDevice* dev = NULL;
+        IAudioClient* client = NULL;
+        IAudioCaptureClient* cap = NULL;
+        WAVEFORMATEX* wf = NULL;
 
-                        int channels = wf->nChannels > 0 ? wf->nChannels : 1;
-                        int src_sr   = (int)wf->nSamplesPerSec;
-                        int is_float = (wf->wFormatTag == WAVE_FORMAT_IEEE_FLOAT);
-                        static const GUID HUSH_SUBTYPE_IEEE_FLOAT = {
-                            0x00000003, 0x0000, 0x0010,
-                            { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 }
-                        };
-                        if (wf->wFormatTag == WAVE_FORMAT_EXTENSIBLE && wf->cbSize >= 22) {
-                            const WAVEFORMATEXTENSIBLE* ex = (const WAVEFORMATEXTENSIBLE*)wf;
-                            is_float = IsEqualGUID(&ex->SubFormat, &HUSH_SUBTYPE_IEEE_FLOAT);
-                        }
-                        int bps = wf->wBitsPerSample;
+        if (SUCCEEDED(CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
+                                       &IID_IMMDeviceEnumerator, (void**)&en)) && en) {
+            dev = pick_capture_device(en, pref, avoid_bt);
+            if (dev && SUCCEEDED(IMMDevice_Activate(dev, &IID_IAudioClient, CLSCTX_ALL, NULL, (void**)&client)) && client) {
+                if (SUCCEEDED(IAudioClient_GetMixFormat(client, &wf)) && wf) {
+                    REFERENCE_TIME hns_dur = 2000000; /* 200 ms buffer */
+                    if (SUCCEEDED(IAudioClient_Initialize(client, AUDCLNT_SHAREMODE_SHARED, 0, hns_dur, 0, wf, NULL))) {
+                        if (SUCCEEDED(IAudioClient_GetService(client, &IID_IAudioCaptureClient, (void**)&cap)) && cap) {
+                            if (SUCCEEDED(IAudioClient_Start(client))) {
+                                int channels = wf->nChannels > 0 ? wf->nChannels : 1;
+                                int src_sr   = (int)wf->nSamplesPerSec;
+                                int is_float = (wf->wFormatTag == WAVE_FORMAT_IEEE_FLOAT);
+                                static const GUID HUSH_SUBTYPE_IEEE_FLOAT = {
+                                    0x00000003, 0x0000, 0x0010,
+                                    { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 }
+                                };
+                                if (wf->wFormatTag == WAVE_FORMAT_EXTENSIBLE && wf->cbSize >= 22) {
+                                    const WAVEFORMATEXTENSIBLE* ex = (const WAVEFORMATEXTENSIBLE*)wf;
+                                    is_float = IsEqualGUID(&ex->SubFormat, &HUSH_SUBTYPE_IEEE_FLOAT);
+                                }
+                                int bps = wf->wBitsPerSample;
 
-                        double ratio = (double)src_sr / (double)TARGET_SR;
-                        double phase = 0.0;
-                        float  prev_sample = 0.0f;
-                        float  mono_tmp[4096];
-                        float  resamp_tmp[4096];
+                                double ratio = (double)src_sr / (double)TARGET_SR;
+                                double phase = 0.0;
+                                float  prev_sample = 0.0f;
+                                float  mono_tmp[4096];
+                                float  resamp_tmp[4096];
 
-                        while (!InterlockedCompareExchange(&g_stop_req, 0, 0)) {
-                            UINT32 pkt_len = 0;
-                            if (FAILED(IAudioCaptureClient_GetNextPacketSize(cap, &pkt_len))) break;
-                            if (pkt_len == 0) {
-                                Sleep(8);
-                                continue;
-                            }
-                            while (pkt_len > 0) {
-                                BYTE* data = NULL;
-                                UINT32 num_frames = 0;
-                                DWORD flags = 0;
-                                if (FAILED(IAudioCaptureClient_GetBuffer(cap, &data, &num_frames, &flags, NULL, NULL))) break;
+                                while (!InterlockedCompareExchange(&g_warm_shutdown, 0, 0) &&
+                                       !InterlockedCompareExchange(&g_warm_reopen, 0, 0)) {
+                                    int rec = (int)InterlockedCompareExchange(&g_capturing, 0, 0);
+                                    UINT32 pkt_len = 0;
+                                    if (FAILED(IAudioCaptureClient_GetNextPacketSize(cap, &pkt_len))) break;
+                                    if (pkt_len == 0) {
+                                        Sleep(rec ? 5 : 14);
+                                        continue;
+                                    }
+                                    while (pkt_len > 0) {
+                                        BYTE* data = NULL;
+                                        UINT32 num_frames = 0;
+                                        DWORD flags = 0;
+                                        if (FAILED(IAudioCaptureClient_GetBuffer(cap, &data, &num_frames, &flags, NULL, NULL))) break;
 
-                                UINT32 offset = 0;
-                                while (offset < num_frames) {
-                                    UINT32 chunk = num_frames - offset;
-                                    if (chunk > 4096) chunk = 4096;
+                                        rec = (int)InterlockedCompareExchange(&g_capturing, 0, 0);
+                                        UINT32 offset = 0;
+                                        while (offset < num_frames) {
+                                            UINT32 chunk = num_frames - offset;
+                                            if (chunk > 4096) chunk = 4096;
 
-                                    if (flags & AUDCLNT_BUFFERFLAGS_SILENT) {
-                                        memset(mono_tmp, 0, chunk * sizeof(float));
-                                    } else {
-                                        for (UINT32 f = 0; f < chunk; f++) {
-                                            float acc = 0.0f;
-                                            UINT32 fi = offset + f;
-                                            for (int ch = 0; ch < channels; ch++) {
-                                                float s = 0.0f;
-                                                if (is_float && bps == 32) {
-                                                    s = ((const float*)data)[fi * (UINT32)channels + (UINT32)ch];
-                                                } else if (!is_float && bps == 16) {
-                                                    s = (float)((const int16_t*)data)[fi * (UINT32)channels + (UINT32)ch] / 32768.0f;
-                                                } else if (!is_float && bps == 32) {
-                                                    s = (float)((const int32_t*)data)[fi * (UINT32)channels + (UINT32)ch] / 2147483648.0f;
+                                            if (flags & AUDCLNT_BUFFERFLAGS_SILENT) {
+                                                memset(mono_tmp, 0, chunk * sizeof(float));
+                                            } else {
+                                                for (UINT32 f = 0; f < chunk; f++) {
+                                                    float acc = 0.0f;
+                                                    UINT32 fi = offset + f;
+                                                    for (int ch = 0; ch < channels; ch++) {
+                                                        float s = 0.0f;
+                                                        if (is_float && bps == 32) {
+                                                            s = ((const float*)data)[fi * (UINT32)channels + (UINT32)ch];
+                                                        } else if (!is_float && bps == 16) {
+                                                            s = (float)((const int16_t*)data)[fi * (UINT32)channels + (UINT32)ch] / 32768.0f;
+                                                        } else if (!is_float && bps == 32) {
+                                                            s = (float)((const int32_t*)data)[fi * (UINT32)channels + (UINT32)ch] / 2147483648.0f;
+                                                        }
+                                                        acc += s;
+                                                    }
+                                                    mono_tmp[f] = acc / (float)channels;
                                                 }
-                                                acc += s;
                                             }
-                                            mono_tmp[f] = acc / (float)channels;
-                                        }
-                                    }
 
-                                    /* Resample src_sr -> 16000 Hz, then feed exact 16 kHz stream to FFT analyzer */
-                                    if (src_sr == TARGET_SR) {
-                                        update_visual_bars_16k(mono_tmp, (int32_t)chunk);
-                                        append_pcm_samples(mono_tmp, (int32_t)chunk);
-                                    } else {
-                                        int32_t out_n = 0;
-                                        while (phase < (double)chunk && out_n < 4096) {
-                                            int idx = (int)phase;
-                                            float frac = (float)(phase - (double)idx);
-                                            float s0 = (idx == 0) ? prev_sample : mono_tmp[idx - 1];
-                                            float s1 = mono_tmp[idx];
-                                            resamp_tmp[out_n++] = s0 + (s1 - s0) * frac;
-                                            phase += ratio;
+                                            if (src_sr == TARGET_SR) {
+                                                if (rec) {
+                                                    update_visual_bars_16k(mono_tmp, (int32_t)chunk);
+                                                    append_pcm_samples(mono_tmp, (int32_t)chunk);
+                                                } else {
+                                                    append_preroll_samples(mono_tmp, (int32_t)chunk);
+                                                }
+                                            } else {
+                                                int32_t out_n = 0;
+                                                while (phase < (double)chunk && out_n < 4096) {
+                                                    int idx = (int)phase;
+                                                    float frac = (float)(phase - (double)idx);
+                                                    float s0 = (idx == 0) ? prev_sample : mono_tmp[idx - 1];
+                                                    float s1 = mono_tmp[idx];
+                                                    resamp_tmp[out_n++] = s0 + (s1 - s0) * frac;
+                                                    phase += ratio;
+                                                }
+                                                phase -= (double)chunk;
+                                                if (chunk > 0) prev_sample = mono_tmp[chunk - 1];
+                                                if (rec) {
+                                                    update_visual_bars_16k(resamp_tmp, out_n);
+                                                    append_pcm_samples(resamp_tmp, out_n);
+                                                } else {
+                                                    append_preroll_samples(resamp_tmp, out_n);
+                                                }
+                                            }
+                                            offset += chunk;
                                         }
-                                        phase -= (double)chunk;
-                                        if (chunk > 0) prev_sample = mono_tmp[chunk - 1];
-                                        update_visual_bars_16k(resamp_tmp, out_n);
-                                        append_pcm_samples(resamp_tmp, out_n);
+
+                                        IAudioCaptureClient_ReleaseBuffer(cap, num_frames);
+                                        if (FAILED(IAudioCaptureClient_GetNextPacketSize(cap, &pkt_len))) break;
                                     }
-                                    offset += chunk;
                                 }
 
-                                IAudioCaptureClient_ReleaseBuffer(cap, num_frames);
-                                if (FAILED(IAudioCaptureClient_GetNextPacketSize(cap, &pkt_len))) break;
+                                IAudioClient_Stop(client);
                             }
+                            IAudioCaptureClient_Release(cap);
                         }
-
-                        IAudioClient_Stop(client);
-                        IAudioCaptureClient_Release(cap);
                     }
+                    CoTaskMemFree(wf);
                 }
-                CoTaskMemFree(wf);
+                IAudioClient_Release(client);
             }
-            IAudioClient_Release(client);
+            if (dev) IMMDevice_Release(dev);
+            IMMDeviceEnumerator_Release(en);
         }
-        if (dev) IMMDevice_Release(dev);
-        IMMDeviceEnumerator_Release(en);
+
+        if (!InterlockedCompareExchange(&g_warm_shutdown, 0, 0) &&
+            !InterlockedCompareExchange(&g_warm_reopen, 0, 0)) {
+            Sleep(120);
+        }
     }
 
-    release_other_audio();
-    g_live_level = 0.0f;
-    reset_dsp_state();
-    EnterCriticalSection(&g_pcm_cs);
-    memset(g_bars, 0, sizeof(g_bars));
-    LeaveCriticalSection(&g_pcm_cs);
-
     if (SUCCEEDED(hr_com)) CoUninitialize();
-    free(args);
-    InterlockedExchange(&g_capturing, 0);
     return 0;
+}
+
+static void ensure_warm_capture_locked(const char* preferred_name, int32_t avoid_bluetooth) {
+    char next_pref[256];
+    if (preferred_name && preferred_name[0]) {
+        snprintf(next_pref, sizeof(next_pref), "%s", preferred_name);
+    } else {
+        next_pref[0] = '\0';
+    }
+    int changed = (strcmp(g_warm_pref, next_pref) != 0) || (g_warm_avoid_bt != avoid_bluetooth);
+    if (changed) {
+        snprintf(g_warm_pref, sizeof(g_warm_pref), "%s", next_pref);
+        g_warm_avoid_bt = avoid_bluetooth;
+        if (g_cap_thread) {
+            InterlockedExchange(&g_warm_reopen, 1);
+        }
+    }
+    if (!g_cap_thread) {
+        InterlockedExchange(&g_warm_shutdown, 0);
+        InterlockedExchange(&g_warm_reopen, 0);
+        g_cap_thread = CreateThread(NULL, 0, capture_thread_main, NULL, 0, NULL);
+    }
+}
+
+void hush_audio_warmup(const char* preferred_name, int32_t avoid_bluetooth) {
+    ensure_audio_init();
+    EnterCriticalSection(&g_cap_cs);
+    ensure_warm_capture_locked(preferred_name, avoid_bluetooth);
+    LeaveCriticalSection(&g_cap_cs);
 }
 
 int32_t hush_audio_start_capture(const char* preferred_name, int32_t avoid_bluetooth, int32_t other_audio_mode) {
     ensure_audio_init();
-    if (InterlockedCompareExchange(&g_capturing, 1, 0) != 0) {
+    EnterCriticalSection(&g_cap_cs);
+    ensure_warm_capture_locked(preferred_name, avoid_bluetooth);
+    if (!g_cap_thread) {
+        LeaveCriticalSection(&g_cap_cs);
+        return 0;
+    }
+    if (InterlockedCompareExchange(&g_capturing, 0, 0) != 0) {
+        LeaveCriticalSection(&g_cap_cs);
         return 1;
     }
-    if (g_dev_count == 0) hush_audio_refresh_devices();
 
+    /* Seed the start of the recording with up to 120ms of warm pre-roll so the first syllable is never lost! */
+    float seed[1920];
+    int32_t seed_n = 0;
     EnterCriticalSection(&g_pcm_cs);
     g_pcm_len = 0;
     memset(g_bars, 0, sizeof(g_bars));
+    int32_t take = g_preroll_len < 1920 ? g_preroll_len : 1920;
+    if (take > 0) {
+        int32_t start = (g_preroll_pos - take + PREROLL_CAP) % PREROLL_CAP;
+        for (int32_t i = 0; i < take; i++) {
+            seed[i] = g_preroll[(start + i) % PREROLL_CAP];
+        }
+        seed_n = take;
+    }
+    g_preroll_len = 0;
+    g_preroll_pos = 0;
     LeaveCriticalSection(&g_pcm_cs);
+
     reset_dsp_state();
     g_live_level = 0.0f;
+    if (seed_n > 0) {
+        update_visual_bars_16k(seed, seed_n);
+        append_pcm_samples(seed, seed_n);
+    }
+
     InterlockedExchange(&g_stop_req, 0);
+    InterlockedExchange(&g_capturing, 1);
+    LeaveCriticalSection(&g_cap_cs);
 
-    CaptureStartArgs* args = (CaptureStartArgs*)calloc(1, sizeof(CaptureStartArgs));
-    if (!args) {
-        InterlockedExchange(&g_capturing, 0);
-        return 0;
-    }
-    if (preferred_name && preferred_name[0]) {
-        snprintf(args->preferred, sizeof(args->preferred), "%s", preferred_name);
-    }
-    args->avoid_bluetooth = avoid_bluetooth;
-    args->other_audio_mode = other_audio_mode;
-
-    g_cap_thread = CreateThread(NULL, 0, capture_thread_main, args, 0, NULL);
-    if (!g_cap_thread) {
-        free(args);
-        InterlockedExchange(&g_capturing, 0);
-        return 0;
+    if (other_audio_mode > 0) {
+        HANDLE th = CreateThread(NULL, 0, engage_other_audio_worker, (LPVOID)(intptr_t)other_audio_mode, 0, NULL);
+        if (th) CloseHandle(th);
     }
     return 1;
 }
 
 int32_t hush_audio_stop_capture(void) {
     ensure_audio_init();
+    EnterCriticalSection(&g_cap_cs);
     InterlockedExchange(&g_stop_req, 1);
-    if (g_cap_thread) {
-        WaitForSingleObject(g_cap_thread, 2500);
-        CloseHandle(g_cap_thread);
-        g_cap_thread = NULL;
-    }
     InterlockedExchange(&g_capturing, 0);
-    return g_pcm_len;
+    LeaveCriticalSection(&g_cap_cs);
+
+    g_live_level = 0.0f;
+    EnterCriticalSection(&g_pcm_cs);
+    memset(g_bars, 0, sizeof(g_bars));
+    int32_t total = g_pcm_len;
+    LeaveCriticalSection(&g_pcm_cs);
+
+    HANDLE th = CreateThread(NULL, 0, release_other_audio_worker, NULL, 0, NULL);
+    if (th) CloseHandle(th);
+    return total;
 }
 
 int32_t hush_audio_is_capturing(void) {
@@ -895,9 +1022,29 @@ void hush_audio_unlock_pcm(void) {
     LeaveCriticalSection(&g_pcm_cs);
 }
 
+int32_t hush_audio_copy_pcm_range(int32_t offset, float* out_buf, int32_t max_count) {
+    ensure_audio_init();
+    if (!out_buf || max_count <= 0 || offset < 0) return 0;
+    EnterCriticalSection(&g_pcm_cs);
+    int32_t avail = (g_pcm_buf && offset < g_pcm_len) ? (g_pcm_len - offset) : 0;
+    int32_t n = avail < max_count ? avail : max_count;
+    if (n > 0) {
+        memcpy(out_buf, g_pcm_buf + offset, (size_t)n * sizeof(float));
+    }
+    LeaveCriticalSection(&g_pcm_cs);
+    return n;
+}
+
 static CRITICAL_SECTION g_chime_cs;
-static int              g_chime_cs_init = 0;
+static volatile LONG    g_chime_cs_init = 0;
+static volatile LONG    g_chime_gen = 0;
 static uint8_t*         g_chime_mem = NULL;
+
+typedef struct {
+    char  path[MAX_PATH * 2];
+    float volume;
+    LONG  gen;
+} ChimeJob;
 
 static void write_u16_le(uint8_t* p, uint16_t v) {
     p[0] = (uint8_t)(v & 0xFF);
@@ -997,33 +1144,73 @@ static uint8_t* build_synth_chime_wav(const char* name, float gain) {
     return wav;
 }
 
-/* Load WAV file into memory and attenuate PCM16 samples by gain so volume slider works accurately */
-static uint8_t* load_scaled_wav(const char* wav_path, float gain) {
-    WCHAR wpath[MAX_PATH * 2];
-    if (MultiByteToWideChar(CP_UTF8, 0, wav_path, -1, wpath, MAX_PATH * 2) <= 0) return NULL;
-    FILE* f = _wfopen(wpath, L"rb");
-    if (!f) return NULL;
-    fseek(f, 0, SEEK_END);
-    long fsz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (fsz < 44 || fsz > 4 * 1024 * 1024) { fclose(f); return NULL; }
-    uint8_t* buf = (uint8_t*)malloc((size_t)fsz);
-    if (!buf) { fclose(f); return NULL; }
-    if ((long)fread(buf, 1, (size_t)fsz, f) != fsz) { free(buf); fclose(f); return NULL; }
-    fclose(f);
+/* Small RAM cache for raw WAV assets so chimes never stall on disk I/O */
+#define WAV_CACHE_SLOTS 4
+typedef struct {
+    char     path[512];
+    uint8_t* raw;
+    size_t   size;
+} WavCacheSlot;
+static WavCacheSlot g_wav_cache[WAV_CACHE_SLOTS];
+static int          g_wav_cache_next = 0;
 
-    if (memcmp(buf, "RIFF", 4) != 0 || memcmp(buf + 8, "WAVE", 4) != 0) {
-        free(buf);
-        return NULL;
+/* Load WAV file into memory (cached) and attenuate PCM samples by gain */
+static uint8_t* load_scaled_wav(const char* wav_path, float gain) {
+    uint8_t* buf = NULL;
+    size_t fsz = 0;
+
+    EnterCriticalSection(&g_chime_cs);
+    for (int i = 0; i < WAV_CACHE_SLOTS; i++) {
+        if (g_wav_cache[i].raw && strcmp(g_wav_cache[i].path, wav_path) == 0) {
+            fsz = g_wav_cache[i].size;
+            buf = (uint8_t*)malloc(fsz);
+            if (buf) memcpy(buf, g_wav_cache[i].raw, fsz);
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_chime_cs);
+
+    if (!buf) {
+        WCHAR wpath[MAX_PATH * 2];
+        if (MultiByteToWideChar(CP_UTF8, 0, wav_path, -1, wpath, MAX_PATH * 2) <= 0) return NULL;
+        FILE* f = _wfopen(wpath, L"rb");
+        if (!f) return NULL;
+        fseek(f, 0, SEEK_END);
+        long sz = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        if (sz < 44 || sz > 4 * 1024 * 1024) { fclose(f); return NULL; }
+        fsz = (size_t)sz;
+        buf = (uint8_t*)malloc(fsz);
+        if (!buf) { fclose(f); return NULL; }
+        if (fread(buf, 1, fsz, f) != fsz) { free(buf); fclose(f); return NULL; }
+        fclose(f);
+
+        if (memcmp(buf, "RIFF", 4) != 0 || memcmp(buf + 8, "WAVE", 4) != 0) {
+            free(buf);
+            return NULL;
+        }
+
+        uint8_t* copy = (uint8_t*)malloc(fsz);
+        if (copy) {
+            memcpy(copy, buf, fsz);
+            EnterCriticalSection(&g_chime_cs);
+            int slot = g_wav_cache_next % WAV_CACHE_SLOTS;
+            g_wav_cache_next++;
+            free(g_wav_cache[slot].raw);
+            g_wav_cache[slot].raw = copy;
+            g_wav_cache[slot].size = fsz;
+            snprintf(g_wav_cache[slot].path, sizeof(g_wav_cache[slot].path), "%s", wav_path);
+            LeaveCriticalSection(&g_chime_cs);
+        }
     }
 
     uint16_t audio_fmt = 1, bps = 16;
     size_t pos = 12;
-    while (pos + 8 <= (size_t)fsz) {
+    while (pos + 8 <= fsz) {
         uint32_t csize = (uint32_t)buf[pos + 4] | ((uint32_t)buf[pos + 5] << 8)
                        | ((uint32_t)buf[pos + 6] << 16) | ((uint32_t)buf[pos + 7] << 24);
         size_t body = pos + 8;
-        if (body + csize > (size_t)fsz) break;
+        if (body + csize > fsz) break;
         if (memcmp(buf + pos, "fmt ", 4) == 0 && csize >= 16) {
             audio_fmt = (uint16_t)(buf[body] | (buf[body + 1] << 8));
             bps       = (uint16_t)(buf[body + 14] | (buf[body + 15] << 8));
@@ -1054,37 +1241,62 @@ static uint8_t* load_scaled_wav(const char* wav_path, float gain) {
     return buf;
 }
 
-int32_t hush_audio_play_chime(const char* wav_path, float volume) {
-    if (!wav_path || !wav_path[0] || volume <= 0.001f) return 0;
-    if (!g_chime_cs_init) {
-        InitializeCriticalSection(&g_chime_cs);
-        g_chime_cs_init = 1;
-    }
+static DWORD WINAPI chime_worker_main(LPVOID param) {
+    ChimeJob* job = (ChimeJob*)param;
+    if (!job) return 0;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 
-    /* Smooth perceptual quadratic curve with gentle ceiling so chimes are crisp, never loud */
-    float v = volume;
+    /* Smooth perceptual curve with crisp audibility across laptop & headphone speakers */
+    float v = job->volume;
     if (v < 0.0f) v = 0.0f;
     if (v > 1.0f) v = 1.0f;
-    float gain = (0.04f + 0.96f * v * v) * 0.48f;
+    float gain = (0.16f + 0.84f * v * v) * 0.82f;
 
     uint8_t* next_wav = NULL;
-    if (strncmp(wav_path, "synth:", 6) == 0) {
-        next_wav = build_synth_chime_wav(wav_path + 6, gain);
+    if (strncmp(job->path, "synth:", 6) == 0) {
+        next_wav = build_synth_chime_wav(job->path + 6, gain);
     } else {
-        next_wav = load_scaled_wav(wav_path, gain);
+        next_wav = load_scaled_wav(job->path, gain);
     }
-    if (!next_wav) return 0;
 
-    EnterCriticalSection(&g_chime_cs);
-    PlaySoundW(NULL, NULL, 0);
-    if (g_chime_mem) {
-        free(g_chime_mem);
-        g_chime_mem = NULL;
+    if (next_wav) {
+        EnterCriticalSection(&g_chime_cs);
+        if (InterlockedCompareExchange(&g_chime_gen, 0, 0) == job->gen) {
+            PlaySoundW(NULL, NULL, 0);
+            if (g_chime_mem) {
+                free(g_chime_mem);
+                g_chime_mem = NULL;
+            }
+            g_chime_mem = next_wav;
+            PlaySoundW((LPCWSTR)g_chime_mem, NULL, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+        } else {
+            free(next_wav);
+        }
+        LeaveCriticalSection(&g_chime_cs);
     }
-    g_chime_mem = next_wav;
-    BOOL ok = PlaySoundW((LPCWSTR)g_chime_mem, NULL, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
-    LeaveCriticalSection(&g_chime_cs);
-    return ok ? 1 : 0;
+    free(job);
+    return 0;
+}
+
+int32_t hush_audio_play_chime(const char* wav_path, float volume) {
+    if (!wav_path || !wav_path[0] || volume <= 0.001f) return 0;
+    if (InterlockedCompareExchange(&g_chime_cs_init, 1, 0) == 0) {
+        InitializeCriticalSection(&g_chime_cs);
+    }
+
+    ChimeJob* job = (ChimeJob*)calloc(1, sizeof(ChimeJob));
+    if (!job) return 0;
+    snprintf(job->path, sizeof(job->path), "%s", wav_path);
+    job->volume = volume;
+    job->gen = InterlockedIncrement(&g_chime_gen);
+
+    HANDLE th = CreateThread(NULL, 0, chime_worker_main, job, 0, NULL);
+    if (!th) {
+        free(job);
+        return 0;
+    }
+    CloseHandle(th);
+    return 1;
 }
 
 /* Decode standard RIFF WAV (PCM16/24/32 or Float32, any channels/sample rate) into g_pcm_buf */

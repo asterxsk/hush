@@ -1,6 +1,6 @@
 Package {
     name: "hush"
-    version: "0.2.6"
+    version: "0.2.7"
     entry: "hush.main.main"
     src: "src"
     windows: Windows {
@@ -14,6 +14,7 @@ Package {
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "motion", source: .Blood }
         Dep { name: "poraui.core", source: .Path { path: "third_party/poraui/bindings/blood/packages/core" } }
         Dep { name: "poraui.theme", source: .Path { path: "third_party/poraui/bindings/blood/packages/theme" } }
         Dep { name: "poraui", source: .Path { path: "third_party/poraui/bindings/blood/packages/components" } }

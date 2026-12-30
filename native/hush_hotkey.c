@@ -69,6 +69,7 @@ static uint8_t  g_win_chord_masked = 0;
 
 static HANDLE g_hook_thread = NULL;
 static DWORD  g_hook_tid = 0;
+static volatile LONG g_ui_tid = 0;
 static HANDLE g_ready_evt = NULL;
 
 static void ring_push(int32_t kind, int32_t target, uint64_t time_ms, const char* text) {
@@ -90,6 +91,10 @@ static void ring_push(int32_t kind, int32_t target, uint64_t time_ms, const char
     }
     MemoryBarrier();
     g_ring_head = next;
+    DWORD ui_tid = (DWORD)InterlockedCompareExchange(&g_ui_tid, 0, 0);
+    if (ui_tid != 0) {
+        PostThreadMessageW(ui_tid, WM_NULL, 0, 0);
+    }
 }
 
 static uint16_t norm_vk(uint16_t vk) {
@@ -189,7 +194,14 @@ static int sc_matches_exact(const ParsedShortcut* sc, uint16_t trigger_vk) {
     if (!sc_contains_vk(sc, trigger_vk)) return 0;
     if (!sc_satisfied(sc)) return 0;
     for (int vk = 1; vk < 256; vk++) {
-        if (g_pressed[vk] && !sc_contains_vk(sc, (uint16_t)vk)) return 0;
+        if (g_pressed[vk] && !sc_contains_vk(sc, (uint16_t)vk)) {
+            /* Self-heal stale g_pressed entries from missed key-ups (AltGr/UAC/focus shifts) */
+            if ((GetAsyncKeyState(vk) & 0x8000) == 0) {
+                g_pressed[vk] = 0;
+            } else {
+                return 0;
+            }
+        }
     }
     return 1;
 }
@@ -455,10 +467,10 @@ static LRESULT CALLBACK ll_keyboard_proc(int code, WPARAM wparam, LPARAM lparam)
 
     uint16_t vk = norm_vk(raw_vk);
 
-    /* Secondary timestamp-paired AltGr guard (<= 5 ms between LCtrl & RMENU) */
+    /* Secondary timestamp-paired AltGr guard (<= 25 ms between LCtrl & RMENU) */
     if (is_down && vk == VK_LCONTROL && !g_pressed[VK_LCONTROL]) {
         g_last_lctrl_ms = ts;
-    } else if (is_down && vk == VK_RMENU && g_pressed[VK_LCONTROL] && (ts - g_last_lctrl_ms) <= 5) {
+    } else if (is_down && vk == VK_RMENU && g_pressed[VK_LCONTROL] && (ts - g_last_lctrl_ms) <= 25) {
         g_pressed[VK_LCONTROL] = 0;
         g_altgr_paired_lctrl = 1;
         /* Remove stray LCtrl from capture chord if present */
@@ -685,6 +697,7 @@ static DWORD WINAPI hook_thread_main(LPVOID unused) {
 }
 
 int32_t hush_hotkey_init(const char* transcribe, const char* cancel, const char* paste_last, int32_t alt_side) {
+    InterlockedExchange(&g_ui_tid, (LONG)GetCurrentThreadId());
     if (InterlockedCompareExchange(&g_cs_inited, 1, 0) == 0) {
         InitializeCriticalSection(&g_cfg_cs);
     }
@@ -760,6 +773,9 @@ int32_t hush_hotkey_is_active(void) {
 }
 
 int32_t hush_hotkey_poll(int32_t* out_target, uint64_t* out_time_ms, char* out_text, uint64_t out_cap) {
+    if (InterlockedCompareExchange(&g_ui_tid, 0, 0) == 0) {
+        InterlockedExchange(&g_ui_tid, (LONG)GetCurrentThreadId());
+    }
     LONG tail = g_ring_tail;
     if (tail == g_ring_head) return HUSH_HK_NONE;
     MemoryBarrier();

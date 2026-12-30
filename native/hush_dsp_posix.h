@@ -317,6 +317,18 @@ void hush_audio_unlock_pcm(void) {
     pthread_mutex_unlock(&g_pcm_mtx);
 }
 
+int32_t hush_audio_copy_pcm_range(int32_t offset, float* out_buf, int32_t max_count) {
+    if (!out_buf || max_count <= 0 || offset < 0) return 0;
+    pthread_mutex_lock(&g_pcm_mtx);
+    int32_t avail = (g_pcm_buf && offset < g_pcm_len) ? (g_pcm_len - offset) : 0;
+    int32_t n = avail < max_count ? avail : max_count;
+    if (n > 0) {
+        memcpy(out_buf, g_pcm_buf + offset, (size_t)n * sizeof(float));
+    }
+    pthread_mutex_unlock(&g_pcm_mtx);
+    return n;
+}
+
 float hush_audio_get_level(void) {
     return g_live_level;
 }

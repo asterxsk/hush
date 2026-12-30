@@ -70,7 +70,15 @@ priv fn choice_indicator<Msg>(mut v: ui.View<Msg>, owner: ui.Id, hovered: bool, 
                 else if checked { c.foreground }
                 else if t.is_dark() { t.muted }
                 else { poraui.core.rgba32(0xffffffff) }
-            let thumb = ui.Style { corners: .Capsule, bg: .Some(ink(thumb_fill)), shadow_blur: 2.0, shadow_alpha: 0.18, shadow_dy: 1.0 }
+            let thumb_rim = ui.GlassRim {
+                width: 0.9, glow_spread: 3.0, glow: 0.08, prism: 0.34, sheen: 0.90, corner: 0.72,
+                wash: if t.is_dark() { 0.06 } else { 0.14 },
+            }
+            let thumb = ui.Style {
+                corners: .Capsule, glass: .Pill, bg: .Some(ink(thumb_fill))
+                shadow_blur: 3.0, shadow_alpha: 0.22, shadow_dy: 1.0
+                glass_rim: .Some(thumb_rim)
+            }
             v.rect("thumb", ui.Box { w: .Fixed(tw), h: .Fixed(th), style: v.style(thumb) })
         } else if kind == .Radio {
             let dot_scale = v.spring("dot_scale", if checked { 1.0 } else { 0.0 }, motion.SWIFT)

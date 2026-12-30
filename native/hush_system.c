@@ -14,6 +14,7 @@
 #include <ctype.h>
 
 static HANDLE g_single_mutex = NULL;
+static HWND   g_last_external_hwnd = NULL;
 
 static int utf8_to_wide(const char* u8, WCHAR* out, int cap) {
     if (!u8 || !out || cap <= 0) return 0;
@@ -25,6 +26,26 @@ static int wide_to_utf8(const WCHAR* ws, char* out, int cap) {
     int n = WideCharToMultiByte(CP_UTF8, 0, ws, -1, out, cap, NULL, NULL);
     if (n <= 0) { out[0] = '\0'; return 0; }
     return n - 1;
+}
+
+/* Prevent Windows 11 EcoQoS / background timer coalescing when hidden in the tray
+ * so global double-tap hotkeys, audio capture, and chimes always fire with <16ms latency. */
+static void disable_win_power_throttling(void) {
+    typedef BOOL (WINAPI *PFN_SetProcessInformation)(HANDLE, PROCESS_INFORMATION_CLASS, LPVOID, DWORD);
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    if (!k32) return;
+    PFN_SetProcessInformation pSetProcInfo =
+        (PFN_SetProcessInformation)GetProcAddress(k32, "SetProcessInformation");
+    if (!pSetProcInfo) return;
+    struct {
+        ULONG Version;
+        ULONG ControlMask;
+        ULONG StateMask;
+    } pt;
+    pt.Version = 1; /* PROCESS_POWER_THROTTLING_CURRENT_VERSION */
+    pt.ControlMask = 0x1 | 0x4; /* EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION */
+    pt.StateMask = 0; /* Disable both throttling mechanisms */
+    pSetProcInfo(GetCurrentProcess(), (PROCESS_INFORMATION_CLASS)4 /* ProcessPowerThrottling */, &pt, (DWORD)sizeof(pt));
 }
 
 int32_t hush_sys_single_instance(void) {
@@ -41,6 +62,7 @@ int32_t hush_sys_single_instance(void) {
         }
         return 0;
     }
+    disable_win_power_throttling();
     return 1;
 }
 
@@ -110,6 +132,9 @@ int32_t hush_sys_foreground_app(char* out_buf, uint64_t out_cap) {
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
     if (!pid) return 0;
+    if (pid != GetCurrentProcessId()) {
+        g_last_external_hwnd = hwnd;
+    }
     HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!hp) return 0;
     WCHAR exe[MAX_PATH * 2];
@@ -268,6 +293,16 @@ int32_t hush_sys_deliver_text(const char* utf8_text, int32_t paste_method, int32
     if (paste_method == 4) {
         return set_clipboard_utf8(utf8_text) ? 2 : 0; /* CopiedOnly */
     }
+    /* If user clicked HUD Tick button, ensure focus returns to the target app before pasting */
+    {
+        HWND cur_fg = GetForegroundWindow();
+        DWORD fg_pid = 0;
+        if (cur_fg) GetWindowThreadProcessId(cur_fg, &fg_pid);
+        if ((!cur_fg || fg_pid == GetCurrentProcessId()) && g_last_external_hwnd && IsWindow(g_last_external_hwnd)) {
+            SetForegroundWindow(g_last_external_hwnd);
+            Sleep(35);
+        }
+    }
     wait_modifiers_up();
 
     if (paste_method == 3) {
@@ -348,6 +383,13 @@ int32_t hush_sys_open_path(const char* utf8_path) {
     if (utf8_to_wide(utf8_path, wp, 1024) <= 0) return 0;
     HINSTANCE r = ShellExecuteW(NULL, L"open", wp, NULL, NULL, SW_SHOWNORMAL);
     return ((intptr_t)r > 32) ? 1 : 0;
+}
+
+int32_t hush_sys_delete_file(const char* utf8_path) {
+    if (!utf8_path || !utf8_path[0]) return 0;
+    WCHAR wp[1024];
+    if (utf8_to_wide(utf8_path, wp, 1024) <= 0) return 0;
+    return DeleteFileW(wp) ? 1 : 0;
 }
 
 int32_t hush_sys_pick_audio_file(char* out_buf, uint64_t out_cap) {
@@ -521,13 +563,15 @@ void hush_sys_tray_shutdown(void) {
     }
 }
 
-/* ---- Background WinHTTP Model Downloader with BCrypt SHA-256 Verification ---- */
+/* ---- Background WinHTTP Model Downloader with Pause/Resume & BCrypt SHA-256 Verification ---- */
 static volatile LONG     g_dl_state = HUSH_DL_IDLE;
 static volatile LONG     g_dl_cancel = 0;
+static volatile LONG     g_dl_pause = 0;
 static volatile uint64_t g_dl_received = 0;
 static volatile uint64_t g_dl_total = 0;
 static volatile uint64_t g_dl_bps = 0;
 static char              g_dl_err[512];
+static WCHAR             g_dl_last_part[1040];
 static HANDLE            g_dl_thread = NULL;
 
 typedef struct {
@@ -550,15 +594,23 @@ static void ensure_parent_dir(const WCHAR* wdest) {
 static DWORD WINAPI download_worker_main(LPVOID param) {
     DownloadJob* job = (DownloadJob*)param;
     g_dl_err[0] = '\0';
-    g_dl_received = 0;
-    g_dl_total = 0;
     g_dl_bps = 0;
 
     WCHAR wurl[1024], wdest[1024], wpart[1040];
     utf8_to_wide(job->url, wurl, 1024);
     utf8_to_wide(job->dest, wdest, 1024);
     swprintf(wpart, 1040, L"%s.part", wdest);
+    wcsncpy(g_dl_last_part, wpart, 1039);
+    g_dl_last_part[1039] = 0;
     ensure_parent_dir(wdest);
+
+    /* Check for existing partial file to resume via HTTP Range */
+    uint64_t existing_bytes = 0;
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (GetFileAttributesExW(wpart, GetFileExInfoStandard, &fad) &&
+        !(fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        existing_bytes = ((uint64_t)fad.nFileSizeHigh << 32) | (uint64_t)fad.nFileSizeLow;
+    }
 
     URL_COMPONENTS uc;
     memset(&uc, 0, sizeof(uc));
@@ -585,6 +637,12 @@ static DWORD WINAPI download_worker_main(LPVOID param) {
     BCRYPT_HASH_HANDLE hHash = NULL;
     FILE* outf = NULL;
 
+    if (hRequest && existing_bytes > 0) {
+        WCHAR range_hdr[128];
+        swprintf(range_hdr, 128, L"Range: bytes=%llu-\r\n", (unsigned long long)existing_bytes);
+        WinHttpAddRequestHeaders(hRequest, range_hdr, (DWORD)-1, WINHTTP_ADDREQ_FLAG_ADD);
+    }
+
     if (!hRequest || !WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
         !WinHttpReceiveResponse(hRequest, NULL)) {
         snprintf(g_dl_err, sizeof(g_dl_err), "HTTP download connection failed (err %lu)", GetLastError());
@@ -593,21 +651,20 @@ static DWORD WINAPI download_worker_main(LPVOID param) {
 
     DWORD status = 0, st_sz = sizeof(status);
     WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, NULL, &status, &st_sz, NULL);
-    if (status < 200 || status >= 300) {
+    int resuming = (status == 206 && existing_bytes > 0);
+    if (status == 416 && existing_bytes > 0) {
+        /* Already fully downloaded on disk — jump straight to SHA-256 verification */
+        resuming = 1;
+    } else if (status < 200 || status >= 300) {
         snprintf(g_dl_err, sizeof(g_dl_err), "Server returned HTTP %lu", status);
         goto fail;
     }
 
     WCHAR cl_buf[64] = {0};
     DWORD cl_sz = sizeof(cl_buf);
+    uint64_t content_len = 0;
     if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_CONTENT_LENGTH, NULL, cl_buf, &cl_sz, NULL)) {
-        g_dl_total = _wcstoui64(cl_buf, NULL, 10);
-    }
-
-    outf = _wfopen(wpart, L"wb");
-    if (!outf) {
-        snprintf(g_dl_err, sizeof(g_dl_err), "Could not open destination file for writing");
-        goto fail;
+        content_len = _wcstoui64(cl_buf, NULL, 10);
     }
 
     if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, NULL, 0) != 0 ||
@@ -617,13 +674,58 @@ static DWORD WINAPI download_worker_main(LPVOID param) {
     }
 
     uint8_t* buf = (uint8_t*)malloc(131072);
+    if (!buf) {
+        snprintf(g_dl_err, sizeof(g_dl_err), "Out of memory");
+        goto fail;
+    }
+
+    if (resuming) {
+        g_dl_received = existing_bytes;
+        if (content_len > 0) g_dl_total = existing_bytes + content_len;
+        /* Hash existing bytes on disk so final SHA-256 verification covers the entire file */
+        FILE* rf = _wfopen(wpart, L"rb");
+        if (!rf) {
+            free(buf);
+            snprintf(g_dl_err, sizeof(g_dl_err), "Could not read partial file to resume");
+            goto fail;
+        }
+        size_t rd = 0;
+        while ((rd = fread(buf, 1, 131072, rf)) > 0) {
+            BCryptHashData(hHash, buf, (ULONG)rd, 0);
+        }
+        fclose(rf);
+        outf = _wfopen(wpart, L"ab");
+    } else {
+        g_dl_received = 0;
+        if (content_len > 0) g_dl_total = content_len;
+        outf = _wfopen(wpart, L"wb");
+    }
+
+    if (!outf) {
+        free(buf);
+        snprintf(g_dl_err, sizeof(g_dl_err), "Could not open destination file for writing");
+        goto fail;
+    }
+
+    uint64_t session_bytes = 0;
     ULONGLONG t_start = GetTickCount64();
     DWORD avail = 0;
-    while (WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0) {
+    while (status != 416 && WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0) {
         if (InterlockedCompareExchange(&g_dl_cancel, 0, 0)) {
             free(buf);
-            snprintf(g_dl_err, sizeof(g_dl_err), "Download cancelled");
-            goto fail;
+            fclose(outf); outf = NULL;
+            DeleteFileW(wpart);
+            g_dl_received = 0;
+            g_dl_bps = 0;
+            InterlockedExchange(&g_dl_state, HUSH_DL_IDLE);
+            goto cleanup;
+        }
+        if (InterlockedCompareExchange(&g_dl_pause, 0, 0)) {
+            free(buf);
+            fclose(outf); outf = NULL;
+            g_dl_bps = 0;
+            InterlockedExchange(&g_dl_state, HUSH_DL_PAUSED);
+            goto cleanup;
         }
         DWORD to_read = avail > 131072 ? 131072 : avail;
         DWORD got = 0;
@@ -640,11 +742,25 @@ static DWORD WINAPI download_worker_main(LPVOID param) {
         }
         BCryptHashData(hHash, buf, got, 0);
         g_dl_received += got;
+        session_bytes += got;
         ULONGLONG elapsed = GetTickCount64() - t_start;
-        if (elapsed > 100) g_dl_bps = (g_dl_received * 1000ULL) / elapsed;
+        if (elapsed > 100) g_dl_bps = (session_bytes * 1000ULL) / elapsed;
     }
     free(buf);
     fclose(outf); outf = NULL;
+
+    if (InterlockedCompareExchange(&g_dl_cancel, 0, 0)) {
+        DeleteFileW(wpart);
+        g_dl_received = 0;
+        g_dl_bps = 0;
+        InterlockedExchange(&g_dl_state, HUSH_DL_IDLE);
+        goto cleanup;
+    }
+    if (InterlockedCompareExchange(&g_dl_pause, 0, 0)) {
+        g_dl_bps = 0;
+        InterlockedExchange(&g_dl_state, HUSH_DL_PAUSED);
+        goto cleanup;
+    }
 
     InterlockedExchange(&g_dl_state, HUSH_DL_VERIFYING);
     uint8_t digest[32];
@@ -660,12 +776,15 @@ static DWORD WINAPI download_worker_main(LPVOID param) {
     }
 
     MoveFileExW(wpart, wdest, MOVEFILE_REPLACE_EXISTING);
+    g_dl_last_part[0] = 0;
     InterlockedExchange(&g_dl_state, HUSH_DL_DONE);
     goto cleanup;
 
 fail:
     if (outf) { fclose(outf); outf = NULL; }
-    DeleteFileW(wpart);
+    if (!InterlockedCompareExchange(&g_dl_pause, 0, 0)) {
+        DeleteFileW(wpart);
+    }
     InterlockedExchange(&g_dl_state, HUSH_DL_ERROR);
 
 cleanup:
@@ -682,11 +801,13 @@ int32_t hush_sys_download_start(const char* url, const char* dest_path, const ch
     if (!url || !dest_path) return 0;
     if (InterlockedCompareExchange(&g_dl_state, HUSH_DL_RUNNING, HUSH_DL_IDLE) != HUSH_DL_IDLE &&
         InterlockedCompareExchange(&g_dl_state, HUSH_DL_RUNNING, HUSH_DL_DONE) != HUSH_DL_DONE &&
-        InterlockedCompareExchange(&g_dl_state, HUSH_DL_RUNNING, HUSH_DL_ERROR) != HUSH_DL_ERROR) {
+        InterlockedCompareExchange(&g_dl_state, HUSH_DL_RUNNING, HUSH_DL_ERROR) != HUSH_DL_ERROR &&
+        InterlockedCompareExchange(&g_dl_state, HUSH_DL_RUNNING, HUSH_DL_PAUSED) != HUSH_DL_PAUSED) {
         return 0;
     }
     if (g_dl_thread) { WaitForSingleObject(g_dl_thread, 2000); CloseHandle(g_dl_thread); g_dl_thread = NULL; }
     InterlockedExchange(&g_dl_cancel, 0);
+    InterlockedExchange(&g_dl_pause, 0);
 
     DownloadJob* job = (DownloadJob*)calloc(1, sizeof(DownloadJob));
     if (!job) { InterlockedExchange(&g_dl_state, HUSH_DL_IDLE); return 0; }
@@ -698,8 +819,20 @@ int32_t hush_sys_download_start(const char* url, const char* dest_path, const ch
     return g_dl_thread ? 1 : 0;
 }
 
+void hush_sys_download_pause(void) {
+    InterlockedExchange(&g_dl_pause, 1);
+}
+
 void hush_sys_download_cancel(void) {
     InterlockedExchange(&g_dl_cancel, 1);
+    if (InterlockedCompareExchange(&g_dl_state, HUSH_DL_IDLE, HUSH_DL_PAUSED) == HUSH_DL_PAUSED) {
+        if (g_dl_last_part[0]) {
+            DeleteFileW(g_dl_last_part);
+            g_dl_last_part[0] = 0;
+        }
+        g_dl_received = 0;
+        g_dl_bps = 0;
+    }
 }
 
 int32_t hush_sys_download_poll(uint64_t* out_received, uint64_t* out_total, uint64_t* out_bps,

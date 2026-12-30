@@ -59,6 +59,7 @@ pub struct Settings {
     pub theme: str                // "dark" | "blood"
     pub hud_style: str            // "blood_pulse" | "hex_pearl" | "hex_ember" | "ghost_matrix" | "silk_braid" | "horizon_line"
     pub hud_position: str         // "bottom" | "top" | "hidden"
+    pub live_preview: bool        // show Hex-style expanded single-line live text when streaming/partial text arrives
 
     // Autocorrect / Smart Cleanup
     pub cleanup_mode: str         // "local" | "off" | "cloud_groq" | "cloud_custom"
@@ -67,6 +68,7 @@ pub struct Settings {
     pub self_corrections: bool
     pub format_lists: bool
     pub paired_quotes: bool
+    pub spoken_punctuation: bool  // convert spoken punctuation ("A slash B" -> "A/B", "comma", "question mark", etc.)
     pub strip_asterisks: bool
     pub auto_capitalize: bool
 
@@ -129,6 +131,7 @@ pub fn default_settings(default_models_dir: str) -> Settings {
         theme: "blood",
         hud_style: "blood_pulse",
         hud_position: "bottom",
+        live_preview: true,
 
         cleanup_mode: "local",
         remove_fillers: true,
@@ -136,6 +139,7 @@ pub fn default_settings(default_models_dir: str) -> Settings {
         self_corrections: true,
         format_lists: true,
         paired_quotes: true,
+        spoken_punctuation: true,
         strip_asterisks: true,
         auto_capitalize: false,
 
@@ -157,9 +161,9 @@ pub fn default_settings(default_models_dir: str) -> Settings {
 }
 
 pub fn alt_side_code(side: str) -> i32 {
-    if side == "left" { 0 }
+    if side == "left" { 1 }
     else if side == "right" { 2 }
-    else { 1 }
+    else { 0 }
 }
 
 pub fn other_audio_code(mode: str) -> i32 {
@@ -282,6 +286,7 @@ pub fn to_json(s: Settings) -> str {
     push_kv_str(mut out, "theme", s.theme, true)
     push_kv_str(mut out, "hud_style", s.hud_style, true)
     push_kv_str(mut out, "hud_position", s.hud_position, true)
+    push_kv_bool(mut out, "live_preview", s.live_preview, true)
 
     push_kv_str(mut out, "cleanup_mode", s.cleanup_mode, true)
     push_kv_bool(mut out, "remove_fillers", s.remove_fillers, true)
@@ -289,6 +294,7 @@ pub fn to_json(s: Settings) -> str {
     push_kv_bool(mut out, "self_corrections", s.self_corrections, true)
     push_kv_bool(mut out, "format_lists", s.format_lists, true)
     push_kv_bool(mut out, "paired_quotes", s.paired_quotes, true)
+    push_kv_bool(mut out, "spoken_punctuation", s.spoken_punctuation, true)
     push_kv_bool(mut out, "strip_asterisks", s.strip_asterisks, true)
     push_kv_bool(mut out, "auto_capitalize", s.auto_capitalize, true)
 
@@ -491,6 +497,7 @@ pub fn from_json(doc: str, default_models_dir: str) -> Settings {
     if json_find_string(doc, "theme") is .Some(v) { s.theme = v }
     if json_find_string(doc, "hud_style") is .Some(v) { s.hud_style = v }
     if json_find_string(doc, "hud_position") is .Some(v) { s.hud_position = v }
+    if json_find_bool(doc, "live_preview") is .Some(v) { s.live_preview = v }
 
     if json_find_string(doc, "cleanup_mode") is .Some(v) { s.cleanup_mode = v }
     if json_find_bool(doc, "remove_fillers") is .Some(v) { s.remove_fillers = v }
@@ -498,6 +505,7 @@ pub fn from_json(doc: str, default_models_dir: str) -> Settings {
     if json_find_bool(doc, "self_corrections") is .Some(v) { s.self_corrections = v }
     if json_find_bool(doc, "format_lists") is .Some(v) { s.format_lists = v }
     if json_find_bool(doc, "paired_quotes") is .Some(v) { s.paired_quotes = v }
+    if json_find_bool(doc, "spoken_punctuation") is .Some(v) { s.spoken_punctuation = v }
     if json_find_bool(doc, "strip_asterisks") is .Some(v) { s.strip_asterisks = v }
     if json_find_bool(doc, "auto_capitalize") is .Some(v) { s.auto_capitalize = v }
 

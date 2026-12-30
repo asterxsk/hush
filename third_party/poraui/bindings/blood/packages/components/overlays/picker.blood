@@ -17,6 +17,8 @@ pub enum PickerEvent {
     Query { value: str, trigger: ui.Id = ui.Id.none() }
     /// Focus, scroll, sort or activate a row.
     List { event: ListEvent }
+    /// Update measured viewport bounds of the trigger for detached collision-aware menus.
+    Anchor { rect: ui.Rect }
 }
 
 /// Persistent picker state. Keep one instance per control.
@@ -25,6 +27,8 @@ pub struct PickerState {
     pub data: Collection
     /// Panel visibility and focus restoration.
     pub overlay: OverlayState = OverlayState {}
+    /// Last measured viewport rectangle of the trigger control.
+    pub anchor_rect: Option<ui.Rect> = .None
     priv editing: bool = false
     priv returning: bool = false
     priv opened_by_key: bool = true
@@ -83,6 +87,9 @@ pub fn PickerState.apply<Msg>(mut state: PickerState, event: PickerEvent, mut cm
             state.data.search(value)
             state.overlay.open = true
         }
+        .Anchor(rect) => {
+            state.anchor_rect = .Some(rect)
+        }
         .List(row_event) => {
             if !state.overlay.open { return .None }
             if row_event is .Pick(index) {
@@ -126,6 +133,10 @@ pub struct Picker {
     pub invalid: bool = false
     /// Optional caller-supplied revision for retained menu content.
     pub revision: Option<u64> = .None
+    /// Preferred popup placement when anchored or detached, default BottomStart.
+    pub placement: poraui.core.Placement = .BottomStart
+    /// When true, render only the trigger inline and mount the popup at root via `select_menu`.
+    pub detached_menu: bool = false
 }
 
 @derive(Copy, Eq)
@@ -223,7 +234,16 @@ priv fn picker_field<Msg: std.Storable>(
         let empty = s.data.selected.len() == 0
         let click_press = if expanded { PickerEvent.Dismiss } else { PickerEvent.Open { trigger, first: ui.Id.none() } }
         let select_style = if empty { ui.Style { color: .Some(ink(t.field_placeholder)), ..style } } else { style }
-        v.button_box("action", text, .Fill, .Fill, v.style(select_style), send(move click_press))
+        let glass_select = ui.Style { squircle: true, transition: .Curve(motion.SWIFT.enter), ..select_style }
+        v.button_box("action", text, .Fill, .Fill, v.style(glass_select), send(move click_press))
+        if spec.detached_menu && !spec.disabled {
+            v.on_input { move e =>
+                match e.kind {
+                    .Down { .. } | .Focus => .Send(send(.Anchor(e.rect)))
+                    _ => .Pass
+                }
+            }
+        }
         if !spec.disabled {
             v.on_key(.Space, ui.Mods {}, send(if expanded { PickerEvent.Close } else { open_edge(s.data, trigger, rows, p, s.data.first_enabled) }))
             if !expanded { v.on_key(.Enter, ui.Mods {}, send(open_edge(s.data, trigger, rows, p, s.data.first_enabled))) }
@@ -297,7 +317,7 @@ priv fn picker_control<Msg: std.Clone + std.Storable>(
     let panel_w = if spec.menu_width.is_finite() && spec.menu_width > 0.0 { spec.menu_width }
         else if kind == .Dropdown { std.f32.max(spec.width, 220.0) }
         else { spec.width }
-    let position = Popover { anchor, width: panel_w, height, padding: menu_pad }
+    let position = Popover { anchor, placement: spec.placement, width: panel_w, height, padding: menu_pad }
     let panel = if root { position.resolve(ui.Size { w: v.width(), h: v.height() }, v.rtl()) }
         else { ui.Rect.new(0.0, anchor.h + 6.0, panel_w, height) }
     let style = ui.Style { overlay: root && open, blocks_input: root && open }
@@ -309,7 +329,7 @@ priv fn picker_control<Msg: std.Clone + std.Storable>(
         v.col("field", ui.Box { w: .Fixed(anchor.x + spec.width), pad: ui.Insets { top: anchor.y, left: anchor.x } }) { mut v =>
             v.stack("control", local) { mut v => picker_field(mut v, label, kind, state, t, spec, anchor.h, rows, send) }
         }
-        if open {
+        if open && !spec.detached_menu {
             v.key(.Escape, ui.Mods {}, send(.Close))
             let enter = layer_motion(motion.SWIFT, anchor_enter_dy(panel, anchor))
             v.col("place", ui.Box { w: .Fixed(panel.x + panel.w), pad: ui.Insets { left: panel.x, top: panel.y }, style: v.style(enter) }) { mut v =>
@@ -317,6 +337,30 @@ priv fn picker_control<Msg: std.Clone + std.Storable>(
                 v.col("panel", ui.Box { w: .Fixed(panel.w), pad: ui.Insets.all(menu_pad), style: v.style(panel_style) }) { mut v =>
                     list_box(mut v, "menu", state.data, t, opts) { e => send(.List(e)) }
                 }
+            }
+        }
+    }
+}
+
+/// Mount a detached, collision-aware Liquid Glass select menu inside the root viewport stack.
+pub fn select_menu<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, state: PickerState, t: poraui.theme.Theme, spec: Picker, send: (move PickerEvent) -> Msg) {
+    if !state.overlay.open || spec.disabled { return }
+    let anchor = state.anchor_rect ?? ui.Rect.new(std.f32.max(16.0, (v.width() - spec.width) * 0.5), std.f32.max(16.0, v.height() * 0.5), spec.width, 36.0)
+    let opts = ListBox { rows: spec.rows, row_height: spec.row_height, surface: false, revision: spec.revision }
+    let menu_pad: f32 = 8.0
+    let height = project(state.data, opts).height + menu_pad * 2.0
+    let panel_w = if spec.menu_width.is_finite() && spec.menu_width > 0.0 { spec.menu_width } else { spec.width }
+    let position = Popover { anchor, placement: spec.placement, width: panel_w, height, padding: menu_pad }
+    let panel = position.resolve(ui.Size { w: v.width(), h: v.height() }, v.rtl())
+    let layer_st = ui.Style { overlay: true, blocks_input: true }
+    v.stack(key, ui.Box { h: .Fill, style: v.style(layer_st) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, send(.Close))
+        let outside = dismiss_target(mut v, "outside", "Dismiss menu", send(.Dismiss))
+        let enter = layer_motion(motion.SWIFT, anchor_enter_dy(panel, anchor))
+        v.col("place", ui.Box { w: .Fixed(panel.x + panel.w), pad: ui.Insets { left: panel.x, top: panel.y }, style: v.style(enter) }) { mut v =>
+            let panel_style = floating(t, t.capped(t.radius * 3.0), motion.SWIFT, true).with_focus_for(outside)
+            v.col("panel", ui.Box { w: .Fixed(panel.w), pad: ui.Insets.all(menu_pad), style: v.style(panel_style) }) { mut v =>
+                list_box(mut v, "menu", state.data, t, opts) { e => send(.List(e)) }
             }
         }
     }

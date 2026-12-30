@@ -16,10 +16,33 @@ pub struct Toast {
 /// Emit one notification, reserving a labelled close action.
 pub fn toast<Msg>(mut v: ui.View<Msg>, notice: Toast, t: poraui.theme.Theme, move dismiss: Msg) {
     let tint = t.soft_foreground(notice.color)
-    let base = elevated(t, t.overlay, t.capped(t.radius * 3.0), true)
-    // Opt into FLIP Y layout springs so surviving toasts glide smoothly when siblings enter or leave,
-    // without fade_exit ghosts that would linger in vacated slots without canvas icons.
-    let style = ui.Style { animate: true, fade_enter: true, enter_dy: 16.0, transition: .Curve(motion.SWIFT.enter), ..base }
+    let dark = t.is_dark()
+    let bg_col = if dark {
+        ui.Color.srgb(22u8, 22u8, 28u8, 0.80)
+    } else {
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.84)
+    }
+    let rim_col = if dark {
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.22)
+    } else {
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.92)
+    }
+    let rim = ui.GlassRim {
+        width: 1.15, glow_spread: 6.0,
+        glow: if dark { 0.14 } else { 0.08 },
+        prism: 0.46, sheen: 0.86, corner: 0.68,
+        wash: if dark { 0.06 } else { 0.14 },
+    }
+    // Smooth Liquid Glass slide-in, FLIP reflow, and graceful slide/fade exit.
+    let style = ui.Style {
+        bg: .Some(bg_col), border: .Some(rim_col), border_w: 1.0
+        radius: 16.0, squircle: true, glass: .Surface
+        frost: if dark { 0.44 } else { 0.52 }
+        shadow_blur: 22.0, shadow_dy: 6.0, shadow_alpha: if dark { 0.44 } else { 0.14 }
+        glass_rim: .Some(rim)
+        animate: true, fade_enter: true, fade_exit: true, enter_dy: 22.0
+        transition: .Curve(motion.SWIFT.enter)
+    }
     v.row(notice.key, ui.Box { gap: 10.0, pad: ui.Insets.xy(16.0, 12.0), align: .Start, style: v.style(style) }) { mut v =>
         v.row("icon", ui.Box { w: .Hug, pad: ui.Insets { top: 2.0 } }) { mut v =>
             v.decorative()

@@ -90,9 +90,33 @@ priv fn dialog_header_title<Msg>(mut v: ui.View<Msg>, title: str, t: poraui.them
 }
 
 priv fn floating(t: poraui.theme.Theme, radius: f32, token: motion.Token, blocks: bool) -> ui.Style {
+    let dark = t.is_dark()
+    let bg_col = if dark {
+        ui.Color.srgb(22u8, 22u8, 28u8, 0.78)
+    } else {
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.82)
+    }
+    let rim_col = if dark {
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.20)
+    } else {
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.90)
+    }
+    let rim = ui.GlassRim {
+        width: 1.15, glow_spread: 6.0,
+        glow: if dark { 0.12 } else { 0.07 },
+        prism: if dark { 0.44 } else { 0.34 },
+        sheen: if dark { 0.82 } else { 0.92 },
+        corner: 0.66,
+        wash: if dark { 0.05 } else { 0.14 },
+    }
     ui.Style {
         overlay: true, blocks_input: blocks
-        transition: .Curve(token.enter), ..elevated(t, t.overlay, radius, true)
+        bg: .Some(bg_col), border: .Some(rim_col), border_w: 1.0
+        radius, squircle: true, glass: .Surface
+        frost: if dark { 0.48 } else { 0.56 }
+        shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: if dark { 0.48 } else { 0.16 }
+        glass_rim: .Some(rim)
+        transition: .Curve(token.enter)
     }
 }
 

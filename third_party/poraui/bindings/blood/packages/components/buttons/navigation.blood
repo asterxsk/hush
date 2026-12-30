@@ -131,16 +131,55 @@ pub fn tabs<Msg>(mut v: ui.View<Msg>, key: str, items: [Item], active: u64, t: p
     }
     let track_radius = t.capped(t.radius * 2.5)
     let seg_radius = std.f32.max(0.0, track_radius - inset)
-    let track = solid(if spec.secondary { clear() } else { for_blend(t.fill, t.background) }, track_radius)
-    let bar = ui.Style { opacity: opacity(t, spec.disabled), ..track }
+    let track_bg = if spec.secondary { clear() } else { for_blend(t.fill, t.background) }
+    let track = ui.Style {
+        bg: .Some(ink(track_bg)), radius: track_radius, squircle: true
+        border: if spec.secondary { .None } else { .Some(ink(for_blend(t.surface_ring(), track_bg))) }
+        border_w: if spec.secondary { 0.0 } else { t.border_width }
+        opacity: opacity(t, spec.disabled)
+    }
     let line_align: ui.Align = if vertical && spec.secondary { .Start } else { .End }
     let extent = cross + inset * 2.0
     let w = if vertical { extent } else { total }
     let height = if vertical { total } else { extent }
-    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(height), pad: ui.Insets.all(inset), style: v.style(bar) }) { mut v =>
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(height), pad: ui.Insets.all(inset), style: v.style(track) }) { mut v =>
         let offset = v.spring("offset", lead, motion.SWIFT)
         let length = v.spring("length", target, motion.SWIFT)
-        let segment = if spec.secondary { rounded(t.accent) } else if t.is_dark() { solid(t.segment, seg_radius) } else { elevated(t, t.segment, seg_radius, false) }
+
+        // Subtle liquid surface-tension swell while the glass pill glides across segments
+        let glide_speed = (offset - lead).abs()
+        let glass_swell = 1.0 + std.f32.min(0.055, glide_speed * 0.0014)
+
+        let glass_fill = if t.is_dark() {
+            ui.Color.srgb(255u8, 255u8, 255u8, 0.14)
+        } else {
+            ui.Color.srgb(255u8, 255u8, 255u8, 0.84)
+        }
+        let glass_border = if t.is_dark() {
+            ui.Color.srgb(255u8, 255u8, 255u8, 0.28)
+        } else {
+            ui.Color.srgb(255u8, 255u8, 255u8, 0.92)
+        }
+        let glass_rim = ui.GlassRim {
+            width: 1.15, glow_spread: 5.5,
+            glow: if t.is_dark() { 0.14 } else { 0.08 },
+            prism: if t.is_dark() { 0.58 } else { 0.44 },
+            sheen: if t.is_dark() { 0.88 } else { 0.94 },
+            corner: 0.70,
+            wash: if t.is_dark() { 0.07 } else { 0.18 },
+        }
+        let segment = if spec.secondary {
+            rounded(t.accent)
+        } else {
+            ui.Style {
+                bg: .Some(glass_fill), border: .Some(glass_border), border_w: 1.0
+                radius: seg_radius, squircle: true, glass: .Pill
+                frost: if t.is_dark() { 0.36 } else { 0.42 }
+                shadow_blur: 10.0, shadow_dy: 2.0, shadow_alpha: if t.is_dark() { 0.32 } else { 0.10 }
+                scale: glass_swell, glass_rim: .Some(glass_rim)
+            }
+        }
+
         if spec.secondary {
             axis(mut v, "baseline", vertical, ui.Box { h: .Fill, align: line_align }) { mut v =>
                 v.decorative()
@@ -151,8 +190,8 @@ pub fn tabs<Msg>(mut v: ui.View<Msg>, key: str, items: [Item], active: u64, t: p
         axis(mut v, "indicator", vertical, ui.Box { h: .Fill, align: line_align }) { mut v =>
             v.decorative()
             let thick: ui.Sizing = if spec.secondary { .Fixed(2.0) } else { .Fill }
-            v.spacer("lead", if vertical { .Hug } else { .Fixed(offset) }, if vertical { .Fixed(offset) } else { .Hug })
-            v.rect("marker", ui.Box { w: if vertical { thick } else { .Fixed(length) }, h: if vertical { .Fixed(length) } else { thick }, style: v.style(segment) })
+            v.spacer("lead", if vertical { .Hug } else { .Fixed(std.f32.max(0.0, offset)) }, if vertical { .Fixed(std.f32.max(0.0, offset)) } else { .Hug })
+            v.rect("marker", ui.Box { w: if vertical { thick } else { .Fixed(std.f32.max(1.0, length)) }, h: if vertical { .Fixed(std.f32.max(1.0, length)) } else { thick }, style: v.style(segment) })
         }
         axis(mut v, "items", vertical, ui.Box { h: .Fill, gap }) { mut v =>
             let parent = v.scope_id()
@@ -160,7 +199,7 @@ pub fn tabs<Msg>(mut v: ui.View<Msg>, key: str, items: [Item], active: u64, t: p
             // PoraUI keeps selected tabs at font-medium (500) rather than jumping to semibold.
             let chosen = v.style(label_style(if spec.secondary { t.foreground } else { t.segment_foreground }, face.size_pt, face.face))
             let tab_radius: f32 = if spec.secondary { 0.0 } else { seg_radius }
-            let rest = ui.Style { hover_opacity: .Some(t.tabs_hover_opacity), radius: tab_radius, transition: .Curve(motion.SWIFT.enter) }
+            let rest = ui.Style { radius: tab_radius, transition: .Curve(motion.SWIFT.enter) }
             let active_style = ui.Style { radius: tab_radius, transition: .Curve(motion.SWIFT.enter) }
             let dim = v.style(ui.Style { opacity: t.disabled_opacity })
             let tab_justify: ui.Justify = if vertical && spec.secondary { .Start } else { .Center }

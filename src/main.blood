@@ -1,6 +1,6 @@
 namespace hush.main
 
-// Hush 0.2.6 — Rewritten in Blood
+// Hush 0.2.7 — Rewritten in Blood
 // Entry point supporting both full Native Direct3D 12 GUI mode and fast CLI verification flags:
 //   --version
 //   --help
@@ -37,15 +37,17 @@ pub fn main() -> u8 {
         while true {
             if std.sys.Env.arg(i) is .Some(cmd) {
                 if cmd == "--version" || cmd == "-v" {
-                    print_line("Hush 0.2.6 (Blood Native · Direct3D 12 pkg/ui · PoraUI · transcribe.cpp 0.6.0 · Default: Cohere Transcribe 2.0 Nano Q8_0 528 MB)")
+                    print_line("Hush 0.2.7 (Blood Native · Direct3D 12 pkg/ui · PoraUI · transcribe.cpp 0.6.0 · Default: Cohere Transcribe 2.0 Nano Q8_0 528 MB)")
                     return 0u8
                 }
                 if cmd == "--help" || cmd == "-h" {
-                    print_line("Hush 0.2.6 (Blood Edition) — Private Local Voice Dictation")
+                    print_line("Hush 0.2.7 (Blood Edition) — Private Local Voice Dictation")
                     print_line("  hush.exe                               Launch GUI + System Tray + Blood Pulse HUD")
                     print_line("  hush.exe --hidden                      Launch minimized to System Tray")
                     print_line("  hush.exe --preview-hud                 Launch with floating Blood Pulse HUD listening preview")
-                    print_line("  hush.exe --preview-transcribing        Launch with floating Liquid Glass transcribing preview")
+                    print_line("  hush.exe --preview-transcribing        Launch with floating unique processing animation preview")
+                    print_line("  hush.exe --preview-live-text           Launch with floating Hex-style live text preview")
+                    print_line("  hush.exe --preview-handsfree           Launch with floating hands-free X / Tick controls preview")
                     print_line("  hush.exe --preview-onboarding          Launch showing the first-run onboarding wizard")
                     print_line("  hush.exe --tab <name>                  Open directly on a specific settings section")
                     print_line("  hush.exe --version                     Print version & engine info")
@@ -61,6 +63,12 @@ pub fn main() -> u8 {
                 }
                 if cmd == "--preview-transcribing" {
                     preview_hud = 2
+                }
+                if cmd == "--preview-live-text" {
+                    preview_hud = 3
+                }
+                if cmd == "--preview-handsfree" {
+                    preview_hud = 4
                 }
                 if cmd == "--preview-only" {
                     preview_only = true

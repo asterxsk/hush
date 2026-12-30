@@ -23,7 +23,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 APP_VERSION="$(sed -nE 's/^[[:space:]]*version[[:space:]]*:[[:space:]]*"([^"]+)"/\1/p' package.blood | head -n 1)"
-APP_VERSION="${APP_VERSION:-0.2.6}"
+APP_VERSION="${APP_VERSION:-0.2.7}"
 echo "==> Building Hush v${APP_VERSION} (Blood Edition) for macOS (${TARGET_ARCH})"
 
 # 1. Stage Silero VAD v6.2 GGUF

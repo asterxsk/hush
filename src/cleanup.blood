@@ -372,6 +372,356 @@ fn apply_spoken_lists(s: str) -> str {
     t.trim()
 }
 
+// ---- Step 5b: Spoken Punctuation Conversion ("A slash B" -> "A/B", "comma", "question mark", etc.) ----
+
+fn is_digit_byte(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn is_dot_extension(w: str) -> bool {
+    w == "com" || w == "org" || w == "net" || w == "io" || w == "dev" || w == "ai"
+    || w == "app" || w == "co" || w == "edu" || w == "gov" || w == "gg" || w == "tv"
+    || w == "me" || w == "uk" || w == "de" || w == "fr" || w == "jp"
+    || w == "exe" || w == "dll" || w == "blood" || w == "rs" || w == "js" || w == "ts"
+    || w == "tsx" || w == "jsx" || w == "py" || w == "cpp" || w == "c" || w == "h"
+    || w == "json" || w == "toml" || w == "yaml" || w == "yml" || w == "md" || w == "txt"
+    || w == "html" || w == "css" || w == "svg" || w == "png" || w == "jpg" || w == "wav"
+    || w == "mp3" || w == "mp4" || w == "pdf" || w == "zip" || w == "gguf"
+}
+
+fn is_period_guard_prev(prev: str) -> bool {
+    prev == "a" || prev == "the" || prev == "this" || prev == "that"
+    || prev == "time" || prev == "grace" || prev == "waiting" || prev == "trial"
+    || prev == "pay" || prev == "billing" || prev == "probation" || prev == "long"
+    || prev == "short" || prev == "brief" || prev == "first" || prev == "second"
+    || prev == "third" || prev == "next" || prev == "last" || prev == "same"
+    || prev == "every" || prev == "each" || prev == "whole" || prev == "entire"
+}
+
+fn is_colon_guard_prev(prev: str) -> bool {
+    prev == "a" || prev == "the" || prev == "my" || prev == "his"
+    || prev == "her" || prev == "your" || prev == "their" || prev == "its"
+}
+
+fn trim_trailing_soft_comma(mut out: str, strip_dot: bool) {
+    while out.len() > 0u64 {
+        let lb = out.byte(out.len() - 1u64)
+        if lb == 44u8 || (strip_dot && lb == 46u8) {
+            out = out[0u64..(out.len() - 1u64)].clone()
+        } else {
+            break
+        }
+    }
+}
+
+fn word_trailing_punct(w: str) -> str {
+    let hi = w.len()
+    let cut = hi
+    while cut > 0u64 && !is_alnum(w.byte(cut - 1u64)) {
+        cut -= 1u64
+    }
+    if cut < hi { w[cut..hi].clone() } else { "" }
+}
+
+fn append_punct_tok(
+    mut out: str,
+    sym: str,
+    space_before: bool,
+    no_space_after: bool,
+    strip_prev_comma: bool,
+    strip_prev_dot: bool,
+    mut suppress_next_space: bool,
+) {
+    if strip_prev_comma || strip_prev_dot {
+        trim_trailing_soft_comma(mut out, strip_prev_dot)
+    }
+    if space_before && out.len() > 0u64 && !suppress_next_space {
+        let lb = out.byte(out.len() - 1u64)
+        if lb != 32u8 && lb != 10u8 && lb != 9u8 && lb != 40u8 && lb != 91u8 && lb != 123u8 && lb != 47u8 && lb != 92u8 {
+            out.push(" ")
+        }
+    }
+    out.push(sym)
+    suppress_next_space = no_space_after
+}
+
+fn apply_spoken_punctuation(s: str) -> str {
+    let words = split_words(s)
+    if words.len() == 0u64 { return s.clone() }
+
+    let out = ""
+    let suppress_next_space = false
+    let i: u64 = 0u64
+    let n = words.len()
+
+    while i < n {
+        let raw0 = words[i]
+        let w0 = strip_word_punct(raw0).lower()
+        let w1 = if i + 1u64 < n { strip_word_punct(words[i + 1u64]).lower() } else { "" }
+        let w2 = if i + 2u64 < n { strip_word_punct(words[i + 2u64]).lower() } else { "" }
+        let prev_w = if i > 0u64 { strip_word_punct(words[i - 1u64]).lower() } else { "" }
+
+        // --- 3-word spoken punctuation ---
+        if i + 2u64 < n {
+            if w0 == "dot" && w1 == "dot" && w2 == "dot" {
+                append_punct_tok(mut out, "...", false, false, true, true, mut suppress_next_space)
+                i += 3u64
+                continue
+            }
+            if w0 == "open" && w1 == "square" && w2 == "bracket" {
+                append_punct_tok(mut out, "[", true, true, false, false, mut suppress_next_space)
+                i += 3u64
+                continue
+            }
+            if w0 == "close" && w1 == "square" && w2 == "bracket" {
+                append_punct_tok(mut out, "]", false, false, true, false, mut suppress_next_space)
+                i += 3u64
+                continue
+            }
+            if w0 == "open" && w1 == "curly" && (w2 == "brace" || w2 == "bracket") {
+                append_punct_tok(mut out, "{", true, true, false, false, mut suppress_next_space)
+                i += 3u64
+                continue
+            }
+            if w0 == "close" && w1 == "curly" && (w2 == "brace" || w2 == "bracket") {
+                append_punct_tok(mut out, "}", false, false, true, false, mut suppress_next_space)
+                i += 3u64
+                continue
+            }
+        }
+
+        // --- 2-word spoken punctuation ---
+        if i + 1u64 < n {
+            if w0 == "forward" && w1 == "slash" {
+                append_punct_tok(mut out, "/", false, true, true, false, mut suppress_next_space)
+                i += 2u64
+                continue
+            }
+            if w0 == "back" && w1 == "slash" {
+                append_punct_tok(mut out, "\\", false, true, true, false, mut suppress_next_space)
+                i += 2u64
+                continue
+            }
+            if w0 == "question" && w1 == "mark" {
+                append_punct_tok(mut out, "?", false, false, true, true, mut suppress_next_space)
+                i += 2u64
+                continue
+            }
+            if w0 == "exclamation" && (w1 == "mark" || w1 == "point") {
+                append_punct_tok(mut out, "!", false, false, true, true, mut suppress_next_space)
+                i += 2u64
+                continue
+            }
+            if w0 == "full" && w1 == "stop" {
+                append_punct_tok(mut out, ".", false, false, true, true, mut suppress_next_space)
+                i += 2u64
+                continue
+            }
+            if w0 == "semi" && w1 == "colon" {
+                append_punct_tok(mut out, ";", false, false, true, false, mut suppress_next_space)
+                i += 2u64
+                continue
+            }
+            if w0 == "at" && w1 == "sign" {
+                append_punct_tok(mut out, "@", false, true, true, false, mut suppress_next_space)
+                i += 2u64
+                continue
+            }
+            if w0 == "decimal" && w1 == "point" {
+                append_punct_tok(mut out, ".", false, true, true, false, mut suppress_next_space)
+                i += 2u64
+                continue
+            }
+            if w0 == "percent" && w1 == "sign" {
+                append_punct_tok(mut out, "%", false, false, true, false, mut suppress_next_space)
+                i += 2u64
+                continue
+            }
+            if (w0 == "hash" || w0 == "pound") && w1 == "sign" {
+                append_punct_tok(mut out, "#", true, true, false, false, mut suppress_next_space)
+                i += 2u64
+                continue
+            }
+            if w0 == "dollar" && w1 == "sign" {
+                append_punct_tok(mut out, "$", true, true, false, false, mut suppress_next_space)
+                i += 2u64
+                continue
+            }
+            if w0 == "plus" && w1 == "sign" {
+                append_punct_tok(mut out, "+", true, false, false, false, mut suppress_next_space)
+                i += 2u64
+                continue
+            }
+            if (w0 == "equals" || w0 == "equal") && w1 == "sign" {
+                append_punct_tok(mut out, "=", true, false, false, false, mut suppress_next_space)
+                i += 2u64
+                continue
+            }
+            if w0 == "em" && w1 == "dash" {
+                append_punct_tok(mut out, "—", true, false, true, false, mut suppress_next_space)
+                i += 2u64
+                continue
+            }
+            if w0 == "en" && w1 == "dash" {
+                append_punct_tok(mut out, "–", false, true, true, false, mut suppress_next_space)
+                i += 2u64
+                continue
+            }
+            if (w0 == "open" || w0 == "left") && (w1 == "paren" || w1 == "parenthesis") {
+                append_punct_tok(mut out, "(", true, true, false, false, mut suppress_next_space)
+                i += 2u64
+                continue
+            }
+            if (w0 == "close" || w0 == "right") && (w1 == "paren" || w1 == "parenthesis") {
+                let tp = word_trailing_punct(words[i + 1u64])
+                append_punct_tok(mut out, ")", false, false, true, false, mut suppress_next_space)
+                if tp.len() > 0u64 { out.push(tp) }
+                i += 2u64
+                continue
+            }
+            if (w0 == "open" || w0 == "left") && w1 == "bracket" {
+                append_punct_tok(mut out, "[", true, true, false, false, mut suppress_next_space)
+                i += 2u64
+                continue
+            }
+            if (w0 == "close" || w0 == "right") && w1 == "bracket" {
+                let tp = word_trailing_punct(words[i + 1u64])
+                append_punct_tok(mut out, "]", false, false, true, false, mut suppress_next_space)
+                if tp.len() > 0u64 { out.push(tp) }
+                i += 2u64
+                continue
+            }
+            if (w0 == "open" || w0 == "left") && w1 == "brace" {
+                append_punct_tok(mut out, "{", true, true, false, false, mut suppress_next_space)
+                i += 2u64
+                continue
+            }
+            if (w0 == "close" || w0 == "right") && w1 == "brace" {
+                let tp = word_trailing_punct(words[i + 1u64])
+                append_punct_tok(mut out, "}", false, false, true, false, mut suppress_next_space)
+                if tp.len() > 0u64 { out.push(tp) }
+                i += 2u64
+                continue
+            }
+            if w0 == "new" && w1 == "line" {
+                append_punct_tok(mut out, "\n", false, true, false, false, mut suppress_next_space)
+                i += 2u64
+                continue
+            }
+            if w0 == "new" && w1 == "paragraph" {
+                append_punct_tok(mut out, "\n\n", false, true, false, false, mut suppress_next_space)
+                i += 2u64
+                continue
+            }
+            if (w0 == "pipe" && w1 == "symbol") || (w0 == "vertical" && w1 == "bar") {
+                append_punct_tok(mut out, "|", true, false, false, false, mut suppress_next_space)
+                i += 2u64
+                continue
+            }
+        }
+
+        // --- 1-word spoken punctuation ---
+        if w0 == "slash" {
+            append_punct_tok(mut out, "/", false, true, true, false, mut suppress_next_space)
+            i += 1u64
+            continue
+        }
+        if w0 == "backslash" {
+            append_punct_tok(mut out, "\\", false, true, true, false, mut suppress_next_space)
+            i += 1u64
+            continue
+        }
+        if w0 == "underscore" {
+            append_punct_tok(mut out, "_", false, true, true, false, mut suppress_next_space)
+            i += 1u64
+            continue
+        }
+        if w0 == "hyphen" {
+            append_punct_tok(mut out, "-", false, true, true, false, mut suppress_next_space)
+            i += 1u64
+            continue
+        }
+        if w0 == "comma" {
+            append_punct_tok(mut out, ",", false, false, true, false, mut suppress_next_space)
+            i += 1u64
+            continue
+        }
+        if w0 == "semicolon" {
+            append_punct_tok(mut out, ";", false, false, true, false, mut suppress_next_space)
+            i += 1u64
+            continue
+        }
+        if w0 == "colon" && !is_colon_guard_prev(prev_w) {
+            append_punct_tok(mut out, ":", false, false, true, false, mut suppress_next_space)
+            i += 1u64
+            continue
+        }
+        if w0 == "period" && w1 != "of" && !is_period_guard_prev(prev_w) {
+            append_punct_tok(mut out, ".", false, false, true, true, mut suppress_next_space)
+            i += 1u64
+            continue
+        }
+        if w0 == "ellipsis" {
+            append_punct_tok(mut out, "...", false, false, true, true, mut suppress_next_space)
+            i += 1u64
+            continue
+        }
+        if w0 == "ampersand" {
+            append_punct_tok(mut out, "&", true, false, false, false, mut suppress_next_space)
+            i += 1u64
+            continue
+        }
+        if w0 == "hashtag" {
+            append_punct_tok(mut out, "#", true, true, false, false, mut suppress_next_space)
+            i += 1u64
+            continue
+        }
+        if w0 == "newline" {
+            append_punct_tok(mut out, "\n", false, true, false, false, mut suppress_next_space)
+            i += 1u64
+            continue
+        }
+        if w0 == "tilde" {
+            append_punct_tok(mut out, "~", true, true, false, false, mut suppress_next_space)
+            i += 1u64
+            continue
+        }
+        if w0 == "caret" {
+            append_punct_tok(mut out, "^", false, true, true, false, mut suppress_next_space)
+            i += 1u64
+            continue
+        }
+        if w0 == "asterisk" {
+            append_punct_tok(mut out, "*", false, true, true, false, mut suppress_next_space)
+            i += 1u64
+            continue
+        }
+        if w0 == "dot" && i + 1u64 < n {
+            let num_pair = prev_w.len() > 0u64 && w1.len() > 0u64
+                && is_digit_byte(prev_w.byte(prev_w.len() - 1u64))
+                && is_digit_byte(w1.byte(0u64))
+            if is_dot_extension(w1) || num_pair {
+                append_punct_tok(mut out, ".", false, true, true, false, mut suppress_next_space)
+                i += 1u64
+                continue
+            }
+        }
+
+        // Normal word
+        if out.len() > 0u64 && !suppress_next_space {
+            let lb = out.byte(out.len() - 1u64)
+            if lb != 10u8 && lb != 9u8 {
+                out.push(" ")
+            }
+        }
+        out.push(raw0)
+        suppress_next_space = false
+        i += 1u64
+    }
+
+    out
+}
+
 // ---- Step 6: Vocabulary Engine (Snippets, Replacements, Fuzzy Terms) ----
 
 fn apply_vocabulary(s: str, cfg: hush.settings.Settings) -> str {
@@ -455,7 +805,11 @@ fn apply_polish(s: str, auto_cap: bool) -> str {
     let n = t.len()
     while i < n {
         let b = t.byte(i)
-        if b == 32u8 && i + 1u64 < n && is_punct_byte(t.byte(i + 1u64)) {
+        if b == 32u8 && i + 1u64 < n && (is_punct_byte(t.byte(i + 1u64)) || t.byte(i + 1u64) == 10u8) {
+            i += 1u64
+            continue
+        }
+        if b == 32u8 && out.len() > 0u64 && out.byte(out.len() - 1u64) == 10u8 {
             i += 1u64
             continue
         }
@@ -519,6 +873,9 @@ pub fn run_local_cleanup(raw: str, cfg: hush.settings.Settings) -> CleanupResult
     }
     if cfg.paired_quotes {
         t = apply_paired_quotes(t)
+    }
+    if cfg.spoken_punctuation {
+        t = apply_spoken_punctuation(t)
     }
     if cfg.format_lists {
         t = apply_spoken_lists(t)
@@ -752,4 +1109,19 @@ test "snippets and quotes" {
 test "word diff" {
     let d = compute_word_diff("um hello Tuesday world", "Hello Thursday world")
     assert d.len() >= 3u64
+}
+
+test "spoken punctuation conversion" {
+    let cfg = hush.settings.default_settings("")
+    assert cfg.spoken_punctuation
+    let r1 = run_local_cleanup("A slash B", cfg)
+    assert r1.text == "A/B"
+    let r2 = run_local_cleanup("Check src forward slash main dot blood please.", cfg)
+    assert r2.text == "Check src/main.blood please."
+    let r3 = run_local_cleanup("Hello comma how are you question mark.", cfg)
+    assert r3.text == "Hello, how are you?"
+    let r4 = run_local_cleanup("foo underscore bar open paren baz close paren exclamation mark", cfg)
+    assert r4.text == "foo_bar (baz)!"
+    let r5 = run_local_cleanup("a period of time at user at sign example dot com", cfg)
+    assert r5.text == "a period of time at user@example.com"
 }

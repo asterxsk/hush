@@ -9,7 +9,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
 APP_VERSION="$(sed -nE 's/^[[:space:]]*version[[:space:]]*:[[:space:]]*"([^"]+)"/\1/p' package.blood | head -n 1)"
-APP_VERSION="${APP_VERSION:-0.2.6}"
+APP_VERSION="${APP_VERSION:-0.2.7}"
 LINUX_ARCH="x86_64"
 DEB_ARCH="amd64"
 
