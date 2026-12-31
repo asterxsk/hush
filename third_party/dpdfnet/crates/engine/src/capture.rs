@@ -82,6 +82,11 @@ pub unsafe extern "C" fn hush_filter_free(f: *mut Filter) {
     }
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn hush_filter_shutdown() {
+    super::shutdown_runtime();
+}
+
 #[test]
 fn capture_models() {
     let Some(dir) = std::env::var_os("HUSH_TEST_NOISE") else {
@@ -104,4 +109,5 @@ fn capture_models() {
         }
         assert!(total > 0.0 && total < 2000.0);
     }
+    super::shutdown_runtime();
 }

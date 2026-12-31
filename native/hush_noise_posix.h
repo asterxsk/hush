@@ -25,6 +25,7 @@ typedef void*   (*pfn_hush_filter_open)(const char* dir, int32_t quality);
 typedef void    (*pfn_hush_filter_reset)(void* f, int32_t mix);
 typedef int32_t (*pfn_hush_filter_hop)(void* f, const float* input, float* out);
 typedef void    (*pfn_hush_filter_free)(void* f);
+typedef void    (*pfn_hush_filter_shutdown)(void);
 
 typedef struct {
     char    name[256];
@@ -51,11 +52,12 @@ static char     g_noise_dir[1024];
 static char     g_noise_cfg_path[1024];
 static char     g_noise_err[256];
 
-static void*                 g_noise_dl        = NULL;
-static pfn_hush_filter_open  g_fn_filter_open  = NULL;
-static pfn_hush_filter_reset g_fn_filter_reset = NULL;
-static pfn_hush_filter_hop   g_fn_filter_hop   = NULL;
-static pfn_hush_filter_free  g_fn_filter_free  = NULL;
+static void*                    g_noise_dl          = NULL;
+static pfn_hush_filter_open     g_fn_filter_open    = NULL;
+static pfn_hush_filter_reset    g_fn_filter_reset   = NULL;
+static pfn_hush_filter_hop      g_fn_filter_hop     = NULL;
+static pfn_hush_filter_free     g_fn_filter_free    = NULL;
+static pfn_hush_filter_shutdown g_fn_filter_shutdown = NULL;
 
 static void*   g_filter_handle  = NULL;
 static int32_t g_filter_quality = -1;
@@ -274,10 +276,11 @@ static void hush_noise_load_engine_locked(void) {
         snprintf(g_noise_err, sizeof(g_noise_err), "%s", err ? err : "DPDFNet library not found");
         return;
     }
-    g_fn_filter_open  = (pfn_hush_filter_open)dlsym(g_noise_dl, "hush_filter_open");
-    g_fn_filter_reset = (pfn_hush_filter_reset)dlsym(g_noise_dl, "hush_filter_reset");
-    g_fn_filter_hop   = (pfn_hush_filter_hop)dlsym(g_noise_dl, "hush_filter_hop");
-    g_fn_filter_free  = (pfn_hush_filter_free)dlsym(g_noise_dl, "hush_filter_free");
+    g_fn_filter_open     = (pfn_hush_filter_open)dlsym(g_noise_dl, "hush_filter_open");
+    g_fn_filter_reset    = (pfn_hush_filter_reset)dlsym(g_noise_dl, "hush_filter_reset");
+    g_fn_filter_hop      = (pfn_hush_filter_hop)dlsym(g_noise_dl, "hush_filter_hop");
+    g_fn_filter_free     = (pfn_hush_filter_free)dlsym(g_noise_dl, "hush_filter_free");
+    g_fn_filter_shutdown = (pfn_hush_filter_shutdown)dlsym(g_noise_dl, "hush_filter_shutdown");
     if (!g_fn_filter_open || !g_fn_filter_reset || !g_fn_filter_hop || !g_fn_filter_free) {
         dlclose(g_noise_dl);
         g_noise_dl = NULL;
@@ -285,6 +288,7 @@ static void hush_noise_load_engine_locked(void) {
         g_fn_filter_reset = NULL;
         g_fn_filter_hop = NULL;
         g_fn_filter_free = NULL;
+        g_fn_filter_shutdown = NULL;
         snprintf(g_noise_err, sizeof(g_noise_err), "DPDFNet library is missing required symbols");
     }
 }
@@ -479,12 +483,14 @@ int32_t hush_noise(int32_t op, int32_t index, int32_t value, char* out, uint64_t
 
         pthread_mutex_lock(&g_noise_mtx);
         if (g_noise_dl) {
+            if (g_fn_filter_shutdown) g_fn_filter_shutdown();
             dlclose(g_noise_dl);
             g_noise_dl = NULL;
             g_fn_filter_open = NULL;
             g_fn_filter_reset = NULL;
             g_fn_filter_hop = NULL;
             g_fn_filter_free = NULL;
+            g_fn_filter_shutdown = NULL;
         }
         g_noise_inited = 0;
         pthread_mutex_unlock(&g_noise_mtx);

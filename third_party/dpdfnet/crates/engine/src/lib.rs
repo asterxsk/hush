@@ -30,24 +30,34 @@ pub struct OrtModel {
     init_state: Vec<f32>,
 }
 
-static ENV: std::sync::OnceLock<Result<ort::environment::Environment, String>> = std::sync::OnceLock::new();
+static ENV: std::sync::Mutex<Option<Result<ort::environment::Environment, String>>> = std::sync::Mutex::new(None);
 
 /// Loads ONNX Runtime from `dll` once per process.
 pub fn init_runtime(dll: &Path) -> Result<(), String> {
-    ENV.get_or_init(|| {
+    let mut guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let slot = guard.get_or_insert_with(|| {
         ort::init_from(dll)
             .map_err(|e| format!("load {}: {e}", dll.display()))?
             .with_name("denoiser")
             .build()
             .map_err(|e| e.to_string())
-    })
-    .as_ref()
-    .map(|_| ())
-    .map_err(Clone::clone)
+    });
+    slot.as_ref().map(|_| ()).map_err(Clone::clone)
 }
 
-fn env() -> Result<&'static ort::environment::Environment, String> {
-    ENV.get().ok_or("init_runtime was not called")?.as_ref().map_err(Clone::clone)
+/// Releases the cached ONNX Runtime environment before process exit or `dlclose`.
+/// On macOS, letting `OrtEnv::p_instance_` outlive `main` trips libc++ static teardown order.
+pub fn shutdown_runtime() {
+    let env = ENV.lock().unwrap_or_else(|e| e.into_inner()).take();
+    drop(env);
+}
+
+fn env() -> Result<ort::environment::Environment, String> {
+    ENV.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .ok_or_else(|| "init_runtime was not called".to_string())?
+        .clone()
 }
 
 fn meta_list(v: &str) -> Result<Vec<f32>, String> {
@@ -57,7 +67,8 @@ fn meta_list(v: &str) -> Result<Vec<f32>, String> {
 impl OrtModel {
     pub fn load(path: &Path) -> Result<Self, String> {
         let e = |x: ort::Error| x.to_string();
-        let session = Session::builder(env()?)
+        let env = env()?;
+        let session = Session::builder(&env)
             .map_err(e)?
             .with_intra_threads(1)
             .map_err(|x| x.to_string())?
