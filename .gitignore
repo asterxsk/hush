@@ -9,6 +9,7 @@
 /android/app/src/main/jniLibs/
 /android/local.properties
 /third_party/transcribe/
+/third_party/dpdfnet/target/
 /demo-video/
 /HANDOFF.md
 *.part

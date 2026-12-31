@@ -47,6 +47,8 @@ static volatile LONG    g_cs_inited = 0;
 static ParsedShortcut g_sc_transcribe;
 static ParsedShortcut g_sc_cancel;
 static ParsedShortcut g_sc_paste_last;
+static ParsedShortcut g_sc_mute;
+static uint16_t g_mute_modifier_pending;
 static volatile LONG  g_alt_side = 0; /* 0=either, 1=left, 2=right */
 static volatile LONG  g_cancel_armed = 0;
 static volatile LONG  g_capture_active = 0;
@@ -553,11 +555,12 @@ static LRESULT CALLBACK ll_keyboard_proc(int code, WPARAM wparam, LPARAM lparam)
     }
 
     /* Snapshot shortcuts without blocking (TryEnterCriticalSection -> fallback safe) */
-    ParsedShortcut sc_tr, sc_cn, sc_pl;
+    ParsedShortcut sc_tr, sc_cn, sc_pl, sc_mute;
     EnterCriticalSection(&g_cfg_cs);
     sc_tr = g_sc_transcribe;
     sc_cn = g_sc_cancel;
     sc_pl = g_sc_paste_last;
+    sc_mute = g_sc_mute;
     LeaveCriticalSection(&g_cfg_cs);
 
     if (is_down) {
@@ -567,6 +570,22 @@ static LRESULT CALLBACK ll_keyboard_proc(int code, WPARAM wparam, LPARAM lparam)
         }
 
         g_pressed[vk] = 1;
+
+        /* Defer modifier-only mute until release to avoid triggering on Alt+Tab. */
+        if (g_mute_modifier_pending && vk != g_mute_modifier_pending) g_mute_modifier_pending = 0;
+        if (sc_matches_exact(&sc_mute, vk)) {
+            if (is_modifier_vk(vk)) {
+                g_mute_modifier_pending = vk;
+                return CallNextHookEx(NULL, code, wparam, lparam);
+            }
+            g_act_swallow[raw_vk] = 1;
+            if (sc_uses_alt_or_win(&sc_mute)) {
+                g_win_chord_masked = 1;
+                PostThreadMessageW(g_hook_tid, WM_APP_MASK_KEY, 0, 0);
+            }
+            ring_push(HUSH_HK_MUTE, 0, now_ms, NULL);
+            return 1;
+        }
 
         /* If a solo modifier hotkey was active and another key is now pressed (e.g. Alt+Tab,
          * Win+Space when solo Win is bound), immediately cancel solo activation! */
@@ -633,6 +652,12 @@ static LRESULT CALLBACK ll_keyboard_proc(int code, WPARAM wparam, LPARAM lparam)
         }
     } else if (is_up) {
         g_pressed[vk] = 0;
+
+        if (g_mute_modifier_pending && sc_contains_vk(&sc_mute, vk)) {
+            g_mute_modifier_pending = 0;
+            if (sc_uses_alt_or_win(&sc_mute)) send_mask_key_sync();
+            ring_push(HUSH_HK_MUTE, 0, now_ms, NULL);
+        }
 
         /* If Win is released right after Win+Space was handled, ensure Start Menu stays suppressed */
         if (is_win_vk(vk) && g_win_chord_masked) {
@@ -745,6 +770,13 @@ void hush_hotkey_update(const char* transcribe, const char* cancel, const char* 
     parse_shortcut(transcribe, alt_side, &g_sc_transcribe);
     parse_shortcut(cancel, 0, &g_sc_cancel);
     parse_shortcut(paste_last, 0, &g_sc_paste_last);
+    LeaveCriticalSection(&g_cfg_cs);
+}
+
+void hush_hotkey_set_mute(const char *shortcut) {
+    if (!g_cs_inited) return;
+    EnterCriticalSection(&g_cfg_cs);
+    parse_shortcut(shortcut, 0, &g_sc_mute);
     LeaveCriticalSection(&g_cfg_cs);
 }
 

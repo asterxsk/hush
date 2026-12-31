@@ -97,7 +97,7 @@ pub fn number_field<Msg>(mut v: ui.View<Msg>, key: str, name: str, s: NumberFiel
         let divider = v.style(ui.Style { bg: .Some(ink(for_blend(poraui.core.soft_mix(t.field_placeholder, 0.18), ground))) })
         number_stepper(mut v, "decrement", "Decrease", .Minus, step_w, h, dec_radii, ground, spec.disabled || s.value <= s.min + eps, t, send(.Step(-1)))
         v.rect("div_start", ui.Box { w: .Fixed(1.0), h: .Fill, style: divider })
-        let style = ui.Style { color: .Some(ink(t.field_foreground)), caret_ink: base.caret_ink, bg: .Some(ui.Color.clear()), text_align: .Some(.Center), font: base.font, pad: ui.Insets.all(0.0) }
+        let style = ui.Style { color: .Some(ink(t.field_foreground)), caret_ink: base.caret_ink, bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), text_align: .Some(.Center), font: base.font, pad: ui.Insets.xy(0.0, field_vpad(spec.size)) }
         if s.draft is .Some(draft) {
             field_leaf_ex(mut v, "edit", name, draft, style, Input { width: .Fill, ..spec }, ui.Id.none(), ink(t.field_placeholder)) { move raw => send(.Edit(move raw)) }
         } else {

@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "0.2.7"
+  #define AppVersion "0.2.8"
 #endif
 
 [Setup]
@@ -33,13 +33,13 @@ WizardStyle=modern dynamic
 CloseApplications=yes
 CloseApplicationsFilter=*.exe,*.dll
 RestartApplications=no
-DisableWelcomePage=no
+DisableWelcomePage=yes
+DisableDirPage=yes
+DisableFinishedPage=yes
+DisableReadyPage=no
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
-
-[Tasks]
-Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Shortcuts:"; Flags: unchecked
 
 [InstallDelete]
 ; Clean up legacy Rust + WebView2 files when upgrading in-place from Hush 0.x
@@ -56,16 +56,16 @@ Type: filesandordirs; Name: "{app}\licenses"
 Type: filesandordirs; Name: "{localappdata}\Hush\webview"
 
 [Files]
+Source: "..\dist\Hush-Blood\noise\*"; DestDir: "{app}\noise"; Flags: ignoreversion
 Source: "..\dist\Hush-Blood\hush.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\Hush-Blood\assets\*"; DestDir: "{app}\assets"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "hush.rc"
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\Hush"; Filename: "{app}\hush.exe"; IconFilename: "{app}\assets\hush.ico"; Comment: "Hush — Private Local Dictation"
-Name: "{autodesktop}\Hush"; Filename: "{app}\hush.exe"; IconFilename: "{app}\assets\hush.ico"; Comment: "Hush — Private Local Dictation"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\hush.exe"; Description: "Launch Hush"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\hush.exe"; Flags: nowait skipifsilent
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{localappdata}\Hush\webview"
@@ -74,6 +74,16 @@ Type: filesandordirs; Name: "{localappdata}\Hush\webview"
 const
   HUSH_BLOOD_MUTEX  = 'Local\HushBloodDictationMutex';
   HUSH_LEGACY_MUTEX = 'Local\HushDictationSingleInstance';
+
+  AudioKey = 'SOFTWARE\HushDenoiser';
+
+function RunAudioAdmin(Args: String): Boolean;
+var
+  Code: Integer;
+begin
+  Result := ShellExec('runas', ExpandConstant('{app}\noise\apo-ctl.exe'), Args,
+    '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
+end;
 
 function IsAnyHushRunning: Boolean;
 begin
@@ -112,6 +122,11 @@ begin
     Exit;
 
   RequestRunningHushQuit;
+  if RegKeyExists(HKLM64, AudioKey) then
+  begin
+    if not RunAudioAdmin('remove-hush') then
+      RaiseException('Microphone restoration failed or was cancelled. Run the uninstaller again and approve the Windows audio changes.');
+  end;
   RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Hush');
 
   if not UninstallSilent then

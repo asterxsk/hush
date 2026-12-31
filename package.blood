@@ -1,6 +1,6 @@
 Package {
     name: "hush"
-    version: "0.2.7"
+    version: "0.2.8"
     entry: "hush.main.main"
     src: "src"
     windows: Windows {

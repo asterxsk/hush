@@ -79,6 +79,10 @@ pub fn form<Msg>(mut v: ui.View<Msg>, key: str, name: str, t: poraui.theme.Theme
     v.describe(0, name)
 }
 
+priv fn field_vpad(size: poraui.core.Size) -> f32 {
+    match size { .Sm => 6.0, .Md => 7.0, .Lg => 8.0 }
+}
+
 priv fn input_style(t: poraui.theme.Theme, spec: Input) -> ui.Style {
     let rest_bg = if spec.secondary { for_blend(t.fill, t.surface) } else { t.field }
     let hover_bg = if spec.secondary { for_blend(t.fill_hover, t.surface) } else { t.field_hover() }
@@ -96,6 +100,7 @@ priv fn input_style(t: poraui.theme.Theme, spec: Input) -> ui.Style {
         else { t.field_border_width }
     let base = if spec.preview == .Hover && !spec.disabled { hover_bg } else { rest_bg }
     let drop = if spec.secondary { poraui.theme.Elevation {} } else { t.elevation(false)[0] }
+    let vpad = field_vpad(spec.size)
     ui.Style {
         font: font(control_font(t, spec.size), ui.FACE_REGULAR)
         color: .Some(ink(t.field_foreground)), caret_ink: .Some(ink(t.accent))
@@ -104,7 +109,7 @@ priv fn input_style(t: poraui.theme.Theme, spec: Input) -> ui.Style {
         border_w
         hover_border: if spec.disabled { .None } else { .Some(ink(if spec.invalid { t.danger } else if focused { t.focus } else { hover_edge })) }
         pressed_border: if spec.disabled { .None } else { .Some(ink(if spec.invalid { t.danger } else if focused { t.focus } else { for_blend(t.field_edge(true), rest_bg) })) }
-        pad: ui.Insets { left: if spec.icon.is_some() { 36.0 } else { 12.0 }, right: if spec.clearable { 32.0 } else { 12.0 } }
+        pad: ui.Insets { left: if spec.icon.is_some() { 36.0 } else { 12.0 }, top: vpad, right: if spec.clearable { 32.0 } else { 12.0 }, bottom: vpad }
         radius: t.field_radius, opacity: opacity(t, spec.disabled)
         shadow_alpha: drop.opacity, shadow_blur: drop.blur, shadow_dy: drop.y
         transition: .Curve(motion.SNAP.enter)
@@ -148,11 +153,12 @@ pub fn input<Msg>(mut v: ui.View<Msg>, key: str, hint: str, value: str, t: porau
     let tint = opacity(t, spec.disabled)
     if show_clear {
         // Keep the editable field and trailing clear button disjoint so clicks on X never hit the input.
+        let vpad = field_vpad(spec.size)
         let frame_style = ui.Style { pad: ui.Insets.all(0.0), ..base }
         let edit_style = ui.Style {
             font: base.font, color: base.color, caret_ink: base.caret_ink, bg: .Some(ui.Color.clear())
-            hover_bg: base.hover_bg
-            pad: ui.Insets { left: if spec.icon.is_some() { 0.0 } else { 12.0 }, right: 0.0 }
+            hover_bg: .Some(ui.Color.clear())
+            pad: ui.Insets { left: if spec.icon.is_some() { 0.0 } else { 12.0 }, top: vpad, right: 0.0, bottom: vpad }
         }
         v.row(key, ui.Box { w: spec.width, h: .Fixed(h), align: .Center, style: v.style(frame_style) }) { mut v =>
             if spec.icon is .Some(icon) {
@@ -219,7 +225,7 @@ pub fn input_group<Msg>(mut v: ui.View<Msg>, key: str, hint: str, value: str, af
     let frame = ui.Style { pad: ui.Insets.all(0.0), ..base }
     v.row(key, ui.Box { w: spec.width, h: .Fixed(control_height(spec.size)), align: .Center, pad: ui.Insets.xy(12.0, 0.0), gap: 4.0, style: v.style(frame) }) { mut v =>
         if !affixes.prefix.is_empty() { caption(mut v, "prefix", affixes.prefix, t.muted, t.font_sm, ui.FACE_REGULAR) }
-        let style = ui.Style { color: .Some(ink(t.field_foreground)), caret_ink: base.caret_ink, font: base.font, bg: .Some(ui.Color.clear()), hover_bg: base.hover_bg, pad: ui.Insets.all(0.0) }
+        let style = ui.Style { color: .Some(ink(t.field_foreground)), caret_ink: base.caret_ink, font: base.font, bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pad: ui.Insets.xy(0.0, field_vpad(spec.size)) }
         field_leaf_ex(mut v, "edit", hint, value, style, Input { width: .Fill, ..spec }, ui.Id.none(), ink(t.field_placeholder), send)
         if !affixes.suffix.is_empty() { caption(mut v, "suffix", affixes.suffix, t.muted, t.font_sm, ui.FACE_REGULAR) }
     }

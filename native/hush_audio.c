@@ -131,6 +131,55 @@ static void wchar_to_utf8(const WCHAR* ws, char* out, int cap) {
     if (n <= 0) out[0] = '\0';
 }
 
+/* Read all capture endpoints before toggling. A partial list must never
+   turn a mute request into an unmute. Return 0 live, 1 muted, 2 mixed. */
+int32_t hush_mic_mute(int32_t toggle) {
+    HRESULT init = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    IMMDeviceEnumerator *en = NULL;
+    IMMDeviceCollection *inputs = NULL;
+    IAudioEndpointVolume **volumes = NULL;
+    UINT count = 0, muted = 0;
+    int failed = 0, result = -1;
+    if (FAILED(CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
+                                &IID_IMMDeviceEnumerator, (void**)&en))) goto done;
+    if (FAILED(IMMDeviceEnumerator_EnumAudioEndpoints(en, eCapture, DEVICE_STATE_ACTIVE, &inputs)) ||
+        FAILED(IMMDeviceCollection_GetCount(inputs, &count)) || !count) goto done;
+    volumes = calloc(count, sizeof(*volumes));
+    if (!volumes) goto done;
+    for (UINT i = 0; i < count; ++i) {
+        IMMDevice *dev = NULL;
+        BOOL state = FALSE;
+        if (SUCCEEDED(IMMDeviceCollection_Item(inputs, i, &dev))) {
+            IMMDevice_Activate(dev, &IID_IAudioEndpointVolume, CLSCTX_ALL, NULL, (void**)&volumes[i]);
+            IMMDevice_Release(dev);
+        }
+        if (!volumes[i] || FAILED(IAudioEndpointVolume_GetMute(volumes[i], &state))) failed = 1;
+        else if (state) muted++;
+    }
+    if (toggle) {
+        BOOL target = muted != count;
+        for (UINT i = 0; i < count; ++i) {
+            BOOL actual = FALSE;
+            if (!volumes[i] || FAILED(IAudioEndpointVolume_SetMute(volumes[i], target, NULL)) ||
+                FAILED(IAudioEndpointVolume_GetMute(volumes[i], &actual)) || actual != target) failed = 1;
+        }
+        result = target;
+    } else {
+        result = muted == count ? 1 : (muted ? 2 : 0);
+    }
+    if (failed) result = -2;
+done:
+    if (volumes) {
+        for (UINT i = 0; i < count; ++i)
+            if (volumes[i]) IAudioEndpointVolume_Release(volumes[i]);
+        free(volumes);
+    }
+    if (inputs) IMMDeviceCollection_Release(inputs);
+    if (en) IMMDeviceEnumerator_Release(en);
+    if (SUCCEEDED(init)) CoUninitialize();
+    return result;
+}
+
 int32_t hush_audio_refresh_devices(void) {
     ensure_audio_init();
     HRESULT hr_com = CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -734,6 +783,22 @@ static IMMDevice* pick_capture_device(IMMDeviceEnumerator* en, const char* prefe
     return NULL;
 }
 
+/* An already open WASAPI client stays bound to its old endpoint when the
+   Windows default changes. Switch between utterances, never mid-dictation. */
+static int default_changed(IMMDeviceEnumerator *en, IMMDevice *current) {
+    IMMDevice *next = NULL;
+    LPWSTR a = NULL, b = NULL;
+    int changed = 0;
+    if (SUCCEEDED(IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eCapture, eConsole, &next)) && next) {
+        if (SUCCEEDED(IMMDevice_GetId(current, &a)) && SUCCEEDED(IMMDevice_GetId(next, &b)))
+            changed = _wcsicmp(a, b) != 0;
+        CoTaskMemFree(a);
+        CoTaskMemFree(b);
+        IMMDevice_Release(next);
+    }
+    return changed;
+}
+
 static DWORD WINAPI capture_thread_main(LPVOID param) {
     (void)param;
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
@@ -783,12 +848,17 @@ static DWORD WINAPI capture_thread_main(LPVOID param) {
                                 double ratio = (double)src_sr / (double)TARGET_SR;
                                 double phase = 0.0;
                                 float  prev_sample = 0.0f;
+                                ULONGLONG next_check = GetTickCount64() + 1000;
                                 float  mono_tmp[4096];
                                 float  resamp_tmp[4096];
 
                                 while (!InterlockedCompareExchange(&g_warm_shutdown, 0, 0) &&
                                        !InterlockedCompareExchange(&g_warm_reopen, 0, 0)) {
                                     int rec = (int)InterlockedCompareExchange(&g_capturing, 0, 0);
+                                    if (!rec && !pref[0] && !avoid_bt && GetTickCount64() >= next_check) {
+                                        next_check = GetTickCount64() + 1000;
+                                        if (default_changed(en, dev)) break;
+                                    }
                                     UINT32 pkt_len = 0;
                                     if (FAILED(IAudioCaptureClient_GetNextPacketSize(cap, &pkt_len))) break;
                                     if (pkt_len == 0) {
@@ -1044,6 +1114,7 @@ typedef struct {
     char  path[MAX_PATH * 2];
     float volume;
     LONG  gen;
+    int   control;
 } ChimeJob;
 
 static void write_u16_le(uint8_t* p, uint16_t v) {
@@ -1261,7 +1332,17 @@ static DWORD WINAPI chime_worker_main(LPVOID param) {
 
     if (next_wav) {
         EnterCriticalSection(&g_chime_cs);
-        if (InterlockedCompareExchange(&g_chime_gen, 0, 0) == job->gen) {
+        if (job->control) {
+            /* Never cut off a dictation cue or a click already playing. */
+            if (!hush_audio_is_capturing() &&
+                InterlockedCompareExchange(&g_chime_gen, 0, 0) == job->gen &&
+                PlaySoundW((LPCWSTR)next_wav, NULL, SND_MEMORY | SND_ASYNC | SND_NODEFAULT | SND_NOSTOP)) {
+                free(g_chime_mem);
+                g_chime_mem = next_wav;
+            } else {
+                free(next_wav);
+            }
+        } else if (InterlockedCompareExchange(&g_chime_gen, 0, 0) == job->gen) {
             PlaySoundW(NULL, NULL, 0);
             if (g_chime_mem) {
                 free(g_chime_mem);
@@ -1288,7 +1369,10 @@ int32_t hush_audio_play_chime(const char* wav_path, float volume) {
     if (!job) return 0;
     snprintf(job->path, sizeof(job->path), "%s", wav_path);
     job->volume = volume;
-    job->gen = InterlockedIncrement(&g_chime_gen);
+    const char* file = strrchr(wav_path, '\\');
+    job->control = file && strncmp(file + 1, "ui_", 3) == 0;
+    job->gen = job->control ? InterlockedCompareExchange(&g_chime_gen, 0, 0)
+                            : InterlockedIncrement(&g_chime_gen);
 
     HANDLE th = CreateThread(NULL, 0, chime_worker_main, job, 0, NULL);
     if (!th) {

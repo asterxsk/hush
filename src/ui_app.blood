@@ -1,6 +1,6 @@
 namespace hush.ui_app
 
-// Hush 0.2.7 — Native Direct3D 12 Multi-Window Desktop App powered by PoraUI (Blood)
+// Hush 0.2.8 — Native Direct3D 12 Multi-Window Desktop App powered by PoraUI (Blood)
 // Windows:
 //   - WinId.Main : Frameless PoraUI studio with custom window controls (BloodRed Dark / Light)
 //   - WinId.Hud  : Compact floating Liquid Glass capsule with Blood Pulse (+ 5 live scopes)
@@ -15,6 +15,7 @@ pub enum WinId {
 pub enum NavTab {
     Dictation
     Audio
+    Noise
     Typing
     Overlay
     Vocabulary
@@ -75,6 +76,11 @@ pub enum Msg {
     LangPicker(poraui.PickerEvent)
 
     // Audio & Sounds
+    NoiseAction(i32, i32, i32)
+    NoiseDetails(i32)
+    NoiseLog
+    ToggleMute
+    ClearMuteShortcut
     SetOtherAudio(u64)
     ToggleAvoidBluetooth
     SetSoundEffectId(str)
@@ -212,6 +218,12 @@ pub struct AppState {
     pub capture_preview: str
 
     // Mic devices & dropdown pickers
+    pub noise: hush.ffi.NoiseState
+    pub noise_platform: i32
+    pub noise_poll_ms: u64
+    pub noise_detail: i32
+    pub mute_state: i32
+    pub mute_poll_ms: u64
     pub mics: Vec<hush.ffi.MicDevice>
     pub mic_picker: poraui.PickerState
     pub sound_picker: poraui.PickerState
@@ -513,6 +525,59 @@ fn asset_path(exe_dir: str, rel: str) -> str {
     out
 }
 
+// -1 means a continuous control, a missing device or an action with no click.
+fn noise_choice(ns: hush.ffi.NoiseState, op: i32, token: i32) -> i32 {
+    if op == hush.ffi.NOISE_MASTER { return if ns.enabled { 1 } else { 0 } }
+    if op == hush.ffi.NOISE_MODEL { return if ns.quality { 1 } else { 0 } }
+    if op == hush.ffi.NOISE_ENABLE || op == hush.ffi.NOISE_SELECT {
+        for i in 0u64..ns.mics.len() {
+            let mic = ns.mics[i]
+            if mic.token == token {
+                let on = if op == hush.ffi.NOISE_ENABLE { mic.enabled } else { mic.selected }
+                return if on { 1 } else { 0 }
+            }
+        }
+    }
+    -1
+}
+
+test "click feedback follows a switch or model change and ignores slider movement" {
+    let ns = hush.ffi.NoiseState {
+        summary: "", enabled: true, quality: false, pending: false, busy: false,
+        mics: [hush.ffi.NoiseMic {
+            token: 7, name: "USB", status: "", detail: "", installed: true, selected: true,
+            enabled: false, composite: false, missing: false, is_default: true, mix: 80, input_db: -90, output_db: -90,
+        }],
+    }
+    assert noise_choice(ns, hush.ffi.NOISE_MASTER, 0) == 1
+    assert noise_choice(ns, hush.ffi.NOISE_MODEL, 0) == 0
+    ns.quality = true
+    assert noise_choice(ns, hush.ffi.NOISE_MODEL, 0) == 1
+    assert noise_choice(ns, hush.ffi.NOISE_SELECT, 7) == 1
+    assert noise_choice(ns, hush.ffi.NOISE_ENABLE, 7) == 0
+    assert noise_choice(ns, hush.ffi.NOISE_ENABLE, 8) == -1
+    assert noise_choice(ns, hush.ffi.NOISE_MIX, 7) == -1
+}
+
+// Play only for committed changes. Ignore redraws, slider drags and live recording.
+fn play_control(st: AppState, cue: str) needs { hush.ffi.HushNative } {
+    if st.cfg.sound_effect == "off" || st.cfg.sound_volume <= 0.01 || hush.ffi.audio_is_capturing() { return }
+    let path = asset_path(st.exe_dir, "assets\\sounds\\ui_${cue}.wav")
+    let _ = hush.ffi.audio_play_chime(path, st.cfg.sound_volume)
+}
+
+fn play_switch(st: AppState, enabled: bool) needs { hush.ffi.HushNative } {
+    play_control(st, if enabled { "on" } else { "off" })
+}
+
+// Distinct audio indicator cue for Universal Mute (descending when muted, ascending when live).
+fn play_mute_cue(st: AppState, muted: bool) needs { hush.ffi.HushNative } {
+    if st.cfg.sound_volume <= 0.01 { return }
+    let cue = if muted { "on" } else { "off" }
+    let path = asset_path(st.exe_dir, "assets\\sounds\\mute_${cue}.wav")
+    let _ = hush.ffi.audio_play_chime(path, st.cfg.sound_volume)
+}
+
 fn play_chime_if_enabled(st: AppState, kind: str) needs { hush.ffi.HushNative } {
     let fx = st.cfg.sound_effect
     if fx == "off" || st.cfg.sound_volume <= 0.01 { return }
@@ -561,6 +626,7 @@ fn find_selected_model_path(st: AppState) -> Option<str> {
 
 fn parse_initial_tab(name: str) -> NavTab {
     let low = name.lower()
+    if low == "noise" || low == "noise-suppression" { return .Noise }
     if low == "audio" || low == "sounds" { return .Audio }
     if low == "typing" || low == "cleanup" || low == "autocorrect" { return .Typing }
     if low == "overlay" || low == "appearance" || low == "hud" { return .Overlay }
@@ -580,6 +646,13 @@ fn init_state(start_hidden: bool, initial_tab: str, preview_hud: i32, preview_on
     let exe_dir = hush.ffi.sys_exe_dir()
     let wa = hush.ffi.sys_work_area()
 
+    let noise_platform = hush.ffi.noise(hush.ffi.NOISE_INIT, 0, if preview_only { 1 } else { 0 })
+    if noise_platform != -2 && !preview_only {
+        let login = hush.ffi.noise(hush.ffi.NOISE_LOGIN, 0, 0)
+        cfg.launch_at_login = login > 0
+        if login > 0 { cfg.start_hidden = login == 2 }
+    }
+
     // Initialize Silero VAD v6.2 if bundled
     let vad_path = asset_path(exe_dir, "assets\\models\\silero-vad-v6.2-F32.gguf")
     let _ = hush.ffi.stt_init(vad_path)
@@ -592,6 +665,8 @@ fn init_state(start_hidden: bool, initial_tab: str, preview_hud: i32, preview_on
             cfg.paste_last_shortcut,
             hush.settings.alt_side_code(cfg.alt_side),
         )
+
+        hush.ffi.hotkey_set_mute(cfg.mute_shortcut)
 
         // Initialize system tray
         let ico_path = asset_path(exe_dir, "assets\\hush.ico")
@@ -626,6 +701,12 @@ fn init_state(start_hidden: bool, initial_tab: str, preview_hud: i32, preview_on
         // Direct user launches open the window; --hidden (from Windows autostart) starts in tray
         main_visible: !start_hidden || show_ob,
         preview_only,
+        noise_platform,
+        noise: hush.ffi.noise_snapshot(),
+        noise_poll_ms: 0u64,
+        noise_detail: 0,
+        mute_state: -1,
+        mute_poll_ms: 0u64,
         titlebar_attached: false,
         is_maximized: false,
         show_onboarding: show_ob,
@@ -1019,6 +1100,23 @@ fn complete_transcription(mut st: AppState) needs { std.sys.Fs, hush.ffi.HushNat
     }
 }
 
+fn toggle_microphones(mut st: AppState) needs { hush.ffi.HushNative } {
+    if st.preview_only { return }
+    st.mute_state = hush.ffi.mic_mute(true)
+    if st.mute_state < 0 {
+        let hint = if st.noise_platform == 1 { "Check the mute settings in Windows Sound." }
+            else { "Check microphone mute permissions in your system sound settings." }
+        push_toast(mut st, "Could not change every microphone", hint, .Danger)
+    } else {
+        let muted = st.mute_state == 1
+        play_mute_cue(st, muted)
+        let status = if muted { "All microphones muted" } else { "All microphones unmuted" }
+        let scope = if st.noise_platform == 1 { "Applies across Windows apps." } else { "Applies across active apps." }
+        hush.ffi.sys_tray_set_state(0, status)
+        push_toast(mut st, status, scope, .Default)
+    }
+}
+
 fn poll_native_events(mut st: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, hush.ffi.HushNative } {
     let now_ms = hush.ffi.sys_now_ms()
     let raw_dt: f32 = if now_ms > st.last_tick_ms {
@@ -1090,12 +1188,22 @@ fn poll_native_events(mut st: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys.
         } else if ev.kind == hush.ffi.HK_CAPTURE_DONE {
             if ev.text.len() > 0u64 {
                 let captured = ev.text.clone()
+                if (ev.target == 3 && (captured == st.cfg.transcribe_shortcut || captured == st.cfg.cancel_shortcut || captured == st.cfg.paste_last_shortcut))
+                    || (ev.target != 3 && captured == st.cfg.mute_shortcut) {
+                    st.capturing_target = -1
+                    st.capture_preview = ""
+                    push_toast(mut st, "Shortcut already assigned", "Choose another combination for this action.", .Danger)
+                    continue
+                }
                 if ev.target == 0 {
                     st.cfg.transcribe_shortcut = captured.clone()
                 } else if ev.target == 1 {
                     st.cfg.cancel_shortcut = captured.clone()
                 } else if ev.target == 2 {
                     st.cfg.paste_last_shortcut = captured.clone()
+                } else if ev.target == 3 {
+                    st.cfg.mute_shortcut = captured.clone()
+                    hush.ffi.hotkey_set_mute(captured)
                 }
                 hush.ffi.hotkey_update(
                     st.cfg.transcribe_shortcut,
@@ -1117,6 +1225,8 @@ fn poll_native_events(mut st: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys.
             if st.dict_state == hush.hud.STATE_LISTENING || st.dict_state == hush.hud.STATE_PROCESSING {
                 cancel_dictation(mut st)
             }
+        } else if ev.kind == hush.ffi.HK_MUTE {
+            toggle_microphones(mut st)
         } else if ev.kind == hush.ffi.HK_PASTE_LAST {
             if st.last_transcript.len() > 0u64 {
                 let _ = hush.ffi.sys_deliver_text(
@@ -1212,10 +1322,26 @@ fn poll_native_events(mut st: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys.
         }
     }
 
+    if st.tab == .Noise && st.main_visible && now_ms >= st.mute_poll_ms {
+        st.mute_state = hush.ffi.mic_mute(false)
+        st.mute_poll_ms = now_ms + 1000u64
+    }
+    if st.noise_platform > 0 && now_ms >= st.noise_poll_ms && (st.noise.busy || (st.tab == .Noise && st.main_visible)) {
+        st.noise = hush.ffi.noise_snapshot()
+        st.noise_poll_ms = now_ms + 100u64
+    }
+
     // 2. Poll tray actions (also receives HushRequestShow / HushRequestQuit)
     let tray_act = hush.ffi.sys_tray_poll()
     if tray_act == hush.ffi.TRAY_SHOW {
         st.main_visible = true
+    } else if tray_act == 6 {
+        toggle_microphones(mut st)
+    } else if tray_act == 5 {
+        st.main_visible = true
+        st.search_settings = ""
+        st.tab = .Noise
+        st.noise_poll_ms = 0u64
     } else if tray_act == hush.ffi.TRAY_DICTATE {
         if st.dict_state == hush.hud.STATE_LISTENING {
             finish_listening_and_transcribe(mut st)
@@ -1401,6 +1527,11 @@ fn update_app(mut st: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
     match move msg {
         .Tick => { poll_native_events(mut st, mut cmds) }
         .SelectTab(t) => {
+            if st.capturing_target == 3 && t != .Noise {
+                hush.ffi.hotkey_stop_capture()
+                st.capturing_target = -1
+                st.capture_preview = ""
+            }
             st.tab = t
             st.mic_picker.overlay.open = false
             st.sound_picker.overlay.open = false
@@ -1414,6 +1545,11 @@ fn update_app(mut st: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
             }
         }
         .JumpToTab(t) => {
+            if st.capturing_target == 3 && t != .Noise {
+                hush.ffi.hotkey_stop_capture()
+                st.capturing_target = -1
+                st.capture_preview = ""
+            }
             st.tab = t
             st.search_settings = ""
             st.mic_picker.overlay.open = false
@@ -1430,6 +1566,7 @@ fn update_app(mut st: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
         .SearchSettingsChanged(q) => { st.search_settings = q }
         .ToggleTheme => {
             st.dark_mode = !st.dark_mode
+            play_switch(st, st.dark_mode)
             st.theme = poraui.theme.Theme.skin(if st.dark_mode { .Dark } else { .Light }, .BloodRed)
             st.cfg.theme = if st.dark_mode { "dark" } else { "light" }
             hush.ffi.win_set_dark_frame(st.dark_mode)
@@ -1497,6 +1634,10 @@ fn update_app(mut st: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
             st.onboard_step = if step < 0 { 0 } else if step > 2 { 2 } else { step }
         }
         .OnboardSetShortcutPreset(chord) => {
+            if chord == st.cfg.mute_shortcut {
+                push_toast(mut st, "Shortcut already assigned", "Choose a different shortcut from Universal Mute.", .Danger)
+                return
+            }
             st.cfg.transcribe_shortcut = chord.clone()
             hush.ffi.hotkey_update(
                 st.cfg.transcribe_shortcut,
@@ -1516,7 +1657,7 @@ fn update_app(mut st: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
             st.cfg.onboarding_completed = true
             let _ = hush.settings.save_settings(st.cfg)
             st.show_onboarding = false
-            st.tab = .Dictation
+            st.tab = if st.noise_platform > 0 && st.noise.pending { .Noise } else { .Dictation }
 
             let already = hush.models.is_model_installed(st.local_models, chosen)
             if already {
@@ -1553,7 +1694,7 @@ fn update_app(mut st: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
             st.cfg.onboarding_completed = true
             let _ = hush.settings.save_settings(st.cfg)
             st.show_onboarding = false
-            st.tab = .Dictation
+            st.tab = if st.noise_platform > 0 && st.noise.pending { .Noise } else { .Dictation }
         }
 
         .ToggleDictate => {
@@ -1594,14 +1735,20 @@ fn update_app(mut st: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
             hush.ffi.hotkey_stop_capture()
         }
         .SetActivationMode(ix) => {
-            st.cfg.activation_mode = if ix == 0u64 { "hold_or_double_tap" }
+            let choice = if ix == 0u64 { "hold_or_double_tap" }
                 else if ix == 1u64 { "hold" }
                 else if ix == 2u64 { "tap" }
                 else { "double_tap" }
+            if st.cfg.activation_mode == choice { return }
+            play_control(st, "step")
+            st.cfg.activation_mode = choice
             let _ = hush.settings.save_settings(st.cfg)
         }
         .SetAltSide(ix) => {
-            st.cfg.alt_side = if ix == 0u64 { "left" } else if ix == 1u64 { "either" } else { "right" }
+            let choice = if ix == 0u64 { "left" } else if ix == 1u64 { "either" } else { "right" }
+            if st.cfg.alt_side == choice { return }
+            play_control(st, "step")
+            st.cfg.alt_side = choice
             hush.ffi.hotkey_update(
                 st.cfg.transcribe_shortcut, st.cfg.cancel_shortcut, st.cfg.paste_last_shortcut,
                 hush.settings.alt_side_code(st.cfg.alt_side),
@@ -1628,15 +1775,50 @@ fn update_app(mut st: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
                 }
             }
         }
+        .ToggleMute => {
+            toggle_microphones(mut st)
+        }
+        .ClearMuteShortcut => {
+            st.cfg.mute_shortcut = ""
+            hush.ffi.hotkey_set_mute("")
+            let _ = hush.settings.save_settings(st.cfg)
+        }
+        .NoiseAction(op, token, value) => {
+            if (op == hush.ffi.NOISE_APPLY || op == hush.ffi.NOISE_COMPAT) && st.dict_state == hush.hud.STATE_LISTENING {
+                push_toast(mut st, "Finish dictation first", "Applying changes restarts Windows audio.", .Danger)
+            } else {
+                if op == hush.ffi.NOISE_MODEL && st.noise.quality == (value == 1) { return }
+                let before = noise_choice(st.noise, op, token)
+                let _ = hush.ffi.noise(op, token, value)
+                st.noise = hush.ffi.noise_snapshot()
+                let after = noise_choice(st.noise, op, token)
+                if before >= 0 && after >= 0 && before != after {
+                    if op == hush.ffi.NOISE_MODEL { play_control(st, "step") }
+                    else { play_switch(st, after == 1) }
+                }
+            }
+        }
+        .NoiseDetails(token) => {
+            st.noise_detail = if st.noise_detail == token { 0 } else { token }
+        }
+        .NoiseLog => {
+            if !hush.ffi.sys_open_path("C:\\ProgramData\\HushDenoiser\\apo.log") {
+                push_toast(mut st, "No driver log yet", "The log is created when Windows first loads the effect.", .Default)
+            }
+        }
         .SetOtherAudio(ix) => {
-            st.cfg.other_audio_mode = if ix == 0u64 { "off" }
+            let choice = if ix == 0u64 { "off" }
                 else if ix == 1u64 { "duck" }
                 else if ix == 2u64 { "mute" }
                 else { "pause" }
+            if st.cfg.other_audio_mode == choice { return }
+            play_control(st, "step")
+            st.cfg.other_audio_mode = choice
             let _ = hush.settings.save_settings(st.cfg)
         }
         .ToggleAvoidBluetooth => {
             st.cfg.avoid_bluetooth_mic = !st.cfg.avoid_bluetooth_mic
+            play_switch(st, st.cfg.avoid_bluetooth_mic)
             let _ = hush.settings.save_settings(st.cfg)
             hush.ffi.audio_warmup(st.cfg.mic_device, st.cfg.avoid_bluetooth_mic)
         }
@@ -1665,36 +1847,47 @@ fn update_app(mut st: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
             let _ = hush.settings.save_settings(st.cfg)
         }
         .SetPasteMethod(ix) => {
-            st.cfg.paste_method = if ix == 0u64 { "ctrl_v" }
+            let choice = if ix == 0u64 { "ctrl_v" }
                 else if ix == 1u64 { "ctrl_shift_v" }
                 else if ix == 2u64 { "shift_insert" }
                 else if ix == 3u64 { "direct" }
                 else { "clipboard_only" }
+            if st.cfg.paste_method == choice { return }
+            play_control(st, "step")
+            st.cfg.paste_method = choice
             let _ = hush.settings.save_settings(st.cfg)
         }
         .ToggleTrailingSpace => {
             st.cfg.trailing_space = !st.cfg.trailing_space
+            play_switch(st, st.cfg.trailing_space)
             let _ = hush.settings.save_settings(st.cfg)
         }
         .ToggleRestoreClipboard => {
             st.cfg.restore_clipboard = !st.cfg.restore_clipboard
+            play_switch(st, st.cfg.restore_clipboard)
             let _ = hush.settings.save_settings(st.cfg)
         }
         .ToggleAutoSubmit => {
             st.cfg.auto_submit = !st.cfg.auto_submit
+            play_switch(st, st.cfg.auto_submit)
             let _ = hush.settings.save_settings(st.cfg)
         }
         .SetSubmitKey(ix) => {
-            st.cfg.submit_key = if ix == 0u64 { "enter" } else if ix == 1u64 { "ctrl_enter" } else { "shift_enter" }
+            let choice = if ix == 0u64 { "enter" } else if ix == 1u64 { "ctrl_enter" } else { "shift_enter" }
+            if st.cfg.submit_key == choice { return }
+            play_control(st, "step")
+            st.cfg.submit_key = choice
             let _ = hush.settings.save_settings(st.cfg)
         }
         .ToggleLaunchAtLogin => {
             st.cfg.launch_at_login = !st.cfg.launch_at_login
+            play_switch(st, st.cfg.launch_at_login)
             let _ = hush.ffi.sys_set_autostart(st.cfg.launch_at_login, st.cfg.start_hidden)
             let _ = hush.settings.save_settings(st.cfg)
         }
         .ToggleStartHidden => {
             st.cfg.start_hidden = !st.cfg.start_hidden
+            play_switch(st, st.cfg.start_hidden)
             if st.cfg.launch_at_login {
                 let _ = hush.ffi.sys_set_autostart(true, st.cfg.start_hidden)
             }
@@ -1729,21 +1922,29 @@ fn update_app(mut st: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
 
         // Appearance
         .SetHudStyle(id) => {
+            if st.cfg.hud_style != id { play_control(st, "step") }
             st.cfg.hud_style = id
             let _ = hush.settings.save_settings(st.cfg)
         }
         .SetHudPosition(ix) => {
-            st.cfg.hud_position = if ix == 0u64 { "bottom" } else if ix == 1u64 { "top" } else { "hidden" }
+            let choice = if ix == 0u64 { "bottom" } else if ix == 1u64 { "top" } else { "hidden" }
+            if st.cfg.hud_position == choice { return }
+            play_control(st, "step")
+            st.cfg.hud_position = choice
             if st.cfg.hud_position == "hidden" { st.hud_preview_mode = 0 }
             let _ = hush.settings.save_settings(st.cfg)
         }
         .ToggleLivePreview => {
             st.cfg.live_preview = !st.cfg.live_preview
+            play_switch(st, st.cfg.live_preview)
             let _ = hush.settings.save_settings(st.cfg)
         }
 
         // Vocabulary
-        .SelectVocabTab(vt) => { st.vocab_tab = vt }
+        .SelectVocabTab(vt) => {
+            if st.vocab_tab != vt { play_control(st, "step") }
+            st.vocab_tab = vt
+        }
         .EditNewTerm(s) => { st.new_term = s }
         .AddTerm => {
             let t = st.new_term.trim()
@@ -1812,19 +2013,57 @@ fn update_app(mut st: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
         }
         // Cleanup (Local Smart / Off only — fast & private)
         .SetCleanupMode(ix) => {
-            st.cfg.cleanup_mode = if ix == 0u64 { "local" } else { "off" }
+            let choice = if ix == 0u64 { "local" } else { "off" }
+            if st.cfg.cleanup_mode == choice { return }
+            play_control(st, "step")
+            st.cfg.cleanup_mode = choice
             let _ = hush.settings.save_settings(st.cfg)
         }
-        .ToggleRemoveFillers => { st.cfg.remove_fillers = !st.cfg.remove_fillers; let _ = hush.settings.save_settings(st.cfg) }
-        .ToggleRemoveRepeats => { st.cfg.remove_repeats = !st.cfg.remove_repeats; let _ = hush.settings.save_settings(st.cfg) }
-        .ToggleSelfCorrections => { st.cfg.self_corrections = !st.cfg.self_corrections; let _ = hush.settings.save_settings(st.cfg) }
-        .ToggleFormatLists => { st.cfg.format_lists = !st.cfg.format_lists; let _ = hush.settings.save_settings(st.cfg) }
-        .TogglePairedQuotes => { st.cfg.paired_quotes = !st.cfg.paired_quotes; let _ = hush.settings.save_settings(st.cfg) }
-        .ToggleStripAsterisks => { st.cfg.strip_asterisks = !st.cfg.strip_asterisks; let _ = hush.settings.save_settings(st.cfg) }
-        .ToggleAutoCapitalize => { st.cfg.auto_capitalize = !st.cfg.auto_capitalize; let _ = hush.settings.save_settings(st.cfg) }
-        .ToggleSpokenPunctuation => { st.cfg.spoken_punctuation = !st.cfg.spoken_punctuation; let _ = hush.settings.save_settings(st.cfg) }
+        .ToggleRemoveFillers => {
+            st.cfg.remove_fillers = !st.cfg.remove_fillers
+            play_switch(st, st.cfg.remove_fillers)
+            let _ = hush.settings.save_settings(st.cfg)
+        }
+        .ToggleRemoveRepeats => {
+            st.cfg.remove_repeats = !st.cfg.remove_repeats
+            play_switch(st, st.cfg.remove_repeats)
+            let _ = hush.settings.save_settings(st.cfg)
+        }
+        .ToggleSelfCorrections => {
+            st.cfg.self_corrections = !st.cfg.self_corrections
+            play_switch(st, st.cfg.self_corrections)
+            let _ = hush.settings.save_settings(st.cfg)
+        }
+        .ToggleFormatLists => {
+            st.cfg.format_lists = !st.cfg.format_lists
+            play_switch(st, st.cfg.format_lists)
+            let _ = hush.settings.save_settings(st.cfg)
+        }
+        .TogglePairedQuotes => {
+            st.cfg.paired_quotes = !st.cfg.paired_quotes
+            play_switch(st, st.cfg.paired_quotes)
+            let _ = hush.settings.save_settings(st.cfg)
+        }
+        .ToggleStripAsterisks => {
+            st.cfg.strip_asterisks = !st.cfg.strip_asterisks
+            play_switch(st, st.cfg.strip_asterisks)
+            let _ = hush.settings.save_settings(st.cfg)
+        }
+        .ToggleAutoCapitalize => {
+            st.cfg.auto_capitalize = !st.cfg.auto_capitalize
+            play_switch(st, st.cfg.auto_capitalize)
+            let _ = hush.settings.save_settings(st.cfg)
+        }
+        .ToggleSpokenPunctuation => {
+            st.cfg.spoken_punctuation = !st.cfg.spoken_punctuation
+            play_switch(st, st.cfg.spoken_punctuation)
+            let _ = hush.settings.save_settings(st.cfg)
+        }
         .SetTranscriptStyle(ix) => {
-            st.cfg.transcript_style = if ix == 1u64 { "clean" } else if ix == 2u64 { "verbatim" } else { "default" }
+            let choice = if ix == 1u64 { "clean" } else if ix == 2u64 { "verbatim" } else { "default" }
+            if st.cfg.transcript_style == choice { return }
+            play_control(st, "step")
+            st.cfg.transcript_style = choice
             let _ = hush.settings.save_settings(st.cfg)
         }
         .EditSandboxInput(s) => { st.sandbox_input = s }
@@ -1868,11 +2107,13 @@ fn update_app(mut st: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
         .ToggleAppModeSubmit(ix) => {
             if ix < st.cfg.app_modes.len() {
                 st.cfg.app_modes[ix].auto_submit = !st.cfg.app_modes[ix].auto_submit
+                play_switch(st, st.cfg.app_modes[ix].auto_submit)
                 let _ = hush.settings.save_settings(st.cfg)
             }
         }
         .CycleAppModeCleanup(ix) => {
             if ix < st.cfg.app_modes.len() {
+                play_control(st, "step")
                 let cur = st.cfg.app_modes[ix].cleanup_mode
                 st.cfg.app_modes[ix].cleanup_mode = if cur == "local" { "off" } else { "local" }
                 let _ = hush.settings.save_settings(st.cfg)
@@ -1885,14 +2126,19 @@ fn update_app(mut st: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
             st.history_entries = hush.history.list_entries(st.history_search, 60i64)
         }
         .SetHistoryViewMode(ix) => {
+            let old = st.history_view
             st.history_view = if ix == 0u64 { .Final } else if ix == 1u64 { .Raw } else { .Diff }
+            if st.history_view != old { play_control(st, "step") }
         }
         .SetHistoryRetention(ix) => {
-            st.cfg.history_retention = if ix == 0u64 { "off" }
+            let choice = if ix == 0u64 { "off" }
                 else if ix == 1u64 { "24h" }
                 else if ix == 2u64 { "7d" }
                 else if ix == 3u64 { "30d" }
                 else { "forever" }
+            if st.cfg.history_retention == choice { return }
+            play_control(st, "step")
+            st.cfg.history_retention = choice
             let _ = hush.settings.save_settings(st.cfg)
             hush.history.prune_retention(st.cfg.history_retention, hush.ffi.sys_now_ms().to_i64())
             st.history_entries = hush.history.list_entries(st.history_search, 60i64)
@@ -1963,7 +2209,10 @@ fn update_app(mut st: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
 
         // Models
         .SetBackendMode(ix) => {
-            st.cfg.backend_mode = if ix == 0u64 { "auto" } else if ix == 1u64 { "vulkan" } else { "cpu" }
+            let choice = if ix == 0u64 { "auto" } else if ix == 1u64 { "vulkan" } else { "cpu" }
+            if st.cfg.backend_mode == choice { return }
+            play_control(st, "step")
+            st.cfg.backend_mode = choice
             let _ = hush.settings.save_settings(st.cfg)
             if !st.cfg.auto_unload_model {
                 if find_selected_model_path(st) is .Some(mpath) {
@@ -1974,10 +2223,12 @@ fn update_app(mut st: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
         }
         .ToggleVad => {
             st.cfg.vad_enabled = !st.cfg.vad_enabled
+            play_switch(st, st.cfg.vad_enabled)
             let _ = hush.settings.save_settings(st.cfg)
         }
         .ToggleAutoUnload => {
             st.cfg.auto_unload_model = !st.cfg.auto_unload_model
+            play_switch(st, st.cfg.auto_unload_model)
             let _ = hush.settings.save_settings(st.cfg)
             if st.cfg.auto_unload_model {
                 if st.dict_state == hush.hud.STATE_REST {
@@ -2631,6 +2882,165 @@ fn draw_dictation_tab(st: AppState, mut v: ui.View<Msg>) {
                 width: 256.0, menu_width: 276.0, rows: 6u64, row_height: 36.0,
                 placement: .TopStart, detached_menu: true,
             }) { move ev => Msg.LangPicker(move ev) }
+        }
+    }
+}
+
+fn draw_noise_tab(st: AppState, mut v: ui.View<Msg>) {
+    let t = st.theme
+    let ns = st.noise
+    let win_apo = st.noise_platform == 1
+    page_header(mut v, "ns_header", "Noise Suppression", ns.summary, t) { mut v =>
+        poraui.switch(mut v, "ns_master", "Noise suppression", ns.enabled, t,
+            poraui.Choice { compact: true, disabled: st.noise_platform < 0 },
+            Msg.NoiseAction(hush.ffi.NOISE_MASTER, 0, 0))
+    }
+    glass_card(mut v, "ns_controls", st.dark_mode, t, 18.0, 12.0) { mut v =>
+        let hint = if ns.quality { "DPDFNet8 · About 3 ms per 10 ms of audio." } else { "DPDFNet2 · About 1 ms per 10 ms of audio." }
+        setting_row(mut v, "ns_model", "Model for All Microphones", hint, t) { mut v =>
+            poraui.tabs(mut v, "ns_models", make_items(["Light", "Quality"]), if ns.quality { 1u64 } else { 0u64 }, t, poraui.Tabs { size: .Sm }) { nav =>
+                Msg.NoiseAction(hush.ffi.NOISE_MODEL, 0, if nav.index == 1u64 { 1 } else { 0 })
+            }
+        }
+    }
+
+    glass_card(mut v, "ns_mute", st.dark_mode, t, 18.0, 12.0) { mut v =>
+        let muted = st.mute_state == 1
+        let mute_desc = if muted {
+                if win_apo { "All active Windows inputs are muted." } else { "All active microphones are muted." }
+            } else if st.mute_state == 2 {
+                "Some inputs are muted. Mute all to silence the rest."
+            } else if st.mute_state == -2 {
+                if win_apo { "Some inputs could not be checked. Verify in Windows Sound." }
+                else { "Some inputs could not be checked. Verify in system sound settings." }
+            } else if st.mute_state < 0 {
+                "No microphone available."
+            } else {
+                if win_apo { "Controls every active Windows input across all apps with mute/unmute audio cues." }
+                else { "Controls active microphone inputs across apps with mute/unmute audio cues." }
+            }
+        setting_row(mut v, "mute_toggle", "Universal Mute", mute_desc, t) { mut v =>
+            if st.mute_state >= 0 {
+                let chip_label = if muted { "Muted" } else if st.mute_state == 2 { "Mixed" } else { "Live" }
+                poraui.chip(mut v, "mute_status_chip", chip_label, t, poraui.Chip {
+                    color: if muted { .Danger } else if st.mute_state == 2 { .Warning } else { .Success },
+                    variant: .Soft, size: .Sm, icon: .Some(if muted { .MicOff } else { .Mic }),
+                })
+            }
+            poraui.button(mut v, "mute_btn", if muted { "Unmute All" } else { "Mute All" }, t,
+                poraui.Button {
+                    variant: if muted { .DangerSoft } else { .Outline },
+                    size: .Sm,
+                    icon: .Some(if muted { .MicOff } else { .Mic }),
+                    disabled: st.preview_only || st.mute_state == -1,
+                }, Msg.ToggleMute)
+        }
+        poraui.separator(mut v, "mute_sep", .Horizontal, t)
+        setting_row(mut v, "mute_key", "Global Shortcut", "Works while Hush is in the tray.", t) { mut v =>
+            let recording = st.capturing_target == 3
+            let assigned = st.cfg.mute_shortcut.len() > 0u64
+            let chord = if recording { st.capture_preview.clone() } else { format_shortcut(st.cfg.mute_shortcut) }
+            poraui.kbd(mut v, "mute_chord", chord, t)
+            poraui.button(mut v, "mute_record", if recording { "Cancel" } else if assigned { "Change" } else { "Assign" }, t,
+                poraui.Button { variant: .Outline, size: .Sm, disabled: st.preview_only, icon: .Some(.Keyboard) },
+                if recording { Msg.StopCaptureHotkey } else { Msg.StartCaptureHotkey(3) })
+            if assigned && !recording {
+                poraui.button(mut v, "mute_clear", "Clear", t, poraui.Button { variant: .Outline, size: .Sm, disabled: st.preview_only }, Msg.ClearMuteShortcut)
+            }
+        }
+    }
+
+    glass_card(mut v, "ns_devices", st.dark_mode, t, 18.0, 12.0) { mut v =>
+        let list_desc = if win_apo {
+            "Check each input to clean it in all apps. Uncheck to restore its original effects."
+        } else {
+            "Check each input to clean it locally during Hush dictation with DPDFNet."
+        }
+        setting_row(mut v, "ns_list", "Microphones", list_desc, t) { mut v =>
+            poraui.button(mut v, "ns_refresh", "Refresh", t, poraui.Button { variant: .Outline, size: .Sm, disabled: ns.busy, icon: .Some(.RefreshCw) }, Msg.NoiseAction(hush.ffi.NOISE_REFRESH, 0, 0))
+        }
+        if ns.mics.len() == 0u64 && !ns.busy {
+            poraui.card_description(mut v, "No active microphones found.", t)
+        }
+        for i in 0u64..ns.mics.len() {
+            let mic = ns.mics[i]
+            let token = mic.token
+            poraui.separator(mut v, "ns_sep_${i}", .Horizontal, t)
+            v.col("ns_device_${i}", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                let name = mic.name.clone()
+                let badge = if mic.is_default {
+                    if win_apo { "Windows default · " } else { "System default · " }
+                } else { "" }
+                let state = if mic.installed && !mic.selected { if win_apo { "Will be removed" } else { "Will be disabled" } }
+                    else if !mic.installed && mic.selected { if win_apo { "Ready to install" } else { "Ready to apply" } }
+                    else if mic.installed { mic.status.clone() } else { if win_apo { "Not installed" } else { "Not selected" } }
+                let driver = if mic.composite { " · Composite driver (experimental)" } else { "" }
+                v.row("select", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+                    poraui.checkbox(mut v, "selected", "", mic.selected, t, poraui.Choice { compact: true, disabled: ns.busy }, Msg.NoiseAction(hush.ffi.NOISE_SELECT, token, 0))
+                    v.col("info", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                        poraui.text(mut v, "name", name, t, poraui.Text { size: t.font_sm, face: ui.FACE_MEDIUM, width: .Fill })
+                        poraui.text(mut v, "state", "${badge}${state}${driver}", t, poraui.Text { muted: true, size: t.font_xs, width: .Fill })
+                    }
+                    if mic.installed {
+                        poraui.switch(mut v, "enable", "Enabled", mic.enabled, t, poraui.Choice { compact: true }, Msg.NoiseAction(hush.ffi.NOISE_ENABLE, token, 0))
+                    }
+                }
+                if mic.installed {
+                    let strength = mic.mix
+                    setting_row(mut v, "strength", "Strength (${strength}%)", "", t) { mut v =>
+                        poraui.slider(mut v, "mix", "Strength", strength.to_f32(), t, poraui.Slider {
+                            min: 0.0, max: 100.0, step: 1.0, width: 220.0, show_label: false,
+                        }) { pct => Msg.NoiseAction(hush.ffi.NOISE_MIX, token, pct.to_i32()) }
+                    }
+                    v.row("meters", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
+                        let before = mic.input_db
+                        let after = mic.output_db
+                        poraui.meter(mut v, "before", "Before  ${before} dB", (before.to_f32() + 90.0) / 90.0, t, poraui.Progress { width: 140.0, height: 6.0, show_value: false })
+                        poraui.meter(mut v, "after", "After  ${after} dB", (after.to_f32() + 90.0) / 90.0, t, poraui.Progress { width: 140.0, height: 6.0, show_value: false })
+                        poraui.button(mut v, "details", if st.noise_detail == token { "Hide" } else { "Details" }, t, poraui.Button { variant: .Outline, size: .Sm }, Msg.NoiseDetails(token))
+                    }
+                    if st.noise_detail == token {
+                        poraui.card_description(mut v, mic.detail, t)
+                        if win_apo {
+                            setting_row(mut v, "probe", "Check Effect", "Opens this microphone for one second. No audio is saved.", t) { mut v =>
+                                poraui.button(mut v, "test", "Test", t, poraui.Button { variant: .Outline, size: .Sm, disabled: ns.busy || st.preview_only }, Msg.NoiseAction(hush.ffi.NOISE_TEST, token, 0))
+                            }
+                            if mic.missing {
+                                setting_row(mut v, "compat", "Allow Unsigned Audio Effects", "Only for systems blocking this effect. This weakens Windows audio protection system-wide and restarts audio. Uninstalling Hush restores the previous setting.", t) { mut v =>
+                                    poraui.button(mut v, "retry", "Allow and Retest", t, poraui.Button { variant: .DangerSoft, size: .Sm, disabled: ns.busy || st.preview_only }, Msg.NoiseAction(hush.ffi.NOISE_COMPAT, token, 0))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        poraui.separator(mut v, "ns_end", .Horizontal, t)
+        let apply_desc = if win_apo {
+            "Requires administrator access and briefly restarts Windows audio."
+        } else {
+            "Saves your checked microphones immediately without restarting audio."
+        }
+        setting_row(mut v, "ns_apply_row", "Apply to Selected Microphones", apply_desc, t) { mut v =>
+            poraui.button(mut v, "ns_apply", "Apply", t, poraui.Button { variant: .Primary, size: .Sm, disabled: !ns.pending || ns.busy || st.preview_only }, Msg.NoiseAction(hush.ffi.NOISE_APPLY, 0, 0))
+        }
+    }
+
+    glass_card(mut v, "ns_system", st.dark_mode, t, 18.0, 12.0) { mut v =>
+        let login_title = if win_apo { "Launch at Windows Sign-In" } else { "Launch at Sign-In" }
+        setting_row(mut v, "ns_login", login_title, "Noise suppression stops when you quit Hush.", t) { mut v =>
+            poraui.switch(mut v, "ns_auto", "Launch at login", st.cfg.launch_at_login, t, poraui.Choice { compact: true }, Msg.ToggleLaunchAtLogin)
+        }
+        if st.cfg.launch_at_login {
+            setting_row(mut v, "ns_hidden", "Start Minimized to Tray", "", t) { mut v =>
+                poraui.switch(mut v, "ns_tray", "Start minimized", st.cfg.start_hidden, t, poraui.Choice { compact: true }, Msg.ToggleStartHidden)
+            }
+        }
+        setting_row(mut v, "ns_log", if win_apo { "Driver Log" } else { "Engine Credits" }, "DPDFNet by Ceva · Denoiser by Mindal1ka · ONNX Runtime", t) { mut v =>
+            if win_apo {
+                poraui.button(mut v, "log", "Open Log", t, poraui.Button { variant: .Outline, size: .Sm }, Msg.NoiseLog)
+            }
+            poraui.button(mut v, "quit", "Quit Hush", t, poraui.Button { variant: .Outline, size: .Sm }, Msg.QuitApp)
         }
     }
 }
@@ -3572,6 +3982,8 @@ fn build_search_index() -> Vec<SearchEntry> {
         SearchEntry { title: "Alt Key Filter", desc: "Choose Left, Right, or Either Alt key (AltGr-safe).", section: "Dictation", keywords: "alt left right altgr side key", tab: .Dictation },
         SearchEntry { title: "Spoken Language", desc: "Auto-detect or lock transcription to EN, ES, FR, DE, JA.", section: "Dictation", keywords: "language auto english spanish french german japanese locale", tab: .Dictation },
 
+        SearchEntry { title: "Universal Mute", desc: "Mute every microphone or assign a global shortcut.", section: "Noise Suppression", keywords: "mic mute unmute hotkey keybind shortcut", tab: .Noise },
+        SearchEntry { title: "Noise Suppression", desc: "Manage microphones, denoising strength and live levels.", section: "Noise Suppression", keywords: "noise suppression denoiser dpdfnet microphone strength quality light driver log", tab: .Noise },
         SearchEntry { title: "Microphone Input", desc: "Pick which input microphone Hush captures from.", section: "Audio & Sounds", keywords: "mic microphone input device audio recording", tab: .Audio },
         SearchEntry { title: "Avoid Bluetooth Microphone", desc: "Keep Bluetooth headphones out of low-quality hands-free mode.", section: "Audio & Sounds", keywords: "bluetooth hfp headphones airpods headset audio mic", tab: .Audio },
         SearchEntry { title: "Other Audio While Dictating", desc: "Off, Duck, Mute, or Pause background music while speaking.", section: "Audio & Sounds", keywords: "duck mute pause music spotify youtube media background audio", tab: .Audio },
@@ -3618,6 +4030,7 @@ fn draw_search_results(st: AppState, mut v: ui.View<Msg>) {
     let hits: Vec<SearchEntry> = []
     for i in 0u64..index.len() {
         let e = index[i]
+        if e.tab == .Noise && st.noise_platform == -2 { continue }
         if e.title.lower().contains(q)
             || e.desc.lower().contains(q)
             || e.section.lower().contains(q)
@@ -4122,22 +4535,24 @@ fn draw_main(st: AppState, mut v: ui.View<Msg>) {
                 v.spacer("nav_gap", .Hug, .Fixed(6.0))
 
                 let searching = st.search_settings.trim().len() > 0u64
+                let extra: f32 = if st.noise_platform == -2 { 0.0 } else { 1.0 }
                 let active_idx: f32 = match st.tab {
                     .Dictation  => 0.0
                     .Audio      => 1.0
-                    .Typing     => 2.0
-                    .Overlay    => 3.0
-                    .Vocabulary => 4.0
-                    .Modes      => 5.0
-                    .Models     => 6.0
-                    .History    => 7.0
-                    .System     => 8.0
+                    .Noise      => 2.0
+                    .Typing     => 2.0 + extra
+                    .Overlay    => 3.0 + extra
+                    .Vocabulary => 4.0 + extra
+                    .Modes      => 5.0 + extra
+                    .Models     => 6.0 + extra
+                    .History    => 7.0 + extra
+                    .System     => 8.0 + extra
                 }
                 let nav_stride: f32 = 38.0
                 let act_target_y: f32 = active_idx * nav_stride
 
                 // Fluid Liquid Glass Sidebar Rail (gliding active selection lens!)
-                v.stack("nav_rail", ui.Box { w: .Fill, h: .Fixed(9.0 * 35.0 + 8.0 * 3.0) }) { mut v =>
+                v.stack("nav_rail", ui.Box { w: .Fill, h: .Fixed(9.0 * 35.0 + 8.0 * 3.0 + extra * nav_stride) }) { mut v =>
                     let act_y = v.spring("nav_act_y", act_target_y, motion.SWIFT)
                     let act_vis = poraui.core.unit(v.spring("nav_act_v", if !searching { 1.0 } else { 0.0 }, motion.SWIFT))
                     let act_swell = 1.0 + std.f32.min(0.045, (act_y - act_target_y).abs() * 0.0012)
@@ -4177,6 +4592,9 @@ fn draw_main(st: AppState, mut v: ui.View<Msg>) {
                     v.col("rail_items", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
                         sidebar_rail_row(mut v, "nav_dic", "Dictation", .Mic, !searching && st.tab == .Dictation, t, Msg.JumpToTab(.Dictation))
                         sidebar_rail_row(mut v, "nav_aud", "Audio & Sounds", .Volume2, !searching && st.tab == .Audio, t, Msg.JumpToTab(.Audio))
+                        if st.noise_platform != -2 {
+                            sidebar_rail_row(mut v, "nav_noise", "Noise Suppression", .SlidersHorizontal, !searching && st.tab == .Noise, t, Msg.JumpToTab(.Noise))
+                        }
                         sidebar_rail_row(mut v, "nav_typ", "Typing & Cleanup", .WandSparkles, !searching && st.tab == .Typing, t, Msg.JumpToTab(.Typing))
                         sidebar_rail_row(mut v, "nav_ovr", "Overlay & Look", .Sparkles, !searching && st.tab == .Overlay, t, Msg.JumpToTab(.Overlay))
                         sidebar_rail_row(mut v, "nav_voc", "Vocabulary", .BookOpen, !searching && st.tab == .Vocabulary, t, Msg.JumpToTab(.Vocabulary))
@@ -4257,6 +4675,7 @@ fn draw_main(st: AppState, mut v: ui.View<Msg>) {
                     match st.tab {
                         .Dictation  => "pg_dic"
                         .Audio      => "pg_aud"
+                        .Noise      => "pg_noise"
                         .Typing     => "pg_typ"
                         .Overlay    => "pg_ovr"
                         .Vocabulary => "pg_voc"
@@ -4285,6 +4704,7 @@ fn draw_main(st: AppState, mut v: ui.View<Msg>) {
                             match st.tab {
                                 .Dictation  => draw_dictation_tab(st, mut v)
                                 .Audio      => draw_audio_tab(st, mut v)
+                                .Noise      => draw_noise_tab(st, mut v)
                                 .Typing     => draw_typing_tab(st, mut v)
                                 .Overlay    => draw_overlay_tab(st, mut v)
                                 .Vocabulary => draw_vocabulary_tab(st, mut v)
@@ -4326,6 +4746,7 @@ pub fn run_gui(start_hidden: bool, initial_tab: str, preview_hud: i32, preview_o
 
     let state = init_state(start_hidden, initial_tab, preview_hud, preview_only, preview_onboarding, preview_scope)
     defer {
+        let _ = hush.ffi.noise(hush.ffi.NOISE_CLOSE, 0, 0)
         if !preview_only {
             hush.ffi.hotkey_shutdown()
             hush.ffi.sys_tray_shutdown()

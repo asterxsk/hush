@@ -175,6 +175,9 @@ jobs:
           Copy-Item $vkLib -Destination $libOut -Force
           Get-ChildItem $libOut
 
+      - name: Setup Rust (Windows x64)
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Install Inno Setup 6
         shell: pwsh
         run: |
@@ -194,7 +197,7 @@ jobs:
         shell: pwsh
         run: |
           $pkg = Get-Content package.blood -Raw
-          $ver = if ($pkg -match '(?m)^\s*version\s*:\s*"([^"]+)"') { $Matches[1] } else { '0.2.6' }
+          $ver = if ($pkg -match '(?m)^\s*version\s*:\s*"([^"]+)"') { $Matches[1] } else { '0.2.8' }
           Compress-Archive -Path dist\Hush-Blood\* -DestinationPath "dist\Hush-Portable-$ver-windows-x86_64.zip" -Force
 
       - name: Upload Windows artifacts
@@ -210,6 +213,9 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+
+      - name: Setup Rust (macOS arm64)
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Install Blood ${{ env.BLOOD_VERSION }}
         run: |
@@ -253,6 +259,9 @@ jobs:
           sudo cp -r /tmp/wgpu-extract/include/* /usr/local/include/
           sudo cp -a /tmp/wgpu-extract/lib/libwgpu_native.so /usr/local/lib/
           sudo ldconfig
+
+      - name: Setup Rust (Linux x86_64)
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Install Blood ${{ env.BLOOD_VERSION }}
         run: |
@@ -334,7 +343,7 @@ jobs:
       - name: Assemble Android release APK (with retry for Maven Central 429)
         run: |
           APP_VERSION="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)"/\1/p' Cargo.toml | head -n 1)"
-          APP_VERSION="${APP_VERSION:-0.2.6}"
+          APP_VERSION="${APP_VERSION:-0.2.8}"
           for attempt in 1 2 3; do
             echo "==> Gradle assembleRelease attempt ${attempt}/3..."
             if (cd android && ./gradlew assembleRelease --max-workers=2 --no-daemon); then

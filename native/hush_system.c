@@ -441,6 +441,75 @@ int32_t hush_sys_scan_gguf_dir(const char* dir_path, char* out_buf, uint64_t out
 #define IDM_DICTATE  1002
 #define IDM_PASTE    1003
 #define IDM_QUIT     1004
+#define IDM_NOISE    1005
+#define IDM_MASTER   1006
+#define IDM_LIGHT    1007
+#define IDM_QUALITY  1008
+#define IDM_MUTE     1009
+#define IDM_MIC      2000
+
+/* Only load the copy shipped beside Hush. Keep it loaded until process exit:
+   ONNX Runtime owns thread-local destructors. */
+typedef int32_t (*NoiseCommand)(int32_t, int32_t, int32_t, char *, uint64_t);
+static NoiseCommand noise_command;
+
+int32_t hush_noise(int32_t op, int32_t index, int32_t value, char *out, uint64_t cap) {
+    if (cap) out[0] = 0;
+    if (op == 19) {
+        WCHAR command[1024];
+        DWORD bytes = sizeof(command);
+        if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                         L"Hush", RRF_RT_REG_SZ, NULL, command, &bytes) != ERROR_SUCCESS) return 0;
+        return wcsstr(command, L"--hidden") ? 2 : 1;
+    }
+    if (op == 0 && !noise_command) {
+        WCHAR path[2048];
+        DWORD n = GetModuleFileNameW(NULL, path, 2000);
+        if (n && n < 2000) {
+            WCHAR *file = wcsrchr(path, L'\\');
+            if (file) {
+                wcscpy(file + 1, L"noise\\hush_noise.dll");
+                HMODULE dll = LoadLibraryExW(path, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+                if (dll) noise_command = (NoiseCommand)GetProcAddress(dll, "hush_noise_command");
+            }
+        }
+    }
+    return noise_command ? noise_command(op, index, value, out, cap) : -1;
+}
+
+static void tray_noise_menu(HMENU parent) {
+    if (!noise_command) return;
+    HMENU menu = CreatePopupMenu();
+    char text[1024];
+    WCHAR label[1024];
+    int count = hush_noise(1, 0, 0, text, sizeof(text));
+    utf8_to_wide(text, label, 1024);
+    AppendMenuW(menu, MF_GRAYED, 0, label);
+    int flags = hush_noise(10, 0, 0, NULL, 0);
+    AppendMenuW(menu, (flags & 1) ? MF_CHECKED : MF_STRING, IDM_MASTER, L"Enabled");
+    AppendMenuW(menu, (flags & 2) ? MF_STRING : MF_CHECKED, IDM_LIGHT, L"Light");
+    AppendMenuW(menu, (flags & 2) ? MF_CHECKED : MF_STRING, IDM_QUALITY, L"Quality");
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    for (int i = 0; i < count; ++i) {
+        int bits = hush_noise(11, i, 0, text, sizeof(text));
+        if (!(bits & 2)) continue;
+        utf8_to_wide(text, label, 1024);
+        int token = hush_noise(16, i, 0, NULL, 0);
+        int mix = hush_noise(12, i, 0, text, sizeof(text));
+        HMENU mic = CreatePopupMenu();
+        WCHAR status[256];
+        utf8_to_wide(text, status, 256);
+        AppendMenuW(mic, MF_GRAYED, 0, status);
+        AppendMenuW(mic, (bits & 16) ? MF_CHECKED : MF_STRING, IDM_MIC + token * 10, L"Enabled");
+        for (int j = 0; j <= 4; ++j) {
+            swprintf(status, 256, L"Strength %d%%", j * 25);
+            AppendMenuW(mic, (mix == j * 25) ? MF_CHECKED : MF_STRING, IDM_MIC + token * 10 + j + 1, status);
+        }
+        AppendMenuW(menu, MF_POPUP, (UINT_PTR)mic, label);
+    }
+    AppendMenuW(menu, MF_STRING, IDM_NOISE, L"Manage microphones...");
+    AppendMenuW(parent, MF_POPUP, (UINT_PTR)menu, L"Noise Suppression");
+}
 
 static HWND          g_tray_hwnd = NULL;
 static HANDLE        g_tray_thread = NULL;
@@ -465,6 +534,10 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             HMENU menu = CreatePopupMenu();
             AppendMenuW(menu, MF_STRING, IDM_OPEN,    L"Open Hush");
             AppendMenuW(menu, MF_STRING, IDM_DICTATE, L"Start / Stop Dictation");
+            tray_noise_menu(menu);
+            int mute_state = hush_mic_mute(0);
+            AppendMenuW(menu, mute_state == -1 ? MF_GRAYED : MF_STRING, IDM_MUTE,
+                        mute_state == 1 ? L"Unmute All Microphones" : L"Mute All Microphones");
             AppendMenuW(menu, MF_STRING, IDM_PASTE,   L"Paste Last Dictation");
             AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
             AppendMenuW(menu, MF_STRING, IDM_QUIT,    L"Quit Hush");
@@ -473,6 +546,14 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             SetForegroundWindow(hwnd);
             UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, NULL);
             DestroyMenu(menu);
+            if (cmd == IDM_MUTE) InterlockedExchange(&g_tray_action, 6);
+            if (cmd == IDM_NOISE) InterlockedExchange(&g_tray_action, 5);
+            if (cmd == IDM_MASTER) hush_noise(2, 0, 0, NULL, 0);
+            if (cmd == IDM_LIGHT || cmd == IDM_QUALITY) hush_noise(3, 0, cmd == IDM_QUALITY, NULL, 0);
+            if (cmd >= IDM_MIC) {
+                int action = (cmd - IDM_MIC) % 10;
+                hush_noise(action ? 8 : 7, (cmd - IDM_MIC) / 10, (action - 1) * 25, NULL, 0);
+            }
             if (cmd == IDM_OPEN)    InterlockedExchange(&g_tray_action, HUSH_TRAY_SHOW);
             if (cmd == IDM_DICTATE) InterlockedExchange(&g_tray_action, HUSH_TRAY_DICTATE);
             if (cmd == IDM_PASTE)   InterlockedExchange(&g_tray_action, HUSH_TRAY_PASTE_LAST);

@@ -9,7 +9,7 @@ $ErrorActionPreference = 'Stop'
 Push-Location $PSScriptRoot
 try {
     $pkgManifest = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'package.blood') -Raw
-    $appVersion = '0.2.7'
+    $appVersion = '0.2.8'
     if ($pkgManifest -match '(?m)^\s*version\s*:\s*"([^"]+)"') {
         $appVersion = $Matches[1]
     }
@@ -73,6 +73,7 @@ try {
         & blood build hush.main.main --release -o $exeOut
         if ($LASTEXITCODE -ne 0) { throw "blood build failed ($LASTEXITCODE)" }
 
+        & (Join-Path $PSScriptRoot 'build-noise.ps1') -OutDir $outDir
         $assetsDest = Join-Path $outDir 'assets'
         if (Test-Path $assetsDest) { Remove-Item $assetsDest -Recurse -Force }
         Copy-Item (Join-Path $PSScriptRoot 'assets') -Destination $assetsDest -Recurse -Force

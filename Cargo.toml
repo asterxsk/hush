@@ -6,7 +6,7 @@ members = ["crates/hush-core", "crates/hush-android"]
 resolver = "2"
 
 [workspace.package]
-version = "0.2.6"
+version = "0.2.8"
 edition = "2024"
 license = "MIT"
 

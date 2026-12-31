@@ -17,6 +17,7 @@
 
 #include "../hush_native.h"
 #include "../hush_dsp_posix.h"
+#include "../hush_noise_posix.h"
 
 /* ============================================================================
  * 1. Global Hotkey Engine (CGEventTap on background CFRunLoop)
@@ -47,9 +48,12 @@ typedef struct {
 static MacShortcut g_sc_trans = {0};
 static MacShortcut g_sc_cancel = {0};
 static MacShortcut g_sc_paste = {0};
+static MacShortcut g_sc_mute = {0};
 static int32_t     g_hk_cancel_armed = 0;
 static int32_t     g_hk_capture_target = -1;
 static int32_t     g_hk_trans_down = 0;
+static int32_t     g_hk_mute_down = 0;
+static int32_t     g_hk_mute_mod_armed = 0;
 static int32_t     g_hk_active = 0;
 static pthread_t   g_hk_thread;
 static int32_t     g_hk_running = 0;
@@ -99,10 +103,36 @@ static int32_t mac_keycode_for_token(const char* tok) {
             case 's': return kVK_ANSI_S; case 't': return kVK_ANSI_T; case 'u': return kVK_ANSI_U;
             case 'v': return kVK_ANSI_V; case 'w': return kVK_ANSI_W; case 'x': return kVK_ANSI_X;
             case 'y': return kVK_ANSI_Y; case 'z': return kVK_ANSI_Z;
+            case '0': return kVK_ANSI_0; case '1': return kVK_ANSI_1; case '2': return kVK_ANSI_2;
+            case '3': return kVK_ANSI_3; case '4': return kVK_ANSI_4; case '5': return kVK_ANSI_5;
+            case '6': return kVK_ANSI_6; case '7': return kVK_ANSI_7; case '8': return kVK_ANSI_8;
+            case '9': return kVK_ANSI_9;
             default: break;
         }
     }
     return -1;
+}
+
+static const char* mac_token_for_keycode(int64_t kc) {
+    switch (kc) {
+        case kVK_Space: return "space";
+        case kVK_Tab: return "tab";
+        case kVK_Return: return "enter";
+        case kVK_F1: return "f1"; case kVK_F2: return "f2"; case kVK_F3: return "f3"; case kVK_F4: return "f4";
+        case kVK_F5: return "f5"; case kVK_F6: return "f6"; case kVK_F7: return "f7"; case kVK_F8: return "f8";
+        case kVK_F9: return "f9"; case kVK_F10: return "f10"; case kVK_F11: return "f11"; case kVK_F12: return "f12";
+        case kVK_ANSI_A: return "a"; case kVK_ANSI_B: return "b"; case kVK_ANSI_C: return "c"; case kVK_ANSI_D: return "d";
+        case kVK_ANSI_E: return "e"; case kVK_ANSI_F: return "f"; case kVK_ANSI_G: return "g"; case kVK_ANSI_H: return "h";
+        case kVK_ANSI_I: return "i"; case kVK_ANSI_J: return "j"; case kVK_ANSI_K: return "k"; case kVK_ANSI_L: return "l";
+        case kVK_ANSI_M: return "m"; case kVK_ANSI_N: return "n"; case kVK_ANSI_O: return "o"; case kVK_ANSI_P: return "p";
+        case kVK_ANSI_Q: return "q"; case kVK_ANSI_R: return "r"; case kVK_ANSI_S: return "s"; case kVK_ANSI_T: return "t";
+        case kVK_ANSI_U: return "u"; case kVK_ANSI_V: return "v"; case kVK_ANSI_W: return "w"; case kVK_ANSI_X: return "x";
+        case kVK_ANSI_Y: return "y"; case kVK_ANSI_Z: return "z";
+        case kVK_ANSI_0: return "0"; case kVK_ANSI_1: return "1"; case kVK_ANSI_2: return "2"; case kVK_ANSI_3: return "3";
+        case kVK_ANSI_4: return "4"; case kVK_ANSI_5: return "5"; case kVK_ANSI_6: return "6"; case kVK_ANSI_7: return "7";
+        case kVK_ANSI_8: return "8"; case kVK_ANSI_9: return "9";
+        default: return NULL;
+    }
 }
 
 static MacShortcut parse_mac_shortcut(const char* spec) {
@@ -119,11 +149,11 @@ static MacShortcut parse_mac_shortcut(const char* spec) {
         while (len > 0 && tok[len - 1] == ' ') tok[--len] = '\0';
         if (strcasecmp(tok, "cmd") == 0 || strcasecmp(tok, "win") == 0 || strcasecmp(tok, "super") == 0 || strcasecmp(tok, "meta") == 0) {
             sc.need_cmd = 1;
-        } else if (strcasecmp(tok, "ctrl") == 0 || strcasecmp(tok, "control") == 0) {
+        } else if (strcasecmp(tok, "ctrl") == 0 || strcasecmp(tok, "control") == 0 || strcasecmp(tok, "ctrl_left") == 0 || strcasecmp(tok, "ctrl_right") == 0) {
             sc.need_ctrl = 1;
-        } else if (strcasecmp(tok, "alt") == 0 || strcasecmp(tok, "option") == 0 || strcasecmp(tok, "opt") == 0) {
+        } else if (strcasecmp(tok, "alt") == 0 || strcasecmp(tok, "option") == 0 || strcasecmp(tok, "opt") == 0 || strcasecmp(tok, "right_alt") == 0 || strcasecmp(tok, "left_alt") == 0 || strcasecmp(tok, "alt_right") == 0 || strcasecmp(tok, "alt_left") == 0) {
             sc.need_alt = 1;
-        } else if (strcasecmp(tok, "shift") == 0) {
+        } else if (strcasecmp(tok, "shift") == 0 || strcasecmp(tok, "shift_left") == 0 || strcasecmp(tok, "shift_right") == 0) {
             sc.need_shift = 1;
         } else {
             sc.keycode = mac_keycode_for_token(tok);
@@ -157,17 +187,14 @@ static CGEventRef mac_event_tap_cb(CGEventTapProxy proxy, CGEventType type, CGEv
             hk_push(HUSH_HK_CAPTURE_CANCEL, t, "");
             return NULL;
         }
+        const char* tok = mac_token_for_keycode(kc);
+        if (!tok) return NULL;
         char desc[128] = {0};
-        if (flags & kCGEventFlagMaskCommand)   strcat(desc, "Cmd+");
-        if (flags & kCGEventFlagMaskControl)   strcat(desc, "Ctrl+");
-        if (flags & kCGEventFlagMaskAlternate) strcat(desc, "Alt+");
-        if (flags & kCGEventFlagMaskShift)     strcat(desc, "Shift+");
-        if (kc == kVK_Space) strcat(desc, "Space");
-        else {
-            char kb[16];
-            snprintf(kb, sizeof(kb), "Key%lld", kc);
-            strcat(desc, kb);
-        }
+        if (flags & kCGEventFlagMaskControl)   strcat(desc, "ctrl+");
+        if (flags & kCGEventFlagMaskAlternate) strcat(desc, "alt+");
+        if (flags & kCGEventFlagMaskShift)     strcat(desc, "shift+");
+        if (flags & kCGEventFlagMaskCommand)   strcat(desc, "cmd+");
+        strcat(desc, tok);
         int32_t t = g_hk_capture_target;
         g_hk_capture_target = -1;
         hk_push(HUSH_HK_CAPTURE_DONE, t, desc);
@@ -175,8 +202,16 @@ static CGEventRef mac_event_tap_cb(CGEventTapProxy proxy, CGEventType type, CGEv
     }
 
     if (type == kCGEventKeyDown) {
+        g_hk_mute_mod_armed = 0;
         if (g_hk_cancel_armed && g_sc_cancel.valid && g_sc_cancel.keycode == kc && mods_match(g_sc_cancel, flags)) {
             hk_push(HUSH_HK_CANCEL, 0, NULL);
+            return NULL;
+        }
+        if (g_sc_mute.valid && g_sc_mute.keycode >= 0 && g_sc_mute.keycode == kc && mods_match(g_sc_mute, flags)) {
+            if (!g_hk_mute_down) {
+                g_hk_mute_down = 1;
+                hk_push(HUSH_HK_MUTE, 0, NULL);
+            }
             return NULL;
         }
         if (g_sc_paste.valid && g_sc_paste.keycode == kc && mods_match(g_sc_paste, flags)) {
@@ -191,12 +226,29 @@ static CGEventRef mac_event_tap_cb(CGEventTapProxy proxy, CGEventType type, CGEv
             return NULL;
         }
     } else if (type == kCGEventKeyUp) {
+        if (g_hk_mute_down && g_sc_mute.keycode >= 0 && g_sc_mute.keycode == kc) {
+            g_hk_mute_down = 0;
+            return NULL;
+        }
         if (g_hk_trans_down && g_sc_trans.keycode >= 0 && g_sc_trans.keycode == kc) {
             g_hk_trans_down = 0;
             hk_push(HUSH_HK_TRANSCRIBE_UP, 0, NULL);
             return NULL;
         }
     } else if (type == kCGEventFlagsChanged) {
+        if (g_sc_mute.valid && g_sc_mute.keycode < 0) {
+            int matched = mods_match(g_sc_mute, flags);
+            if (matched && !g_hk_mute_down) {
+                g_hk_mute_down = 1;
+                g_hk_mute_mod_armed = 1;
+            } else if (!matched && g_hk_mute_down) {
+                g_hk_mute_down = 0;
+                if (g_hk_mute_mod_armed) {
+                    g_hk_mute_mod_armed = 0;
+                    hk_push(HUSH_HK_MUTE, 0, NULL);
+                }
+            }
+        }
         if (g_sc_trans.valid && g_sc_trans.keycode < 0) {
             int matched = mods_match(g_sc_trans, flags);
             if (matched && !g_hk_trans_down) {
@@ -262,6 +314,12 @@ void hush_hotkey_update(const char* transcribe, const char* cancel, const char* 
     g_sc_paste  = parse_mac_shortcut(paste_last);
 }
 
+void hush_hotkey_set_mute(const char* shortcut) {
+    g_sc_mute = parse_mac_shortcut(shortcut);
+    g_hk_mute_down = 0;
+    g_hk_mute_mod_armed = 0;
+}
+
 void hush_hotkey_set_cancel_armed(int32_t armed) { g_hk_cancel_armed = armed ? 1 : 0; }
 void hush_hotkey_start_capture(int32_t target)   { g_hk_capture_target = target; }
 void hush_hotkey_stop_capture(void)              { g_hk_capture_target = -1; }
@@ -288,8 +346,9 @@ int32_t hush_hotkey_poll(int32_t* out_target, uint64_t* out_time_ms, char* out_t
 
 #define MAX_AUDIO_DEVS 32
 typedef struct {
-    char name[256];
-    int32_t flags;
+    char          name[256];
+    int32_t       flags;
+    AudioDeviceID dev_id;
 } MacAudioDev;
 
 static MacAudioDev      g_devs[MAX_AUDIO_DEVS];
@@ -357,6 +416,7 @@ int32_t hush_audio_refresh_devices(void) {
                     fl |= 2;
                 }
                 g_devs[g_dev_count].flags = fl;
+                g_devs[g_dev_count].dev_id = ids[i];
                 g_dev_count++;
             }
         }
@@ -384,8 +444,7 @@ static void mac_aq_input_cb(void* ud, AudioQueueRef aq, AudioQueueBufferRef buf,
     if (g_capturing && buf->mAudioDataByteSize > 0) {
         int32_t n = (int32_t)(buf->mAudioDataByteSize / sizeof(float));
         const float* samples = (const float*)buf->mAudioData;
-        hush_pcm_append(samples, n);
-        hush_dsp_feed_16k(samples, n);
+        hush_noise_posix_process(samples, n);
     }
     if (g_capturing) {
         AudioQueueEnqueueBuffer(aq, buf, 0, NULL);
@@ -397,10 +456,29 @@ void hush_audio_warmup(const char* preferred_name, int32_t avoid_bluetooth) {
 }
 
 int32_t hush_audio_start_capture(const char* preferred_name, int32_t avoid_bluetooth, int32_t other_audio_mode) {
-    (void)preferred_name; (void)avoid_bluetooth; (void)other_audio_mode;
+    (void)avoid_bluetooth; (void)other_audio_mode;
     if (g_capturing) hush_audio_stop_capture();
     hush_pcm_clear();
     hush_dsp_reset();
+
+    if (g_dev_count == 0) hush_audio_refresh_devices();
+    const char* active_name = NULL;
+    AudioDeviceID chosen_id = 0;
+    if (preferred_name && preferred_name[0] && strcasecmp(preferred_name, "default") != 0) {
+        for (int32_t i = 0; i < g_dev_count; i++) {
+            if (strcasecmp(g_devs[i].name, preferred_name) == 0) {
+                active_name = g_devs[i].name;
+                chosen_id = g_devs[i].dev_id;
+                break;
+            }
+        }
+    }
+    if (!active_name) {
+        for (int32_t i = 0; i < g_dev_count; i++) {
+            if (g_devs[i].flags & 1) { active_name = g_devs[i].name; break; }
+        }
+    }
+    hush_noise_posix_capture_start(active_name);
 
     AudioStreamBasicDescription fmt;
     memset(&fmt, 0, sizeof(fmt));
@@ -414,7 +492,21 @@ int32_t hush_audio_start_capture(const char* preferred_name, int32_t avoid_bluet
     fmt.mBytesPerPacket   = 4;
 
     if (AudioQueueNewInput(&fmt, mac_aq_input_cb, NULL, NULL, kCFRunLoopCommonModes, 0, &g_aq) != noErr || !g_aq) {
+        hush_noise_posix_capture_stop();
         return 0;
+    }
+    if (chosen_id != 0) {
+        CFStringRef uid = NULL;
+        UInt32 uidSize = sizeof(uid);
+        AudioObjectPropertyAddress uidProp = {
+            kAudioDevicePropertyDeviceUID,
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyElementMain
+        };
+        if (AudioObjectGetPropertyData(chosen_id, &uidProp, 0, NULL, &uidSize, &uid) == noErr && uid) {
+            AudioQueueSetProperty(g_aq, kAudioQueueProperty_CurrentDevice, &uid, sizeof(uid));
+            CFRelease(uid);
+        }
     }
     UInt32 bufBytes = 512 * sizeof(float);
     for (int i = 0; i < 3; i++) {
@@ -426,6 +518,7 @@ int32_t hush_audio_start_capture(const char* preferred_name, int32_t avoid_bluet
         g_capturing = 0;
         AudioQueueDispose(g_aq, true);
         g_aq = NULL;
+        hush_noise_posix_capture_stop();
         return 0;
     }
     return 1;
@@ -439,6 +532,7 @@ int32_t hush_audio_stop_capture(void) {
         AudioQueueDispose(g_aq, true);
         g_aq = NULL;
     }
+    hush_noise_posix_capture_stop();
     g_live_level = 0.0f;
     return 1;
 }
@@ -710,6 +804,138 @@ int32_t hush_sys_scan_gguf_dir(const char* dir_path, char* out_buf, uint64_t out
 static volatile int32_t g_tray_event = HUSH_TRAY_NONE;
 int32_t hush_sys_tray_init(const char* icon_path) { (void)icon_path; return 1; }
 void    hush_sys_tray_set_state(int32_t state, const char* tooltip) { (void)state; (void)tooltip; }
+/* ---- Universal Microphone Mute (CoreAudio input devices) ---- */
+typedef struct {
+    AudioDeviceID id;
+    Float32       vol;
+} MacSavedVol;
+static MacSavedVol g_mac_saved_vols[MAX_AUDIO_DEVS];
+static int32_t     g_mac_saved_vol_count = 0;
+
+static void mac_save_input_vol(AudioDeviceID id, Float32 v) {
+    if (v <= 0.001f) return;
+    for (int32_t i = 0; i < g_mac_saved_vol_count; i++) {
+        if (g_mac_saved_vols[i].id == id) { g_mac_saved_vols[i].vol = v; return; }
+    }
+    if (g_mac_saved_vol_count < MAX_AUDIO_DEVS) {
+        g_mac_saved_vols[g_mac_saved_vol_count].id  = id;
+        g_mac_saved_vols[g_mac_saved_vol_count].vol = v;
+        g_mac_saved_vol_count++;
+    }
+}
+
+static Float32 mac_load_input_vol(AudioDeviceID id) {
+    for (int32_t i = 0; i < g_mac_saved_vol_count; i++) {
+        if (g_mac_saved_vols[i].id == id) return g_mac_saved_vols[i].vol;
+    }
+    return 0.75f;
+}
+
+static int mac_find_input_prop(AudioDeviceID id, AudioObjectPropertySelector sel, AudioObjectPropertyAddress* out_addr) {
+    AudioObjectPropertyElement elems[2] = { kAudioObjectPropertyElementMain, 1 };
+    for (int e = 0; e < 2; e++) {
+        AudioObjectPropertyAddress a = { sel, kAudioDevicePropertyScopeInput, elems[e] };
+        if (AudioObjectHasProperty(id, &a)) {
+            Boolean settable = false;
+            if (AudioObjectIsPropertySettable(id, &a, &settable) == noErr && settable) {
+                *out_addr = a;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* Return 0 live, 1 muted, 2 mixed, -1 unavailable, -2 partial failure. */
+int32_t hush_mic_mute(int32_t toggle) {
+    AudioObjectPropertyAddress devProp = {
+        kAudioHardwarePropertyDevices,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    UInt32 dataSize = 0;
+    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &devProp, 0, NULL, &dataSize) != noErr || dataSize == 0) {
+        return -1;
+    }
+    UInt32 count = dataSize / sizeof(AudioDeviceID);
+    AudioDeviceID* ids = (AudioDeviceID*)malloc(dataSize);
+    if (!ids) return -1;
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &devProp, 0, NULL, &dataSize, ids) != noErr) {
+        free(ids);
+        return -1;
+    }
+
+    AudioDeviceID ctrl_ids[MAX_AUDIO_DEVS];
+    int ctrl_mode[MAX_AUDIO_DEVS]; /* 1 = mute prop, 2 = volume scalar fallback */
+    AudioObjectPropertyAddress ctrl_addr[MAX_AUDIO_DEVS];
+    int32_t total = 0, muted = 0;
+
+    for (UInt32 i = 0; i < count && total < MAX_AUDIO_DEVS; i++) {
+        AudioObjectPropertyAddress inProp = {
+            kAudioDevicePropertyStreamConfiguration,
+            kAudioDevicePropertyScopeInput,
+            kAudioObjectPropertyElementMain
+        };
+        UInt32 cfgSize = 0;
+        if (AudioObjectGetPropertyDataSize(ids[i], &inProp, 0, NULL, &cfgSize) != noErr || cfgSize == 0) continue;
+        AudioBufferList* abl = (AudioBufferList*)malloc(cfgSize);
+        if (!abl) continue;
+        UInt32 inCh = 0;
+        if (AudioObjectGetPropertyData(ids[i], &inProp, 0, NULL, &cfgSize, abl) == noErr) {
+            for (UInt32 b = 0; b < abl->mNumberBuffers; b++) inCh += abl->mBuffers[b].mNumberChannels;
+        }
+        free(abl);
+        if (inCh == 0) continue;
+
+        AudioObjectPropertyAddress addr;
+        if (mac_find_input_prop(ids[i], kAudioDevicePropertyMute, &addr)) {
+            UInt32 m = 0, sz = sizeof(m);
+            if (AudioObjectGetPropertyData(ids[i], &addr, 0, NULL, &sz, &m) == noErr) {
+                ctrl_ids[total]  = ids[i];
+                ctrl_mode[total] = 1;
+                ctrl_addr[total] = addr;
+                if (m != 0) muted++;
+                total++;
+            }
+        } else if (mac_find_input_prop(ids[i], kAudioDevicePropertyVolumeScalar, &addr)) {
+            Float32 v = 1.0f;
+            UInt32 sz = sizeof(v);
+            if (AudioObjectGetPropertyData(ids[i], &addr, 0, NULL, &sz, &v) == noErr) {
+                ctrl_ids[total]  = ids[i];
+                ctrl_mode[total] = 2;
+                ctrl_addr[total] = addr;
+                if (v <= 0.001f) muted++;
+                else mac_save_input_vol(ids[i], v);
+                total++;
+            }
+        }
+    }
+    free(ids);
+
+    if (total == 0) return -1;
+    if (!toggle) {
+        if (muted == 0) return 0;
+        if (muted == total) return 1;
+        return 2;
+    }
+
+    int32_t want_mute = (muted == total) ? 0 : 1;
+    int32_t failed = 0;
+    for (int32_t i = 0; i < total; i++) {
+        if (ctrl_mode[i] == 1) {
+            UInt32 m = want_mute ? 1 : 0;
+            if (AudioObjectSetPropertyData(ctrl_ids[i], &ctrl_addr[i], 0, NULL, sizeof(m), &m) != noErr) {
+                failed++;
+            }
+        } else {
+            Float32 v = want_mute ? 0.0f : mac_load_input_vol(ctrl_ids[i]);
+            if (AudioObjectSetPropertyData(ctrl_ids[i], &ctrl_addr[i], 0, NULL, sizeof(v), &v) != noErr) {
+                failed++;
+            }
+        }
+    }
+    return failed ? -2 : want_mute;
+}
 int32_t hush_sys_tray_poll(void) { int32_t e = g_tray_event; g_tray_event = HUSH_TRAY_NONE; return e; }
 void    hush_sys_tray_shutdown(void) {}
 

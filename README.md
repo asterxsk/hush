@@ -30,7 +30,8 @@ Hush is a fast, native dictation app for desktop and Android powered by [`transc
 - **GPU-Rendered Floating HUD**: Compact, non-activating recording pill with 6 live voice waveform styles (`Blood Pulse`, `Pearl Wave`, `Ember Glow`, `Ghost Matrix`, `Silk Braid`, `Horizon Line`) plus a dedicated **Prism Neural Cadence** transcribing waveform.
 - **Flexible Global Hotkeys**: Bind `Win+Space`, `Alt+Space`, `Option+Space`, `Right Alt`, or custom chords with **Hold / 2×**, **Hold**, **Tap**, and **2× tap** activation modes, `Escape` to cancel mid-dictation, and `Ctrl+Alt+V` to paste the last transcript.
 - **Smart Cleanup & Vocabulary**: Removes fillers and stutters, handles spoken self-corrections (*"meet on Tuesday, scratch that, Thursday"*), formats spoken lists and quotes, and supports custom **Terms**, **Replacements**, **Snippets**, and per-app modes with optional cloud AI cleanup fallback.
-- **Local History & File Transcription**: Searchable SQLite history with **Final / Raw / Diff** comparison, configurable retention, audio feedback chimes (`Marimba`, `Pop`, `Soft`, `Tick`), and one-click WAV file transcription.
+- **Noise Suppression & Universal Mute**: Built-in local [DPDFNet](https://github.com/Mindal1ka/dpdfnet-denoiser) neural noise suppression (**Light** and **Quality** models, per-microphone toggles, strength sliders, and before/after meters) across **Windows** (system-wide audio effect), **macOS**, and **Linux** (real-time dictation capture), plus **Universal Mute** with an optional global shortcut and distinct mute/unmute audio cues.
+- **Local History & File Transcription**: Searchable SQLite history with **Final / Raw / Diff** comparison, configurable retention, tactile control click sounds, audio feedback chimes (`Marimba`, `Pop`, `Soft`, `Tick`), and one-click WAV file transcription.
 - **Android Keyboard-Aware Floating Pill**: Android `AccessibilityService` overlay floats directly above your existing keyboard (Gboard, Samsung Keyboard, SwiftKey, etc.) without replacing it.
 
 ---
@@ -56,10 +57,15 @@ Download the latest release for your platform from **[GitHub Releases](https://g
 - **Installer (Recommended)**: Run `Hush-Setup-<version>.exe` (per-user installer, no admin rights required).
 - **Portable**: Extract `Hush-Portable-<version>-windows-x86_64.zip` and run `hush.exe`.
 
+Hush includes [DPDFNet Denoiser](https://github.com/Mindal1ka/dpdfnet-denoiser) on Windows. Open **Noise Suppression**, check the microphones you want to clean and select **Apply**. The Windows default input is preselected. Windows asks for administrator access and briefly restarts audio. The effect works across applications while Hush runs. Uncheck a device and apply to restore its previous effects. For a portable copy, do this before deleting Hush.
+
+Light and Quality run locally. Each microphone has a separate switch, strength slider and before/after meters. **Universal Mute** controls all active Windows microphone inputs, including unchecked devices, and plays distinct audio cues when muting and unmuting. Its shortcut starts unassigned. Choose **Assign** to record a shortcut or **Clear** to remove it.
+
 ### macOS (`arm64` Apple Silicon · macOS 15+)
 - **Guided Installer (Recommended)**: Open `Hush-Installer-<version>-macos-arm64.pkg` to install `Hush.app` into `/Applications`.
 - **Disk Image**: Open `Hush-<version>-macos-arm64.dmg` and drag **Hush** into **Applications**.
 - **Uninstall**: Drag `Hush.app` to the Trash, or run `/Applications/Hush.app/Contents/Resources/uninstall.sh`.
+- **Noise Suppression & Universal Mute**: Bundled local DPDFNet (**Light** and **Quality**) cleans selected microphones during Hush dictation, and **Universal Mute** controls CoreAudio microphone inputs with an optional global shortcut and mute/unmute audio cues.
 
 #### macOS Permissions
 On first use, grant Hush:
@@ -78,6 +84,7 @@ On first use, grant Hush:
   ./hush-<version>-linux-x86_64/hush
   ```
 - **Auto-Paste Utility**: Install `xdotool` (X11) or `wl-clipboard` / `wtype` (Wayland) for automatic pasting; transcripts are always copied to your clipboard as well.
+- **Noise Suppression & Universal Mute**: Bundled local DPDFNet (**Light** and **Quality**) cleans selected microphones during Hush dictation, and **Universal Mute** controls PipeWire/PulseAudio (`pactl`) or ALSA microphone inputs with an optional global shortcut and mute/unmute audio cues.
 
 ### Android (Android 8.0+, 64-bit ARM)
 Download `Hush-<version>-android.apk` from **[GitHub Releases](https://github.com/asterxsk/hush/releases/latest)** and install it.
@@ -94,16 +101,16 @@ Download `Hush-<version>-android.apk` from **[GitHub Releases](https://github.co
 ### Desktop (Windows, macOS, Linux)
 Desktop is built with **[Blood](https://github.com/anomalyco/blood)** (`v0.0.26`) and `transcribe.cpp` (`v0.6.0`).
 
-- **Windows**:
+- **Windows** requires stable Rust (MSVC x64) and Visual Studio C++ build tools for the bundled noise engine. The first build downloads and verifies both Ceva models and ONNX Runtime.
   ```powershell
   powershell -ExecutionPolicy Bypass -File .\build.ps1 -Test
   powershell -ExecutionPolicy Bypass -File .\build.ps1
   ```
-- **macOS (arm64)**:
+- **macOS (arm64)** (requires stable Rust + Blood):
   ```bash
   ./build-macos.sh --arch arm64
   ```
-- **Linux (x86_64)**:
+- **Linux (x86_64)** (requires stable Rust + Blood):
   ```bash
   ./build-linux.sh
   ```

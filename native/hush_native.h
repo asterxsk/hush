@@ -18,6 +18,10 @@ extern "C" {
 #define HUSH_HK_CAPTURE_DONE     6
 #define HUSH_HK_CAPTURE_CANCEL   7
 #define HUSH_HK_SOLO_CANCEL      8
+#define HUSH_HK_MUTE             9
+
+int32_t hush_mic_mute(int32_t toggle);
+void hush_hotkey_set_mute(const char *shortcut);
 
 int32_t hush_hotkey_init(const char* transcribe, const char* cancel, const char* paste_last, int32_t alt_side);
 void    hush_hotkey_shutdown(void);

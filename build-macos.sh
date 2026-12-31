@@ -23,7 +23,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 APP_VERSION="$(sed -nE 's/^[[:space:]]*version[[:space:]]*:[[:space:]]*"([^"]+)"/\1/p' package.blood | head -n 1)"
-APP_VERSION="${APP_VERSION:-0.2.7}"
+APP_VERSION="${APP_VERSION:-0.2.8}"
 echo "==> Building Hush v${APP_VERSION} (Blood Edition) for macOS (${TARGET_ARCH})"
 
 # 1. Stage Silero VAD v6.2 GGUF
@@ -76,6 +76,43 @@ if [[ ! -f "${TRANSCRIBE_BUNDLE_DIR}/libtranscribe.dylib" ]]; then
     done
 fi
 
+# 2b. Build DPDFNet capture engine & stage verified offline noise suppression assets
+NOISE_CACHE="target/dpdf-assets"
+NOISE_STAGE="target/dpdf-stage-macos"
+mkdir -p "$NOISE_CACHE" "$NOISE_STAGE"
+get_noise_asset() {
+    local name="$1" url="$2" sha="$3"
+    local path="${NOISE_CACHE}/${name}"
+    if [[ ! -f "$path" ]] || [[ "$(shasum -a 256 "$path" | awk '{print $1}')" != "$sha" ]]; then
+        echo "==> Downloading DPDFNet asset: ${name}..."
+        curl -fsSL --retry 3 "$url" -o "${path}.part"
+        if [[ "$(shasum -a 256 "${path}.part" | awk '{print $1}')" != "$sha" ]]; then
+            rm -f "${path}.part"
+            echo "SHA-256 verification failed for ${name}" >&2
+            exit 1
+        fi
+        mv -f "${path}.part" "$path"
+    fi
+}
+DPDF_BASE="https://huggingface.co/Ceva-IP/DPDFNet/resolve/main/onnx"
+get_noise_asset "dpdfnet2.onnx" "${DPDF_BASE}/dpdfnet2.onnx" "4f0ee28935b4a32abecc717d745416976565834d839601acf43031094b4dc94c"
+get_noise_asset "dpdfnet8.onnx" "${DPDF_BASE}/dpdfnet8.onnx" "899d4f23f3ff86edbffa8c537e4bcbdc49da1b4e84e0ef390611e0604a3b26cb"
+get_noise_asset "ort.zip" "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.22.0/microsoft.ml.onnxruntime.1.22.0.nupkg" "d571e63a2329baacb713f441e65ad75284de354db6e1ac435fe4bebbb417986a"
+
+ORT_MAC_ARCH="arm64"
+if [[ "$TARGET_ARCH" == "x86_64" ]]; then ORT_MAC_ARCH="x64"; fi
+unzip -o -j "${NOISE_CACHE}/ort.zip" "runtimes/osx-${ORT_MAC_ARCH}/native/libonnxruntime.dylib" -d "$NOISE_STAGE" >/dev/null
+unzip -o -j "${NOISE_CACHE}/ort.zip" "LICENSE" -d "$NOISE_STAGE" >/dev/null
+mv -f "${NOISE_STAGE}/LICENSE" "${NOISE_STAGE}/ONNX-LICENSE"
+unzip -o -j "${NOISE_CACHE}/ort.zip" "ThirdPartyNotices.txt" -d "$NOISE_STAGE" >/dev/null
+cp -f "${NOISE_CACHE}/dpdfnet2.onnx" "${NOISE_CACHE}/dpdfnet8.onnx" "third_party/dpdfnet/LICENSE" "third_party/dpdfnet/NOTICE" "$NOISE_STAGE/"
+
+echo "==> Building DPDFNet noise suppression library (macOS ${TARGET_ARCH})..."
+cargo build --manifest-path third_party/dpdfnet/Cargo.toml --target-dir third_party/dpdfnet/target --locked --release --lib -p engine
+cp -f "third_party/dpdfnet/target/release/libengine.dylib" "${NOISE_STAGE}/libengine.dylib"
+echo "==> Testing DPDFNet capture models on macOS..."
+HUSH_TEST_NOISE="${SCRIPT_DIR}/${NOISE_STAGE}" cargo test --manifest-path third_party/dpdfnet/Cargo.toml --target-dir third_party/dpdfnet/target --locked --release --lib -p engine
+
 # 3. Run Blood tests & build release binary
 echo "==> Running Blood tests..."
 blood test hush
@@ -107,6 +144,10 @@ echo "==> Linked libraries in Hush.app:"
 otool -L "${APP_BUNDLE}/Contents/MacOS/hush"
 cp -a assets/. "${APP_BUNDLE}/Contents/Resources/assets/"
 rm -f "${APP_BUNDLE}/Contents/Resources/assets/hush.rc"
+mkdir -p "${APP_BUNDLE}/Contents/Resources/noise"
+cp -a "${NOISE_STAGE}/." "${APP_BUNDLE}/Contents/Resources/noise/"
+codesign --force --sign "$SIGN_APP_ID" "${APP_BUNDLE}/Contents/Resources/noise/libonnxruntime.dylib"
+codesign --force --sign "$SIGN_APP_ID" "${APP_BUNDLE}/Contents/Resources/noise/libengine.dylib"
 cp -f installer/macos/uninstall.sh "${APP_BUNDLE}/Contents/Resources/uninstall.sh"
 chmod 0755 "${APP_BUNDLE}/Contents/Resources/uninstall.sh"
 cp -f LICENSE "${APP_BUNDLE}/Contents/Resources/LICENSE"

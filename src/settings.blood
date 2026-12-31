@@ -27,6 +27,7 @@ pub struct Settings {
     pub transcribe_shortcut: str
     pub cancel_shortcut: str
     pub paste_last_shortcut: str
+    pub mute_shortcut: str
     pub activation_mode: str      // "hold_or_double_tap" | "hold" | "tap" | "double_tap"
     pub alt_side: str             // "left" | "either" | "right"
 
@@ -103,6 +104,7 @@ pub fn default_settings(default_models_dir: str) -> Settings {
         transcribe_shortcut: "alt_right",
         cancel_shortcut: "escape",
         paste_last_shortcut: "ctrl+alt+v",
+        mute_shortcut: "",
         activation_mode: "hold_or_double_tap",
         alt_side: "right",
 
@@ -115,7 +117,7 @@ pub fn default_settings(default_models_dir: str) -> Settings {
         transcript_style: "default",
 
         mic_device: "",
-        avoid_bluetooth_mic: true,
+        avoid_bluetooth_mic: false,
         other_audio_mode: "duck",
         sound_effect: "glass",
         sound_volume: 0.35,
@@ -257,6 +259,7 @@ pub fn to_json(s: Settings) -> str {
     push_kv_str(mut out, "transcribe_shortcut", s.transcribe_shortcut, true)
     push_kv_str(mut out, "cancel_shortcut", s.cancel_shortcut, true)
     push_kv_str(mut out, "paste_last_shortcut", s.paste_last_shortcut, true)
+    push_kv_str(mut out, "mute_shortcut", s.mute_shortcut, true)
     push_kv_str(mut out, "activation_mode", s.activation_mode, true)
     push_kv_str(mut out, "alt_side", s.alt_side, true)
 
@@ -466,6 +469,7 @@ pub fn from_json(doc: str, default_models_dir: str) -> Settings {
     if json_find_string(doc, "transcribe_shortcut") is .Some(v) { if v.len() > 0u64 { s.transcribe_shortcut = v } }
     if json_find_string(doc, "cancel_shortcut") is .Some(v) { if v.len() > 0u64 { s.cancel_shortcut = v } }
     if json_find_string(doc, "paste_last_shortcut") is .Some(v) { s.paste_last_shortcut = v }
+    if json_find_string(doc, "mute_shortcut") is .Some(v) { s.mute_shortcut = v }
     if json_find_string(doc, "activation_mode") is .Some(v) { s.activation_mode = v }
     if json_find_string(doc, "alt_side") is .Some(v) { s.alt_side = v }
 
@@ -621,4 +625,15 @@ test "settings json roundtrip" {
     assert r.transcript_style == "default"
     assert r.vocab_terms.len() == s.vocab_terms.len()
     assert r.vocab_replacements.len() == s.vocab_replacements.len()
+}
+
+test "universal mute is opt in and clearing it persists" {
+    let s = from_json("{}", "D:\\Models")
+    assert s.mute_shortcut == ""
+    assert !s.avoid_bluetooth_mic
+    s.mute_shortcut = "ctrl+shift+m"
+    let saved = from_json(to_json(s), "")
+    assert saved.mute_shortcut == "ctrl+shift+m"
+    saved.mute_shortcut = ""
+    assert from_json(to_json(saved), "").mute_shortcut == ""
 }

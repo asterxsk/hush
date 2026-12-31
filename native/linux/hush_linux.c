@@ -12,6 +12,7 @@
 #include <pthread.h>
 #include <sys/stat.h>
 #include <sys/file.h>
+#include <sys/wait.h>
 
 #include <alsa/asoundlib.h>
 #include <curl/curl.h>
@@ -19,6 +20,7 @@
 
 #include "../hush_native.h"
 #include "../hush_dsp_posix.h"
+#include "../hush_noise_posix.h"
 
 /* ============================================================================
  * 1. Global Hotkey Engine (X11 dynamic dlopen polling fallback)
@@ -54,6 +56,7 @@ typedef struct {
 static LinuxShortcut g_sc_trans = {0};
 static LinuxShortcut g_sc_cancel = {0};
 static LinuxShortcut g_sc_paste = {0};
+static LinuxShortcut g_sc_mute = {0};
 
 static void hk_push(int32_t kind, int32_t target, const char* text) {
     pthread_mutex_lock(&g_hk_mtx);
@@ -96,11 +99,11 @@ static LinuxShortcut parse_linux_shortcut(const char* spec) {
         while (len > 0 && tok[len - 1] == ' ') tok[--len] = '\0';
         if (strcasecmp(tok, "win") == 0 || strcasecmp(tok, "super") == 0 || strcasecmp(tok, "meta") == 0 || strcasecmp(tok, "cmd") == 0) {
             sc.need_super = 1;
-        } else if (strcasecmp(tok, "ctrl") == 0 || strcasecmp(tok, "control") == 0) {
+        } else if (strcasecmp(tok, "ctrl") == 0 || strcasecmp(tok, "control") == 0 || strcasecmp(tok, "ctrl_left") == 0 || strcasecmp(tok, "ctrl_right") == 0) {
             sc.need_ctrl = 1;
-        } else if (strcasecmp(tok, "alt") == 0 || strcasecmp(tok, "option") == 0) {
+        } else if (strcasecmp(tok, "alt") == 0 || strcasecmp(tok, "option") == 0 || strcasecmp(tok, "right_alt") == 0 || strcasecmp(tok, "left_alt") == 0 || strcasecmp(tok, "alt_right") == 0 || strcasecmp(tok, "alt_left") == 0) {
             sc.need_alt = 1;
-        } else if (strcasecmp(tok, "shift") == 0) {
+        } else if (strcasecmp(tok, "shift") == 0 || strcasecmp(tok, "shift_left") == 0 || strcasecmp(tok, "shift_right") == 0) {
             sc.need_shift = 1;
         } else {
             sc.keysym = keysym_for_token(tok);
@@ -137,9 +140,23 @@ static void* linux_hk_thread(void* arg) {
     unsigned int kc_lalt  = fn_k2c(dpy, 0xffe9), kc_ralt  = fn_k2c(dpy, 0xffea);
     unsigned int kc_lshf  = fn_k2c(dpy, 0xffe1), kc_rshf  = fn_k2c(dpy, 0xffe2);
     unsigned int kc_lsup  = fn_k2c(dpy, 0xffeb), kc_rsup  = fn_k2c(dpy, 0xffec);
+    unsigned int kc_esc   = fn_k2c(dpy, 0xff1b);
+
+    static const struct { const char* tok; unsigned long sym; } cap_keys[] = {
+        {"space", 0x0020}, {"tab", 0xff09}, {"enter", 0xff0d},
+        {"a",'a'},{"b",'b'},{"c",'c'},{"d",'d'},{"e",'e'},{"f",'f'},{"g",'g'},{"h",'h'},{"i",'i'},
+        {"j",'j'},{"k",'k'},{"l",'l'},{"m",'m'},{"n",'n'},{"o",'o'},{"p",'p'},{"q",'q'},{"r",'r'},
+        {"s",'s'},{"t",'t'},{"u",'u'},{"v",'v'},{"w",'w'},{"x",'x'},{"y",'y'},{"z",'z'},
+        {"0",'0'},{"1",'1'},{"2",'2'},{"3",'3'},{"4",'4'},{"5",'5'},{"6",'6'},{"7",'7'},{"8",'8'},{"9",'9'},
+        {"f1",0xffbe},{"f2",0xffbf},{"f3",0xffc0},{"f4",0xffc1},{"f5",0xffc2},{"f6",0xffc3},
+        {"f7",0xffc4},{"f8",0xffc5},{"f9",0xffc6},{"f10",0xffc7},{"f11",0xffc8},{"f12",0xffc9},
+    };
+    const size_t n_cap_keys = sizeof(cap_keys) / sizeof(cap_keys[0]);
 
     g_hk_active = 1;
-    int prev_trans = 0, prev_cancel = 0, prev_paste = 0;
+    int prev_trans = 0, prev_cancel = 0, prev_paste = 0, prev_mute = 0;
+    char prev_km[32];
+    memset(prev_km, 0, sizeof(prev_km));
 
     while (g_hk_running) {
         char km[32];
@@ -150,6 +167,33 @@ static void* linux_hk_thread(void* arg) {
         int alt   = key_is_down(km, kc_lalt)  || key_is_down(km, kc_ralt);
         int shift = key_is_down(km, kc_lshf)  || key_is_down(km, kc_rshf);
         int super = key_is_down(km, kc_lsup)  || key_is_down(km, kc_rsup);
+
+        if (g_hk_capture_target >= 0) {
+            if (key_is_down(km, kc_esc) && !key_is_down(prev_km, kc_esc)) {
+                int32_t t = g_hk_capture_target;
+                g_hk_capture_target = -1;
+                hk_push(HUSH_HK_CAPTURE_CANCEL, t, "");
+            } else {
+                for (size_t i = 0; i < n_cap_keys; i++) {
+                    unsigned int kc = fn_k2c(dpy, cap_keys[i].sym);
+                    if (key_is_down(km, kc) && !key_is_down(prev_km, kc)) {
+                        char desc[128] = {0};
+                        if (ctrl)  strcat(desc, "ctrl+");
+                        if (alt)   strcat(desc, "alt+");
+                        if (shift) strcat(desc, "shift+");
+                        if (super) strcat(desc, "win+");
+                        strcat(desc, cap_keys[i].tok);
+                        int32_t t = g_hk_capture_target;
+                        g_hk_capture_target = -1;
+                        hk_push(HUSH_HK_CAPTURE_DONE, t, desc);
+                        break;
+                    }
+                }
+            }
+            memcpy(prev_km, km, sizeof(km));
+            usleep(12000);
+            continue;
+        }
 
         int t_now = g_sc_trans.valid
             && (!g_sc_trans.need_ctrl  || ctrl)
@@ -180,6 +224,16 @@ static void* linux_hk_thread(void* arg) {
         if (p_now && !prev_paste) hk_push(HUSH_HK_PASTE_LAST, 0, NULL);
         prev_paste = p_now;
 
+        int m_now = g_sc_mute.valid
+            && (!g_sc_mute.need_ctrl  || ctrl)
+            && (!g_sc_mute.need_alt   || alt)
+            && (!g_sc_mute.need_shift || shift)
+            && (!g_sc_mute.need_super || super)
+            && (g_sc_mute.keysym == 0 || key_is_down(km, fn_k2c(dpy, g_sc_mute.keysym)));
+        if (m_now && !prev_mute) hk_push(HUSH_HK_MUTE, 0, NULL);
+        prev_mute = m_now;
+
+        memcpy(prev_km, km, sizeof(km));
         usleep(12000);
     }
 
@@ -213,6 +267,10 @@ void hush_hotkey_update(const char* transcribe, const char* cancel, const char* 
     g_sc_trans  = parse_linux_shortcut(transcribe);
     g_sc_cancel = parse_linux_shortcut(cancel);
     g_sc_paste  = parse_linux_shortcut(paste_last);
+}
+
+void hush_hotkey_set_mute(const char* shortcut) {
+    g_sc_mute = parse_linux_shortcut(shortcut);
 }
 
 void hush_hotkey_set_cancel_armed(int32_t armed) { g_hk_cancel_armed = armed ? 1 : 0; }
@@ -324,8 +382,7 @@ static void* alsa_cap_thread(void* arg) {
             if (!use_float) {
                 for (snd_pcm_sframes_t i = 0; i < got; i++) fbuf[i] = (float)sbuf[i] / 32768.0f;
             }
-            hush_pcm_append(fbuf, (int32_t)got);
-            hush_dsp_feed_16k(fbuf, (int32_t)got);
+            hush_noise_posix_process(fbuf, (int32_t)got);
         }
     }
 
@@ -348,12 +405,14 @@ int32_t hush_audio_start_capture(const char* preferred_name, int32_t avoid_bluet
     } else {
         snprintf(g_cap_dev_name, sizeof(g_cap_dev_name), "default");
     }
+    hush_noise_posix_capture_start(g_cap_dev_name);
     g_capturing = 1;
     if (pthread_create(&g_cap_thread, NULL, alsa_cap_thread, NULL) == 0) {
         g_cap_thread_active = 1;
         return 1;
     }
     g_capturing = 0;
+    hush_noise_posix_capture_stop();
     return 0;
 }
 
@@ -363,6 +422,7 @@ int32_t hush_audio_stop_capture(void) {
         pthread_join(g_cap_thread, NULL);
         g_cap_thread_active = 0;
     }
+    hush_noise_posix_capture_stop();
     g_live_level = 0.0f;
     return 1;
 }
@@ -373,14 +433,29 @@ int32_t hush_audio_play_chime(const char* wav_path, float volume) {
     if (!wav_path || !wav_path[0] || volume <= 0.001f) return 0;
     if (strncmp(wav_path, "synth:", 6) == 0) return 1;
     if (access(wav_path, R_OK) != 0) return 0;
+    while (waitpid(-1, NULL, WNOHANG) > 0) {}
+    float clamped = volume > 1.0f ? 1.0f : volume;
+    int pa_vol = (int)(clamped * 65536.0f);
+    if (pa_vol < 1) pa_vol = 1;
+    char vol_arg[32];
+    snprintf(vol_arg, sizeof(vol_arg), "--volume=%d", pa_vol);
     pid_t pid = fork();
     if (pid == 0) {
-        int devnull = open("/dev/null", O_WRONLY);
-        if (devnull >= 0) { dup2(devnull, 1); dup2(devnull, 2); close(devnull); }
-        execlp("aplay", "aplay", "-q", wav_path, (char*)NULL);
-        _exit(127);
+        pid_t grand = fork();
+        if (grand == 0) {
+            int devnull = open("/dev/null", O_WRONLY);
+            if (devnull >= 0) { dup2(devnull, 1); dup2(devnull, 2); close(devnull); }
+            execlp("paplay", "paplay", vol_arg, wav_path, (char*)NULL);
+            execlp("aplay", "aplay", "-q", wav_path, (char*)NULL);
+            _exit(127);
+        }
+        _exit(0);
     }
-    return pid > 0 ? 1 : 0;
+    if (pid > 0) {
+        waitpid(pid, NULL, 0);
+        return 1;
+    }
+    return 0;
 }
 
 /* ============================================================================
@@ -595,6 +670,102 @@ int32_t hush_sys_scan_gguf_dir(const char* dir_path, char* out_buf, uint64_t out
 /* ---- Tray Stub ---- */
 int32_t hush_sys_tray_init(const char* icon_path) { (void)icon_path; return 1; }
 void    hush_sys_tray_set_state(int32_t state, const char* tooltip) { (void)state; (void)tooltip; }
+/* ---- Universal Microphone Mute (PipeWire/PulseAudio pactl + ALSA mixer fallback) ---- */
+static int linux_source_is_safe_name(const char* s) {
+    if (!s || !s[0]) return 0;
+    for (const char* p = s; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (!(isalnum(c) || c == '.' || c == '_' || c == '-' || c == ':')) return 0;
+    }
+    return 1;
+}
+
+static int32_t linux_mic_mute_pactl(int32_t toggle) {
+    FILE* p = popen("pactl list short sources 2>/dev/null", "r");
+    if (!p) return -1;
+    char names[MAX_AUDIO_DEVS][256];
+    int32_t total = 0;
+    char line[512];
+    while (fgets(line, sizeof(line), p) && total < MAX_AUDIO_DEVS) {
+        char* tab1 = strchr(line, '\t');
+        if (!tab1) continue;
+        char* name = tab1 + 1;
+        char* tab2 = strchr(name, '\t');
+        if (tab2) *tab2 = '\0';
+        size_t len = strlen(name);
+        if (len == 0 || (len > 8 && strcmp(name + len - 8, ".monitor") == 0)) continue;
+        if (!linux_source_is_safe_name(name)) continue;
+        snprintf(names[total], sizeof(names[total]), "%s", name);
+        total++;
+    }
+    pclose(p);
+    if (total == 0) return -1;
+
+    int32_t muted = 0;
+    for (int32_t i = 0; i < total; i++) {
+        char cmd[384], out[128] = {0};
+        snprintf(cmd, sizeof(cmd), "pactl get-source-mute '%s' 2>/dev/null", names[i]);
+        FILE* gp = popen(cmd, "r");
+        if (!gp) return -2;
+        if (fgets(out, sizeof(out), gp) && strcasestr(out, "yes")) muted++;
+        pclose(gp);
+    }
+    if (!toggle) {
+        if (muted == 0) return 0;
+        if (muted == total) return 1;
+        return 2;
+    }
+    int32_t want_mute = (muted == total) ? 0 : 1;
+    int32_t failed = 0;
+    for (int32_t i = 0; i < total; i++) {
+        char cmd[384];
+        snprintf(cmd, sizeof(cmd), "pactl set-source-mute '%s' %d 2>/dev/null", names[i], want_mute);
+        if (system(cmd) != 0) failed++;
+    }
+    return failed ? -2 : want_mute;
+}
+
+static int32_t linux_mic_mute_alsa(int32_t toggle) {
+    snd_mixer_t* mixer = NULL;
+    if (snd_mixer_open(&mixer, 0) < 0) return -1;
+    if (snd_mixer_attach(mixer, "default") < 0
+        || snd_mixer_selem_register(mixer, NULL, NULL) < 0
+        || snd_mixer_load(mixer) < 0) {
+        snd_mixer_close(mixer);
+        return -1;
+    }
+    snd_mixer_elem_t* elems[MAX_AUDIO_DEVS];
+    int32_t total = 0, muted = 0;
+    for (snd_mixer_elem_t* e = snd_mixer_first_elem(mixer); e && total < MAX_AUDIO_DEVS; e = snd_mixer_elem_next(e)) {
+        if (snd_mixer_selem_is_active(e) && snd_mixer_selem_has_capture_switch(e)) {
+            int val = 1;
+            if (snd_mixer_selem_get_capture_switch(e, SND_MIXER_SCHN_FRONT_LEFT, &val) == 0) {
+                elems[total++] = e;
+                if (val == 0) muted++;
+            }
+        }
+    }
+    if (total == 0) { snd_mixer_close(mixer); return -1; }
+    if (!toggle) {
+        snd_mixer_close(mixer);
+        if (muted == 0) return 0;
+        if (muted == total) return 1;
+        return 2;
+    }
+    int32_t want_mute = (muted == total) ? 0 : 1;
+    int32_t failed = 0;
+    for (int32_t i = 0; i < total; i++) {
+        if (snd_mixer_selem_set_capture_switch_all(elems[i], want_mute ? 0 : 1) < 0) failed++;
+    }
+    snd_mixer_close(mixer);
+    return failed ? -2 : want_mute;
+}
+
+int32_t hush_mic_mute(int32_t toggle) {
+    int32_t r = linux_mic_mute_pactl(toggle);
+    if (r != -1) return r;
+    return linux_mic_mute_alsa(toggle);
+}
 int32_t hush_sys_tray_poll(void) { return HUSH_TRAY_NONE; }
 void    hush_sys_tray_shutdown(void) {}
 

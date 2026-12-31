@@ -9,7 +9,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
 APP_VERSION="$(sed -nE 's/^[[:space:]]*version[[:space:]]*:[[:space:]]*"([^"]+)"/\1/p' package.blood | head -n 1)"
-APP_VERSION="${APP_VERSION:-0.2.7}"
+APP_VERSION="${APP_VERSION:-0.2.8}"
 LINUX_ARCH="x86_64"
 DEB_ARCH="amd64"
 
@@ -57,6 +57,41 @@ elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
     sudo ldconfig
 fi
 
+# 2b. Build DPDFNet capture engine & stage verified offline noise suppression assets
+NOISE_CACHE="target/dpdf-assets"
+NOISE_STAGE="target/dpdf-stage-linux"
+mkdir -p "$NOISE_CACHE" "$NOISE_STAGE"
+get_noise_asset() {
+    local name="$1" url="$2" sha="$3"
+    local path="${NOISE_CACHE}/${name}"
+    if [[ ! -f "$path" ]] || [[ "$(sha256sum "$path" | awk '{print $1}')" != "$sha" ]]; then
+        echo "==> Downloading DPDFNet asset: ${name}..."
+        curl -fsSL --retry 3 "$url" -o "${path}.part"
+        if [[ "$(sha256sum "${path}.part" | awk '{print $1}')" != "$sha" ]]; then
+            rm -f "${path}.part"
+            echo "SHA-256 verification failed for ${name}" >&2
+            exit 1
+        fi
+        mv -f "${path}.part" "$path"
+    fi
+}
+DPDF_BASE="https://huggingface.co/Ceva-IP/DPDFNet/resolve/main/onnx"
+get_noise_asset "dpdfnet2.onnx" "${DPDF_BASE}/dpdfnet2.onnx" "4f0ee28935b4a32abecc717d745416976565834d839601acf43031094b4dc94c"
+get_noise_asset "dpdfnet8.onnx" "${DPDF_BASE}/dpdfnet8.onnx" "899d4f23f3ff86edbffa8c537e4bcbdc49da1b4e84e0ef390611e0604a3b26cb"
+get_noise_asset "ort.zip" "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.22.0/microsoft.ml.onnxruntime.1.22.0.nupkg" "d571e63a2329baacb713f441e65ad75284de354db6e1ac435fe4bebbb417986a"
+
+unzip -o -j "${NOISE_CACHE}/ort.zip" "runtimes/linux-x64/native/libonnxruntime.so" -d "$NOISE_STAGE" >/dev/null
+unzip -o -j "${NOISE_CACHE}/ort.zip" "LICENSE" -d "$NOISE_STAGE" >/dev/null
+mv -f "${NOISE_STAGE}/LICENSE" "${NOISE_STAGE}/ONNX-LICENSE"
+unzip -o -j "${NOISE_CACHE}/ort.zip" "ThirdPartyNotices.txt" -d "$NOISE_STAGE" >/dev/null
+cp -f "${NOISE_CACHE}/dpdfnet2.onnx" "${NOISE_CACHE}/dpdfnet8.onnx" "third_party/dpdfnet/LICENSE" "third_party/dpdfnet/NOTICE" "$NOISE_STAGE/"
+
+echo "==> Building DPDFNet noise suppression library (Linux ${LINUX_ARCH})..."
+cargo build --manifest-path third_party/dpdfnet/Cargo.toml --target-dir third_party/dpdfnet/target --locked --release --lib -p engine
+cp -f "third_party/dpdfnet/target/release/libengine.so" "${NOISE_STAGE}/libengine.so"
+echo "==> Testing DPDFNet capture models on Linux..."
+HUSH_TEST_NOISE="${SCRIPT_DIR}/${NOISE_STAGE}" cargo test --manifest-path third_party/dpdfnet/Cargo.toml --target-dir third_party/dpdfnet/target --locked --release --lib -p engine
+
 # 3. Run Blood tests & build release binary
 echo "==> Running Blood tests..."
 export LD_LIBRARY_PATH="${SCRIPT_DIR}/${TRANSCRIBE_LIB_DIR}:/usr/local/lib:${LD_LIBRARY_PATH:-}"
@@ -80,6 +115,8 @@ fi
 
 cp -a assets/. "${OUT_STAGE}/assets/"
 rm -f "${OUT_STAGE}/assets/hush.rc"
+mkdir -p "${OUT_STAGE}/noise"
+cp -a "${NOISE_STAGE}/." "${OUT_STAGE}/noise/"
 cp -f LICENSE "${OUT_STAGE}/"
 
 # 4. Create portable .tar.gz
@@ -103,6 +140,8 @@ if command -v dpkg-deb >/dev/null 2>&1; then
     chmod 0755 "${DEB_ROOT}/usr/lib/hush/hush"
     cp -a "${OUT_STAGE}/lib/." "${DEB_ROOT}/usr/lib/hush/lib/"
     cp -a "${OUT_STAGE}/assets/." "${DEB_ROOT}/usr/share/hush/assets/"
+    mkdir -p "${DEB_ROOT}/usr/share/hush/noise"
+    cp -a "${OUT_STAGE}/noise/." "${DEB_ROOT}/usr/share/hush/noise/"
     ln -sf /usr/lib/hush/hush "${DEB_ROOT}/usr/bin/hush"
     cp -f assets/hush-256.png "${DEB_ROOT}/usr/share/icons/hicolor/256x256/apps/hush.png"
 

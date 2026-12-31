@@ -1,6 +1,6 @@
 namespace hush.main
 
-// Hush 0.2.7 — Rewritten in Blood
+// Hush 0.2.8 — Rewritten in Blood
 // Entry point supporting both full Native Direct3D 12 GUI mode and fast CLI verification flags:
 //   --version
 //   --help
@@ -37,11 +37,11 @@ pub fn main() -> u8 {
         while true {
             if std.sys.Env.arg(i) is .Some(cmd) {
                 if cmd == "--version" || cmd == "-v" {
-                    print_line("Hush 0.2.7 (Blood Native · Direct3D 12 pkg/ui · PoraUI · transcribe.cpp 0.6.0 · Default: Cohere Transcribe 2.0 Nano Q8_0 528 MB)")
+                    print_line("Hush 0.2.8 (Blood Native · Direct3D 12 pkg/ui · PoraUI · transcribe.cpp 0.6.0 · Default: Cohere Transcribe 2.0 Nano Q8_0 528 MB)")
                     return 0u8
                 }
                 if cmd == "--help" || cmd == "-h" {
-                    print_line("Hush 0.2.7 (Blood Edition) — Private Local Voice Dictation")
+                    print_line("Hush 0.2.8 (Blood Edition) — Private Local Voice Dictation")
                     print_line("  hush.exe                               Launch GUI + System Tray + Blood Pulse HUD")
                     print_line("  hush.exe --hidden                      Launch minimized to System Tray")
                     print_line("  hush.exe --preview-hud                 Launch with floating Blood Pulse HUD listening preview")

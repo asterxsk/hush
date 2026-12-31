@@ -12,6 +12,7 @@ pub const HK_CAPTURE_PREVIEW: i32 = 5
 pub const HK_CAPTURE_DONE: i32    = 6
 pub const HK_CAPTURE_CANCEL: i32  = 7
 pub const HK_SOLO_CANCEL: i32     = 8
+pub const HK_MUTE: i32            = 9
 
 pub const STT_IDLE: i32         = 0
 pub const STT_LOADING: i32      = 1
@@ -36,6 +37,8 @@ pub const DL_PAUSED: i32    = 5
 pub extern service HushNative {
     // Hotkey engine
     fn hush_hotkey_init(transcribe: std.ffi.CStr, cancel: std.ffi.CStr, paste_last: std.ffi.CStr, alt_side: i32) -> i32 = "hush_hotkey_init"
+    fn hush_mic_mute(toggle: i32) -> i32 = "hush_mic_mute"
+    fn hush_hotkey_set_mute(shortcut: std.ffi.CStr) = "hush_hotkey_set_mute"
     fn hush_hotkey_shutdown() = "hush_hotkey_shutdown"
     fn hush_hotkey_update(transcribe: std.ffi.CStr, cancel: std.ffi.CStr, paste_last: std.ffi.CStr, alt_side: i32) = "hush_hotkey_update"
     fn hush_hotkey_set_cancel_armed(armed: i32) = "hush_hotkey_set_cancel_armed"
@@ -43,6 +46,8 @@ pub extern service HushNative {
     fn hush_hotkey_stop_capture() = "hush_hotkey_stop_capture"
     fn hush_hotkey_is_active() -> i32 = "hush_hotkey_is_active"
     fn hush_hotkey_poll(mut out_target: i32, mut out_time_ms: u64, mut out_text: [u8]) -> i32 = "hush_hotkey_poll"
+
+    fn hush_noise(op: i32, index: i32, value: i32, mut out_buf: [u8]) -> i32 = "hush_noise"
 
     // Audio engine
     fn hush_audio_refresh_devices() -> i32 = "hush_audio_refresh_devices"
@@ -220,6 +225,18 @@ pub fn hotkey_init(transcribe: str, cancel: str, paste_last: str, alt_side: i32)
     }
 }
 
+pub fn mic_mute(toggle: bool) -> i32 needs { HushNative } {
+    HushNative.hush_mic_mute(if toggle { 1 } else { 0 })
+}
+
+pub fn hotkey_set_mute(shortcut: str) needs { HushNative } {
+    provide { std.mem.Arena } {
+        try {
+            HushNative.hush_hotkey_set_mute(to_cstr(shortcut)?)
+        } catch { _ => () }
+    }
+}
+
 pub fn hotkey_shutdown() needs { HushNative } {
     HushNative.hush_hotkey_shutdown()
 }
@@ -260,6 +277,78 @@ pub fn hotkey_poll() -> HotkeyEvent needs { HushNative } {
         target,
         time_ms,
         text: if kind == HK_CAPTURE_PREVIEW || kind == HK_CAPTURE_DONE { cstr_buf_to_str(buf) } else { "" },
+    }
+}
+
+// Windows DPDFNet. Device events carry stable tokens, never display names.
+pub const NOISE_INIT: i32 = 0
+pub const NOISE_MASTER: i32 = 2
+pub const NOISE_MODEL: i32 = 3
+pub const NOISE_REFRESH: i32 = 4
+pub const NOISE_APPLY: i32 = 5
+pub const NOISE_SELECT: i32 = 6
+pub const NOISE_ENABLE: i32 = 7
+pub const NOISE_MIX: i32 = 8
+pub const NOISE_CLOSE: i32 = 9
+pub const NOISE_TEST: i32 = 17
+pub const NOISE_COMPAT: i32 = 18
+pub const NOISE_LOGIN: i32 = 19
+
+pub struct NoiseMic {
+    pub token: i32
+    pub name: str
+    pub status: str
+    pub detail: str
+    pub installed: bool
+    pub selected: bool
+    pub enabled: bool
+    pub composite: bool
+    pub missing: bool
+    pub is_default: bool
+    pub mix: i32
+    pub input_db: i32
+    pub output_db: i32
+}
+
+pub struct NoiseState {
+    pub summary: str
+    pub enabled: bool
+    pub quality: bool
+    pub busy: bool
+    pub pending: bool
+    pub mics: Vec<NoiseMic>
+}
+
+pub fn noise(op: i32, token: i32, value: i32) -> i32 needs { HushNative } {
+    let buf = zero_bytes(1u64)
+    HushNative.hush_noise(op, token, value, mut buf)
+}
+
+pub fn noise_snapshot() -> NoiseState needs { HushNative } {
+    let buf = zero_bytes(1024u64)
+    let count = HushNative.hush_noise(1, 0, 0, mut buf)
+    let summary = if count < 0 { "Noise suppression is unavailable. Reinstall Hush." } else { cstr_buf_to_str(buf) }
+    let flags = noise(10, 0, 0)
+    let mics: Vec<NoiseMic> = []
+    let i: i32 = 0
+    while i < count {
+        let bits = HushNative.hush_noise(11, i, 0, mut buf)
+        let name = cstr_buf_to_str(buf)
+        let mix = HushNative.hush_noise(12, i, 0, mut buf)
+        let status = cstr_buf_to_str(buf)
+        let _ = HushNative.hush_noise(15, i, 0, mut buf)
+        mics.push(NoiseMic {
+            token: noise(16, i, 0), name, status, detail: cstr_buf_to_str(buf),
+            is_default: (bits & 1) != 0, installed: (bits & 2) != 0, composite: (bits & 4) != 0,
+            missing: (bits & 64) != 0,
+            selected: (bits & 8) != 0, enabled: (bits & 16) != 0,
+            mix, input_db: noise(13, i, 0), output_db: noise(14, i, 0),
+        })
+        i += 1
+    }
+    NoiseState {
+        summary, mics, enabled: flags > 0 && (flags & 1) != 0, quality: flags > 0 && (flags & 2) != 0,
+        busy: flags > 0 && (flags & 4) != 0, pending: flags > 0 && (flags & 8) != 0,
     }
 }
 
